@@ -2,9 +2,11 @@ mod account_titles;
 mod fiscal_years;
 mod item;
 mod own;
+mod transactions;
 
 use application::ports::{
-    AddError, Books, CreateError, Ledger, RenameError, StorageError, Stored, UpdateError,
+    AddError, Books, CreateError, Ledger, OwnItems, RenameError, StorageError, Stored,
+    TransactionPage, TransactionQuery, TransactionWrite, UpdateError, WriteError,
 };
 use application::principal::TenantAccess;
 use aws_sdk_dynamodb::config::Credentials;
@@ -14,9 +16,12 @@ use aws_sdk_sts::types::Tag as SessionTag;
 use aws_types::SdkConfig;
 use domain::account_title::AccountTitle;
 use domain::fiscal_year::{FiscalYear, OpenFiscalYear};
-use domain::ids::{AccountTitleId, FiscalYearId, PartnerId, TagId, TenantId, UserId};
+use domain::ids::{
+    AccountTitleId, FiscalYearId, PartnerId, TagId, TenantId, TransactionId, UserId,
+};
 use domain::partner::Partner;
 use domain::tag::Tag;
+use domain::transaction::{Revision, Transaction};
 
 use crate::item::{Item, s};
 use crate::own::{ACCOUNT_TITLES, PARTNERS, TAGS};
@@ -223,6 +228,35 @@ impl Books for DynamoDbBooks {
         let (id, name) = (read.id.as_str(), read.name.as_str());
         self.delete(&TAGS, id, name).await
     }
+
+    async fn own_items(&self) -> Result<OwnItems, StorageError> {
+        Ok(OwnItems {
+            account_titles: self.every(&ACCOUNT_TITLES, account_titles::parse).await?,
+            partners: self.every(&PARTNERS, own::partner).await?,
+            tags: self.every(&TAGS, own::tag).await?,
+        })
+    }
+
+    async fn transaction(&self, id: &TransactionId) -> Result<Option<Transaction>, StorageError> {
+        let item = self.get(transactions::sk(id)).await?;
+        item.as_ref().map(transactions::transaction).transpose()
+    }
+
+    async fn revisions(&self, id: &TransactionId) -> Result<Vec<Revision>, StorageError> {
+        let items = self.query(&transactions::revisions_prefix(id)).await?;
+        items.iter().map(transactions::revision).collect()
+    }
+
+    async fn live_transactions(
+        &self,
+        query: &TransactionQuery,
+    ) -> Result<TransactionPage, StorageError> {
+        self.live_page(query).await
+    }
+
+    async fn write_transaction(&self, write: &TransactionWrite) -> Result<(), WriteError> {
+        self.write(write).await
+    }
 }
 
 impl DynamoDbBooks {
@@ -340,6 +374,8 @@ mod tests {
     use domain::fiscal_year::ConsumptionTaxMethod;
     use domain::ids::AccountTitleIdSuffix;
     use domain::name::Name;
+
+    use application::ports::OwnItem;
 
     use super::*;
 
@@ -551,7 +587,7 @@ mod tests {
         }
     }
 
-    async fn books(dynamodb: &[&Rule]) -> DynamoDbBooks {
+    pub(crate) async fn books(dynamodb: &[&Rule]) -> DynamoDbBooks {
         let ledger = ledger(
             &[&assume_tenant_role("t-1", "t-1-session")],
             dynamodb,
@@ -684,10 +720,10 @@ mod tests {
         );
     }
 
-    type Transactions = Arc<Mutex<Vec<Vec<TransactWriteItem>>>>;
+    pub(crate) type Transactions = Arc<Mutex<Vec<Vec<TransactWriteItem>>>>;
 
     /// A TransactWriteItems call, whose actions go to `sent`.
-    fn transact(
+    pub(crate) fn transact(
         sent: &Transactions,
     ) -> RuleBuilder<TransactWriteItemsInput, TransactWriteItemsOutput, TransactWriteItemsError>
     {
@@ -699,7 +735,7 @@ mod tests {
     }
 
     /// The transaction was canceled with one reason code per action.
-    fn canceled(codes: &'static [&'static str]) -> impl Fn() -> TransactWriteItemsError {
+    pub(crate) fn canceled(codes: &'static [&'static str]) -> impl Fn() -> TransactWriteItemsError {
         move || {
             let reasons = codes
                 .iter()
@@ -713,12 +749,12 @@ mod tests {
         }
     }
 
-    fn committed() -> TransactWriteItemsOutput {
+    pub(crate) fn committed() -> TransactWriteItemsOutput {
         TransactWriteItemsOutput::builder().build()
     }
 
     /// Expense account title `expense_u` named `name`.
-    fn expense_u(name: &str) -> AccountTitle {
+    pub(crate) fn expense_u(name: &str) -> AccountTitle {
         let id = AccountTitleId::new(Category::Expense, AccountTitleIdSuffix::new("u").unwrap());
         application::add_account_title::account_title(
             id,
@@ -729,7 +765,7 @@ mod tests {
         .unwrap()
     }
 
-    fn key(sk: &str) -> Item {
+    pub(crate) fn key(sk: &str) -> Item {
         Item::from([("tenant_id".to_owned(), s("t-1")), ("sk".to_owned(), s(sk))])
     }
 
@@ -933,6 +969,45 @@ mod tests {
             }))
         );
         assert_eq!(books.account_title(&id).await, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn reads_every_own_item_with_whether_it_is_deleted() {
+        let used = account_title_item(&expense_u("書籍代"), 1, false);
+        let deleted = account_title_item(&expense_u("研修費"), 0, true);
+        let listed = vec![used, deleted];
+        let query = |prefix: &'static str| {
+            mock!(aws_sdk_dynamodb::Client::query).match_requests(move |req| {
+                req.expression_attribute_values().unwrap()[":prefix"] == s(prefix)
+            })
+        };
+        let books = books(&[
+            &query("AT#").then_output(move || {
+                QueryOutput::builder()
+                    .set_items(Some(listed.clone()))
+                    .build()
+            }),
+            &query("PT#").then_output(|| QueryOutput::builder().build()),
+            &query("TG#").then_output(|| QueryOutput::builder().build()),
+        ])
+        .await;
+
+        let own = books.own_items().await.unwrap();
+
+        assert_eq!(
+            own.account_titles,
+            [
+                OwnItem {
+                    value: expense_u("書籍代"),
+                    deleted: false
+                },
+                OwnItem {
+                    value: expense_u("研修費"),
+                    deleted: true
+                },
+            ]
+        );
+        assert!(own.partners.is_empty() && own.tags.is_empty());
     }
 
     fn partner() -> Partner {

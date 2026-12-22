@@ -2,6 +2,7 @@ mod account_titles;
 mod fiscal_years;
 mod partners;
 mod tags;
+mod transactions;
 
 use std::sync::Arc;
 
@@ -39,7 +40,8 @@ struct TenantParams {
         + Self::fiscal_year_router()
         + Self::account_title_router()
         + Self::partner_router()
-        + Self::tag_router())
+        + Self::tag_router()
+        + Self::transaction_router())
 )]
 impl<L: Ledger + Send + 'static> ServerHandler for LedgyServer<L> {}
 
@@ -168,6 +170,7 @@ mod tests {
                 "list_partners",
                 "list_tags",
                 "list_tenants",
+                "record_transaction",
                 "rename_account_title",
                 "rename_partner",
                 "rename_tag",
@@ -187,6 +190,14 @@ mod tests {
         assert_eq!(
             add["category"]["enum"],
             json!(["asset", "liability", "equity", "revenue", "expense"])
+        );
+        let record = tools
+            .iter()
+            .find(|tool| tool["name"] == "record_transaction")
+            .unwrap();
+        assert_eq!(
+            record["inputSchema"]["required"],
+            json!(["tenantId", "transactionId", "date", "lines"])
         );
         let line = add["line"]["description"].as_str().unwrap();
         assert!(

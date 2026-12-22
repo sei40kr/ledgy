@@ -13,6 +13,7 @@ pub mod list_account_titles;
 pub mod list_fiscal_years;
 pub mod list_partners;
 pub mod list_tags;
+pub mod names;
 pub mod ports;
 pub mod principal;
 pub mod record_transaction;

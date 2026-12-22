@@ -10,6 +10,8 @@ use crate::ids::{
 };
 use crate::money::{MAX_SAFE_YEN, PositiveMonetaryAmount};
 use crate::monthly_summary::Month;
+use crate::spelling::spellings;
+use crate::standard_account_titles::standard_account_titles;
 
 pub const MAX_LINES: usize = 50;
 
@@ -94,32 +96,48 @@ impl Side {
 
 /// The sides of a line: a debit side, a credit side, or both. The two sides of
 /// one line need not be equal; only the transaction's totals must balance.
+/// `S` is a [`Side`] except where a side is not parsed yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LineSides {
-    Debit(Side),
-    Credit(Side),
-    Both { debit: Side, credit: Side },
+pub enum LineSides<S = Side> {
+    Debit(S),
+    Credit(S),
+    Both { debit: S, credit: S },
 }
 
-impl LineSides {
-    pub fn debit(&self) -> Option<&Side> {
+impl<S> LineSides<S> {
+    pub fn debit(&self) -> Option<&S> {
         match self {
             Self::Debit(debit) | Self::Both { debit, .. } => Some(debit),
             Self::Credit(_) => None,
         }
     }
 
-    pub fn credit(&self) -> Option<&Side> {
+    pub fn credit(&self) -> Option<&S> {
         match self {
             Self::Credit(credit) | Self::Both { credit, .. } => Some(credit),
             Self::Debit(_) => None,
         }
     }
+
+    /// The same sides with each one converted by `convert`, debit first.
+    pub fn try_map<T, E>(
+        self,
+        mut convert: impl FnMut(S) -> Result<T, E>,
+    ) -> Result<LineSides<T>, E> {
+        Ok(match self {
+            Self::Debit(debit) => LineSides::Debit(convert(debit)?),
+            Self::Credit(credit) => LineSides::Credit(convert(credit)?),
+            Self::Both { debit, credit } => LineSides::Both {
+                debit: convert(debit)?,
+                credit: convert(credit)?,
+            },
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Line {
-    pub sides: LineSides,
+pub struct Line<S = Side> {
+    pub sides: LineSides<S>,
     pub memo: String,
 }
 
@@ -205,6 +223,83 @@ impl TransactionContent {
     pub fn supporting_documents(&self) -> &BTreeSet<SupportingDocumentId> {
         &self.supporting_documents
     }
+
+    /// Every account title the lines book to.
+    pub fn account_title_ids(&self) -> BTreeSet<AccountTitleId> {
+        self.lines
+            .iter()
+            .flat_map(|line| [line.sides.debit(), line.sides.credit()])
+            .flatten()
+            .map(Side::account_title_id)
+            .collect()
+    }
+
+    /// The tenant's own account titles, partners, and tags the content names.
+    pub fn own_references(&self) -> OwnReferences {
+        let standard: BTreeSet<_> = standard_account_titles()
+            .iter()
+            .map(|account_title| account_title.id())
+            .collect();
+        OwnReferences {
+            account_titles: &self.account_title_ids() - &standard,
+            partners: self.partners.clone(),
+            tags: self.tags.clone(),
+        }
+    }
+}
+
+/// The tenant's own account titles, partners, and tags some content names. A
+/// standard account title is no tenant's own.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OwnReferences {
+    pub account_titles: BTreeSet<AccountTitleId>,
+    pub partners: BTreeSet<PartnerId>,
+    pub tags: BTreeSet<TagId>,
+}
+
+impl OwnReferences {
+    fn minus(&self, other: &Self) -> Self {
+        Self {
+            account_titles: &self.account_titles - &other.account_titles,
+            partners: &self.partners - &other.partners,
+            tags: &self.tags - &other.tags,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.account_titles.len() + self.partners.len() + self.tags.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// What one write to a transaction starts and stops referencing.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ReferenceChanges {
+    pub added: OwnReferences,
+    pub removed: OwnReferences,
+}
+
+/// The references one write to a transaction changes, given its content
+/// before the write (`None` for a creation) and after it (`None` for a
+/// deletion). A reference both contents make is in neither set, so each item
+/// counts once per transaction however often its lines name it.
+pub fn reference_changes(
+    previous: Option<&TransactionContent>,
+    next: Option<&TransactionContent>,
+) -> ReferenceChanges {
+    let references =
+        |content: Option<&TransactionContent>| content.map(TransactionContent::own_references);
+    let (previous, next) = (
+        references(previous).unwrap_or_default(),
+        references(next).unwrap_or_default(),
+    );
+    ReferenceChanges {
+        added: next.minus(&previous),
+        removed: previous.minus(&next),
+    }
 }
 
 /// The full content of a transaction at one point in its history, with who
@@ -231,6 +326,66 @@ pub struct LiveTransaction {
 pub struct DeletedTransaction {
     pub id: TransactionId,
     pub current: Revision,
+}
+
+/// A stored transaction, live or deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Transaction {
+    Live(LiveTransaction),
+    Deleted(DeletedTransaction),
+}
+
+/// What a revision did to its transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevisionAction {
+    Record,
+    Update,
+    Delete,
+}
+
+spellings!(RevisionAction {
+    Record => "record",
+    Update => "update",
+    Delete => "delete",
+});
+
+impl Transaction {
+    pub fn id(&self) -> &TransactionId {
+        match self {
+            Self::Live(live) => &live.id,
+            Self::Deleted(deleted) => &deleted.id,
+        }
+    }
+
+    pub fn current(&self) -> &Revision {
+        match self {
+            Self::Live(live) => &live.current,
+            Self::Deleted(deleted) => &deleted.current,
+        }
+    }
+
+    /// What revision `number` did: the first records the transaction, the
+    /// current revision of a deleted transaction deletes it, and every other
+    /// revision updates it.
+    pub fn action(&self, number: RevisionNumber) -> RevisionAction {
+        match self {
+            _ if number == RevisionNumber::FIRST => RevisionAction::Record,
+            Self::Deleted(deleted) if number == deleted.current.number => RevisionAction::Delete,
+            _ => RevisionAction::Update,
+        }
+    }
+}
+
+impl From<LiveTransaction> for Transaction {
+    fn from(live: LiveTransaction) -> Self {
+        Self::Live(live)
+    }
+}
+
+impl From<DeletedTransaction> for Transaction {
+    fn from(deleted: DeletedTransaction) -> Self {
+        Self::Deleted(deleted)
+    }
 }
 
 impl LiveTransaction {
@@ -282,7 +437,9 @@ impl LiveTransaction {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::account_title::AccountTitle;
     use crate::fixtures::*;
+    use crate::ids::AccountTitleIdSuffix;
 
     #[test]
     fn accepts_lines_whose_debits_and_credits_balance() {
@@ -370,6 +527,131 @@ mod tests {
         assert_eq!(content.partners(), &partners);
         assert_eq!(content.tags(), &tags);
         assert!(content.supporting_documents().is_empty());
+    }
+
+    /// Expense account title 書籍代, one of the tenant's own.
+    fn books() -> AccountTitle {
+        AccountTitle::Expense(crate::account_title::Expense::new(
+            ExpenseAccountTitleId::new(AccountTitleIdSuffix::new("own-1").unwrap()),
+            crate::name::Name::new("書籍代").unwrap(),
+            true,
+            crate::account_title::ExpenseLine::OtherExpenses,
+            PurchaseTaxCategory::Taxable10,
+        ))
+    }
+
+    fn named(lines: Vec<Line>, partners: &[&str], tags: &[&str]) -> TransactionContent {
+        TransactionContent::new(
+            date(2026, 1, 15),
+            lines,
+            partners
+                .iter()
+                .map(|p| PartnerId::new(*p).unwrap())
+                .collect(),
+            tags.iter().map(|t| TagId::new(*t).unwrap()).collect(),
+            BTreeSet::new(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn references_each_own_item_once_and_no_standard_account_title() {
+        let content = named(
+            vec![
+                journal(&books(), &cash(), 1_000),
+                journal(&books(), &cash(), 500),
+            ],
+            &["p-1"],
+            &["t-1"],
+        );
+
+        let changes = reference_changes(None, Some(&content));
+
+        assert_eq!(
+            changes.added,
+            OwnReferences {
+                account_titles: BTreeSet::from([books().id()]),
+                partners: BTreeSet::from([PartnerId::new("p-1").unwrap()]),
+                tags: BTreeSet::from([TagId::new("t-1").unwrap()]),
+            }
+        );
+        assert!(changes.removed.is_empty());
+        assert_eq!(
+            reference_changes(Some(&content), None).removed,
+            changes.added
+        );
+    }
+
+    #[test]
+    fn changes_only_the_references_one_content_makes_and_the_other_does_not() {
+        let before = named(vec![journal(&books(), &cash(), 1_000)], &["p-1"], &["t-1"]);
+        let after = named(
+            vec![journal(&supplies(), &cash(), 1_000)],
+            &["p-1"],
+            &["t-2"],
+        );
+
+        let changes = reference_changes(Some(&before), Some(&after));
+
+        assert_eq!(
+            changes.added,
+            OwnReferences {
+                tags: BTreeSet::from([TagId::new("t-2").unwrap()]),
+                ..OwnReferences::default()
+            }
+        );
+        assert_eq!(
+            changes.removed,
+            OwnReferences {
+                account_titles: BTreeSet::from([books().id()]),
+                tags: BTreeSet::from([TagId::new("t-1").unwrap()]),
+                ..OwnReferences::default()
+            }
+        );
+        assert_eq!(
+            reference_changes(Some(&before), Some(&before)),
+            ReferenceChanges::default()
+        );
+    }
+
+    #[test]
+    fn converts_each_side_of_a_line_and_stops_at_the_first_failure() {
+        let both = LineSides::Both {
+            debit: 1,
+            credit: 2,
+        };
+        assert_eq!(
+            both.clone().try_map(|n| Ok::<_, ()>(n * 10)),
+            Ok(LineSides::Both {
+                debit: 10,
+                credit: 20
+            })
+        );
+        assert_eq!(both.try_map(Err::<i32, _>), Err(1));
+        assert_eq!(
+            LineSides::Credit(3).try_map(|n| Ok::<_, ()>(n + 1)),
+            Ok(LineSides::Credit(4))
+        );
+    }
+
+    #[test]
+    fn tells_what_each_revision_did() {
+        let created = LiveTransaction::create(
+            transaction_id(1),
+            content(date(2026, 1, 15), vec![journal(&supplies(), &cash(), 1)]),
+            user("alice"),
+            at(1),
+        );
+        let updated = created.update(created.current.content.clone(), user("alice"), at(2));
+        let deleted = Transaction::from(updated.delete(user("alice"), at(3)));
+        let live = Transaction::from(updated);
+        let number = |n| RevisionNumber::new(std::num::NonZeroU64::new(n).unwrap());
+
+        assert_eq!(live.action(number(1)), RevisionAction::Record);
+        assert_eq!(live.action(number(2)), RevisionAction::Update);
+        assert_eq!(deleted.action(number(2)), RevisionAction::Update);
+        assert_eq!(deleted.action(number(3)), RevisionAction::Delete);
+        assert_eq!(deleted.current().number, number(3));
     }
 
     #[test]

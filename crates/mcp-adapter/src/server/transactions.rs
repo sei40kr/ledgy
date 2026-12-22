@@ -1,0 +1,448 @@
+use application::names::Names;
+use application::ports::Ledger;
+use application::record_transaction::{
+    self, ContentInput, NamedTransaction, SideInput, WriteTransactionError,
+};
+use chrono::{NaiveDate, Utc};
+use domain::ids::TransactionId;
+use domain::money::{MAX_SAFE_YEN, MonetaryAmount, PositiveMonetaryAmount};
+use domain::transaction::{
+    Line, LineSides, MAX_LINES, Side, Transaction, TransactionContent, TransactionContentError,
+};
+use http::request::Parts;
+use rmcp::{
+    ErrorData,
+    handler::server::{tool::Extension, wrapper::Parameters},
+    model::CallToolResult,
+    tool, tool_router,
+};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::account_titles::{account_title_id, tax_category};
+use super::partners::partner_id;
+use super::tags::tag_id;
+use super::{
+    LedgyServer, answer, conflict, not_a_member, principal, refused, tenant_id, write_failure,
+};
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct SideParams {
+    /// The account title the side books to, by the ID list_account_titles returns.
+    account_title_id: String,
+    /// The amount in yen, a positive integer.
+    #[schemars(range(min = 1, max = MAX_SAFE_YEN))]
+    amount: i64,
+    /// The consumption tax category. Omit it to take the account title's default.
+    #[schemars(extend("enum" = domain::account_title::TaxCategory::SPELLINGS))]
+    tax_category: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct LineParams {
+    /// The debit side. A line has a debit side, a credit side, or both.
+    debit: Option<SideParams>,
+    /// The credit side.
+    credit: Option<SideParams>,
+    /// A note on the line.
+    memo: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct ContentParams {
+    /// The date, YYYY-MM-DD, which must fall in an open fiscal year.
+    date: String,
+    /// From 1 to 50 lines. The debit total must equal the credit total.
+    lines: Vec<LineParams>,
+    /// The partners the transaction names, by the IDs list_partners returns.
+    #[serde(default)]
+    partner_ids: Vec<String>,
+    /// The tags the transaction names, by the IDs list_tags returns.
+    #[serde(default)]
+    tag_ids: Vec<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct RecordTransactionParams {
+    /// The tenant (set of books) to record the transaction in.
+    tenant_id: String,
+    /// A new UUID the client chooses, lowercase and hyphenated. Sending the same request again
+    /// with the same ID returns the transaction recorded the first time.
+    transaction_id: String,
+    #[serde(flatten)]
+    content: ContentParams,
+}
+
+#[tool_router(router = transaction_router, vis = "pub(super)")]
+impl<L: Ledger + Send + 'static> LedgyServer<L> {
+    #[tool(
+        description = "Record a transaction: lines whose debit and credit totals are equal, dated in an open fiscal year, optionally naming partners and tags. A side without a tax category takes its account title's default. Returns the transaction at revision 1."
+    )]
+    async fn record_transaction(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(params): Parameters<RecordTransactionParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let principal = principal(&parts)?;
+        let tenant_id = tenant_id(params.tenant_id)?;
+        let id = transaction_id(params.transaction_id)?;
+        let content = content(params.content)?;
+        let result = record_transaction::record_transaction(
+            &*self.ledger,
+            &principal,
+            &tenant_id,
+            id,
+            content,
+            Utc::now(),
+        )
+        .await;
+        written("record_transaction", result)
+    }
+}
+
+fn transaction_id(id: String) -> Result<TransactionId, ErrorData> {
+    TransactionId::new(id.as_str()).map_err(|_| {
+        ErrorData::invalid_params(
+            format!("取引ID「{id}」は小文字のUUID（例: 0192f5c4-8a3e-7b21-9c4d-5e6f7a8b9c0d）で指定してください。"),
+            None,
+        )
+    })
+}
+
+fn date(date: &str) -> Result<NaiveDate, ErrorData> {
+    NaiveDate::parse_from_str(date, "%Y-%m-%d").map_err(|_| {
+        ErrorData::invalid_params(
+            format!("日付「{date}」は YYYY-MM-DD の形式で指定してください。"),
+            None,
+        )
+    })
+}
+
+fn content(params: ContentParams) -> Result<ContentInput, ErrorData> {
+    Ok(ContentInput {
+        date: date(&params.date)?,
+        lines: params
+            .lines
+            .into_iter()
+            .enumerate()
+            .map(|(index, line)| line_input(index + 1, line))
+            .collect::<Result<_, _>>()?,
+        partners: params
+            .partner_ids
+            .into_iter()
+            .map(partner_id)
+            .collect::<Result<_, _>>()?,
+        tags: params
+            .tag_ids
+            .into_iter()
+            .map(tag_id)
+            .collect::<Result<_, _>>()?,
+    })
+}
+
+/// Line `number`, counting from 1, as the usecase takes it.
+fn line_input(number: usize, line: LineParams) -> Result<Line<SideInput>, ErrorData> {
+    let side = |side: Option<SideParams>| side.map(side_input).transpose();
+    let sides = match (side(line.debit)?, side(line.credit)?) {
+        (Some(debit), Some(credit)) => LineSides::Both { debit, credit },
+        (Some(debit), None) => LineSides::Debit(debit),
+        (None, Some(credit)) => LineSides::Credit(credit),
+        (None, None) => {
+            return Err(ErrorData::invalid_params(
+                format!("{number}行目に借方 (debit) か貸方 (credit) を指定してください。"),
+                None,
+            ));
+        }
+    };
+    Ok(Line {
+        sides,
+        memo: line.memo.unwrap_or_default(),
+    })
+}
+
+fn side_input(side: SideParams) -> Result<SideInput, ErrorData> {
+    let amount = MonetaryAmount::new(side.amount)
+        .ok()
+        .and_then(|amount| PositiveMonetaryAmount::new(amount).ok())
+        .ok_or_else(|| {
+            ErrorData::invalid_params(
+                format!(
+                    "金額「{}」は1以上{MAX_SAFE_YEN}以下の整数（円）で指定してください。",
+                    side.amount
+                ),
+                None,
+            )
+        })?;
+    Ok(SideInput {
+        account_title_id: account_title_id(&side.account_title_id)?,
+        amount,
+        tax_category: side.tax_category.as_deref().map(tax_category).transpose()?,
+    })
+}
+
+/// The written transaction, or the refusal of the write.
+fn written(
+    tool: &str,
+    result: Result<NamedTransaction, WriteTransactionError>,
+) -> Result<CallToolResult, ErrorData> {
+    use WriteTransactionError as E;
+    let error = match result {
+        Ok(written) => return answer(transaction(&written.transaction, &written.names)),
+        Err(error) => error,
+    };
+    refused(match error {
+        E::NotAMember(error) => return not_a_member(error),
+        E::Conflict(_) => return conflict(),
+        E::Storage(error) => return write_failure(tool, error),
+        E::IdTaken(error) => format!(
+            "取引ID「{}」はすでに別の取引に使われています。新しいIDで記録してください。",
+            error.id.as_str()
+        ),
+        E::NotFound(error) => format!("取引「{}」はありません。", error.id.as_str()),
+        E::Deleted(error) => format!(
+            "取引「{}」は削除されているため、変更できません。",
+            error.id.as_str()
+        ),
+        E::StaleRevision(error) => format!(
+            "取引「{}」のリビジョン{}は最新ではありません。最新のリビジョン{}を確認してから、もう一度お試しください。",
+            error.id.as_str(),
+            error.base.get(),
+            error.current.get()
+        ),
+        E::AccountTitleNotFound(error) => format!("勘定科目「{}」はありません。", error.id),
+        E::TaxCategoryNotAllowed(error) => format!(
+            "勘定科目「{}」に消費税区分「{}」は指定できません。",
+            error.account_title_id,
+            error.tax_category.spelling()
+        ),
+        E::PartnerNotFound(error) => format!("取引先「{}」はありません。", error.id.as_str()),
+        E::TagNotFound(error) => format!("タグ「{}」はありません。", error.id.as_str()),
+        E::Invalid(TransactionContentError::NoLines) => {
+            "取引には1行以上の行を指定してください。".to_owned()
+        }
+        E::Invalid(TransactionContentError::TooManyLines { count }) => {
+            format!("取引の行は{MAX_LINES}行以内にしてください（{count}行あります）。")
+        }
+        E::Invalid(TransactionContentError::Unbalanced {
+            debit_total,
+            credit_total,
+        }) => format!(
+            "借方合計（{debit_total}円）と貸方合計（{credit_total}円）が一致しません。"
+        ),
+        E::FiscalYearNotFound(error) => format!(
+            "{}年の会計年度はありません。先に会計年度を作成してください。",
+            error.id.year()
+        ),
+        E::FiscalYearClosed(error) => format!(
+            "{}年の会計年度は締められているため、その年の取引は記録も変更もできません。",
+            error.id.year()
+        ),
+        E::TooManyChanges(_) => {
+            "一度に変える勘定科目・取引先・タグが多すぎます。取引を分けるか、変更を何回かに分けてください。"
+                .to_owned()
+        }
+    })
+}
+
+fn transaction(transaction: &Transaction, names: &Names) -> Value {
+    let current = transaction.current();
+    let mut value = content_value(&current.content, names);
+    value["id"] = json!(transaction.id().as_str());
+    value["revision"] = json!(current.number.get());
+    value["deleted"] = json!(matches!(transaction, Transaction::Deleted(_)));
+    value
+}
+
+fn content_value(content: &TransactionContent, names: &Names) -> Value {
+    let lines: Vec<Value> = content
+        .lines()
+        .iter()
+        .map(|line| {
+            let mut value = json!({ "memo": line.memo });
+            if let Some(debit) = line.sides.debit() {
+                value["debit"] = side_value(debit, names);
+            }
+            if let Some(credit) = line.sides.credit() {
+                value["credit"] = side_value(credit, names);
+            }
+            value
+        })
+        .collect();
+    let partners: Vec<Value> = content
+        .partners()
+        .iter()
+        .map(|id| json!({ "id": id.as_str(), "name": names.partners.get(id) }))
+        .collect();
+    let tags: Vec<Value> = content
+        .tags()
+        .iter()
+        .map(|id| json!({ "id": id.as_str(), "name": names.tags.get(id) }))
+        .collect();
+    json!({
+        "date": content.date().to_string(),
+        "lines": lines,
+        "partners": partners,
+        "tags": tags,
+    })
+}
+
+fn side_value(side: &Side, names: &Names) -> Value {
+    let id = side.account_title_id();
+    json!({
+        "accountTitleId": id.to_string(),
+        "accountTitleName": names.account_titles.get(&id),
+        "amount": side.amount().value(),
+        "taxCategory": side.tax_category().spelling(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use application::fakes::InMemoryLedger;
+    use domain::fiscal_year::{ConsumptionTaxMethod, OpenFiscalYear};
+    use domain::ids::{FiscalYearId, TenantId};
+
+    use crate::testing::{INVALID_PARAMS, answer, call, error, refusal};
+
+    use super::*;
+
+    const ID: &str = "0192f5c4-8a3e-7b21-9c4d-5e6f7a8b9c0d";
+
+    /// A ledger where tenant `t-1` has fiscal year 2026, open.
+    fn ledger() -> InMemoryLedger {
+        let ledger = InMemoryLedger::default();
+        let year = OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt);
+        ledger.put_fiscal_year(&TenantId::new("t-1").unwrap(), year.into());
+        ledger
+    }
+
+    /// 消耗品費 against 現金, `amount` yen on 2026-01-15.
+    fn supplies(amount: i64) -> Value {
+        json!({
+            "tenantId": "t-1",
+            "transactionId": ID,
+            "date": "2026-01-15",
+            "lines": [{
+                "debit": { "accountTitleId": "expense_supplies", "amount": amount, "taxCategory": "taxable8" },
+                "credit": { "accountTitleId": "asset_cash", "amount": amount },
+                "memo": "コピー用紙",
+            }],
+        })
+    }
+
+    #[tokio::test]
+    async fn records_a_transaction_and_answers_it_with_the_names_it_shows() {
+        let ledger = ledger();
+        let partner = call(
+            &ledger,
+            "create_partner",
+            json!({ "tenantId": "t-1", "name": "山田商店" }),
+        )
+        .await;
+        let partner_id = answer(&partner)["id"].as_str().unwrap().to_owned();
+        let mut arguments = supplies(1_100);
+        arguments["partnerIds"] = json!([partner_id]);
+
+        let recorded = call(&ledger, "record_transaction", arguments.clone()).await;
+        let retried = call(&ledger, "record_transaction", arguments).await;
+
+        let expected = json!({
+            "id": ID,
+            "revision": 1,
+            "deleted": false,
+            "date": "2026-01-15",
+            "lines": [{
+                "debit": {
+                    "accountTitleId": "expense_supplies",
+                    "accountTitleName": "消耗品費",
+                    "amount": 1_100,
+                    "taxCategory": "taxable8",
+                },
+                "credit": {
+                    "accountTitleId": "asset_cash",
+                    "accountTitleName": "現金",
+                    "amount": 1_100,
+                    "taxCategory": "outOfScope",
+                },
+                "memo": "コピー用紙",
+            }],
+            "partners": [{ "id": partner_id, "name": "山田商店" }],
+            "tags": [],
+        });
+        assert_eq!(answer(&recorded), expected);
+        assert_eq!(answer(&retried), expected);
+    }
+
+    #[tokio::test]
+    async fn refuses_an_unbalanced_transaction_a_taken_id_and_a_missing_year_as_tool_errors() {
+        let ledger = ledger();
+        let mut unbalanced = supplies(1_000);
+        unbalanced["lines"][0]["credit"]["amount"] = json!(999);
+        let mut last_year = supplies(1_000);
+        last_year["date"] = json!("2025-12-31");
+
+        let unbalanced = call(&ledger, "record_transaction", unbalanced).await;
+        call(&ledger, "record_transaction", supplies(1_000)).await;
+        let taken = call(&ledger, "record_transaction", supplies(2_000)).await;
+        let last_year = call(&ledger, "record_transaction", last_year).await;
+
+        assert_eq!(
+            refusal(&unbalanced),
+            "借方合計（1000円）と貸方合計（999円）が一致しません。"
+        );
+        assert_eq!(
+            refusal(&taken),
+            format!("取引ID「{ID}」はすでに別の取引に使われています。新しいIDで記録してください。")
+        );
+        assert_eq!(
+            refusal(&last_year),
+            "2025年の会計年度はありません。先に会計年度を作成してください。"
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_arguments_it_cannot_parse_as_invalid_params() {
+        let ledger = ledger();
+        let with = |pointer: &str, value: Value| {
+            let mut arguments = supplies(1_000);
+            *arguments.pointer_mut(pointer).unwrap() = value;
+            arguments
+        };
+        let cases = [
+            (
+                with("/transactionId", json!("0192F5C4-8A3E-7B21-9C4D-5E6F7A8B9C0D")),
+                "取引ID「0192F5C4-8A3E-7B21-9C4D-5E6F7A8B9C0D」は小文字のUUID（例: 0192f5c4-8a3e-7b21-9c4d-5e6f7a8b9c0d）で指定してください。".to_owned(),
+            ),
+            (
+                with("/date", json!("2026/01/15")),
+                "日付「2026/01/15」は YYYY-MM-DD の形式で指定してください。".to_owned(),
+            ),
+            (
+                with("/lines/0", json!({ "memo": "空" })),
+                "1行目に借方 (debit) か貸方 (credit) を指定してください。".to_owned(),
+            ),
+            (
+                with("/lines/0/debit/amount", json!(0)),
+                format!("金額「0」は1以上{MAX_SAFE_YEN}以下の整数（円）で指定してください。"),
+            ),
+            (
+                with("/lines/0/debit/taxCategory", json!("taxable5")),
+                "消費税区分に「taxable5」は指定できません。taxable10、taxable8、nonTaxable、taxExempt、outOfScope のいずれかを指定してください。".to_owned(),
+            ),
+            (
+                with("/lines/0/credit/accountTitleId", json!("cash")),
+                "勘定科目ID「cash」の形式が正しくありません。".to_owned(),
+            ),
+        ];
+
+        for (arguments, message) in cases {
+            let response = call(&ledger, "record_transaction", arguments).await;
+            assert_eq!(error(&response), (INVALID_PARAMS, message.as_str()));
+        }
+    }
+}

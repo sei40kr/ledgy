@@ -131,7 +131,7 @@ impl<L: Ledger + Send + 'static> LedgyServer<L> {
     }
 }
 
-fn tag_id(id: String) -> Result<TagId, ErrorData> {
+pub(super) fn tag_id(id: String) -> Result<TagId, ErrorData> {
     TagId::new(id).map_err(|_| ErrorData::invalid_params("タグIDを指定してください。", None))
 }
 

@@ -113,17 +113,7 @@ impl<L: Ledger + Send + 'static> LedgyServer<L> {
         let default_tax_category = params
             .default_tax_category
             .as_deref()
-            .map(|spelling| {
-                TaxCategory::from_spelling(spelling).ok_or_else(|| {
-                    ErrorData::invalid_params(
-                        format!(
-                            "消費税区分に「{spelling}」は指定できません。{}",
-                            one_of(TaxCategory::SPELLINGS)
-                        ),
-                        None,
-                    )
-                })
-            })
+            .map(tax_category)
             .transpose()?;
         let name = match name(&params.name) {
             Ok(name) => name,
@@ -223,7 +213,19 @@ impl<L: Ledger + Send + 'static> LedgyServer<L> {
     }
 }
 
-fn account_title_id(id: &str) -> Result<AccountTitleId, ErrorData> {
+pub(super) fn tax_category(spelling: &str) -> Result<TaxCategory, ErrorData> {
+    TaxCategory::from_spelling(spelling).ok_or_else(|| {
+        ErrorData::invalid_params(
+            format!(
+                "消費税区分に「{spelling}」は指定できません。{}",
+                one_of(TaxCategory::SPELLINGS)
+            ),
+            None,
+        )
+    })
+}
+
+pub(super) fn account_title_id(id: &str) -> Result<AccountTitleId, ErrorData> {
     id.parse().map_err(|_| {
         ErrorData::invalid_params(
             format!("勘定科目ID「{id}」の形式が正しくありません。"),

@@ -1,7 +1,32 @@
+//! Recording a transaction, and what every write to a transaction shares:
+//! parsing the content the client sent, requiring open fiscal years, and the
+//! one write that appends a revision.
+
+use std::collections::BTreeSet;
+
+use chrono::{DateTime, NaiveDate, Utc};
 use domain::account_title::{AccountTitle, PurchaseTaxCategory, SalesTaxCategory, TaxCategory};
-use domain::ids::AccountTitleId;
+use domain::fiscal_year::{FiscalYearClosedError, OpenFiscalYear};
+use domain::ids::{
+    AccountTitleId, FiscalYearId, PartnerId, RevisionNumber, TagId, TenantId, TransactionId,
+};
 use domain::money::PositiveMonetaryAmount;
-use domain::transaction::Side;
+use domain::monthly_summary::summary_deltas;
+use domain::standard_account_titles::standard_account_titles;
+use domain::transaction::{
+    Line, LiveTransaction, Side, Transaction, TransactionContent, TransactionContentError,
+    reference_changes,
+};
+
+use crate::change_account_title::AccountTitleNotFoundError;
+use crate::change_fiscal_year::FiscalYearNotFoundError;
+use crate::change_partner::PartnerNotFoundError;
+use crate::change_tag::TagNotFoundError;
+use crate::names::Names;
+use crate::ports::{
+    Books, ConflictError, Ledger, OwnItems, StorageError, TransactionWrite, WriteError,
+};
+use crate::principal::{NotAMemberError, Principal};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaxCategoryNotAllowedError {
@@ -9,60 +34,374 @@ pub struct TaxCategoryNotAllowedError {
     pub tax_category: TaxCategory,
 }
 
+/// A side as the client sent it: the account title by ID, and a tax category
+/// only if the client named one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SideInput {
+    pub account_title_id: AccountTitleId,
+    pub amount: PositiveMonetaryAmount,
+    pub tax_category: Option<TaxCategory>,
+}
+
+/// A transaction's content as the client sent it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContentInput {
+    pub date: NaiveDate,
+    pub lines: Vec<Line<SideInput>>,
+    pub partners: BTreeSet<PartnerId>,
+    pub tags: BTreeSet<TagId>,
+}
+
+/// The tenant has another transaction with the ID: one with other content, or
+/// one another user recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransactionIdTakenError {
+    pub id: TransactionId,
+}
+
+/// The tenant has no transaction with this ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransactionNotFoundError {
+    pub id: TransactionId,
+}
+
+/// The transaction is deleted, so it changes no more.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransactionDeletedError {
+    pub id: TransactionId,
+}
+
+/// The revision a change is based on is not the transaction's current one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaleRevisionError {
+    pub id: TransactionId,
+    pub base: RevisionNumber,
+    pub current: RevisionNumber,
+}
+
+/// The write would change the references of more account titles, partners,
+/// and tags than the storage can change at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TooManyChangesError;
+
+/// Why a write to a transaction was refused. Only recording refuses with
+/// `IdTaken`, and only updating and deleting with `NotFound`, `Deleted`, and
+/// `StaleRevision`. Deleting parses no content, so it refuses with none of
+/// `AccountTitleNotFound` to `Invalid`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteTransactionError {
+    NotAMember(NotAMemberError),
+    IdTaken(TransactionIdTakenError),
+    NotFound(TransactionNotFoundError),
+    Deleted(TransactionDeletedError),
+    StaleRevision(StaleRevisionError),
+    AccountTitleNotFound(AccountTitleNotFoundError),
+    TaxCategoryNotAllowed(TaxCategoryNotAllowedError),
+    PartnerNotFound(PartnerNotFoundError),
+    TagNotFound(TagNotFoundError),
+    Invalid(TransactionContentError),
+    FiscalYearNotFound(FiscalYearNotFoundError),
+    FiscalYearClosed(FiscalYearClosedError),
+    TooManyChanges(TooManyChangesError),
+    Conflict(ConflictError),
+    Storage(StorageError),
+}
+
+/// A transaction, with the names of the account titles, partners, and tags
+/// it names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedTransaction {
+    pub transaction: Transaction,
+    pub names: Names,
+}
+
+use WriteTransactionError as E;
+
+/// Records a new transaction under `id`, which the client chose. A retry, the
+/// same content under the same ID from the same user, returns the stored
+/// transaction instead of a refusal.
+pub async fn record_transaction<L: Ledger>(
+    ledger: &L,
+    principal: &Principal,
+    tenant_id: &TenantId,
+    id: TransactionId,
+    input: ContentInput,
+    at: DateTime<Utc>,
+) -> Result<NamedTransaction, WriteTransactionError> {
+    let books = open(ledger, principal, tenant_id).await?;
+    let own = books.own_items().await.map_err(E::Storage)?;
+    let content = content(input, &own)?;
+    let year = open_year(&books, FiscalYearId::of(content.date())).await?;
+    let recorded: Transaction =
+        LiveTransaction::create(id, content, principal.user_id().clone(), at).into();
+    let names = Names::new(&own);
+    match commit(
+        &books,
+        change(None, recorded.clone(), vec![year]),
+        names.clone(),
+    )
+    .await
+    {
+        Err(E::IdTaken(_)) => Ok(NamedTransaction {
+            transaction: retried(&books, &recorded).await?,
+            names,
+        }),
+        result => result,
+    }
+}
+
+/// The stored transaction `recorded` retries: one whose first revision has
+/// the same content and was recorded by the same user.
+async fn retried<B: Books>(books: &B, recorded: &Transaction) -> Result<Transaction, E> {
+    let id = recorded.id();
+    let taken = || E::IdTaken(TransactionIdTakenError { id: id.clone() });
+    let revisions = books.revisions(id).await.map_err(E::Storage)?;
+    let first = revisions.first().ok_or_else(taken)?;
+    let mine = recorded.current();
+    if first.content != mine.content || first.recorded_by != mine.recorded_by {
+        return Err(taken());
+    }
+    books
+        .transaction(id)
+        .await
+        .map_err(E::Storage)?
+        .ok_or_else(taken)
+}
+
+/// The tenant's books, opened only for a member.
+pub(crate) async fn open<L: Ledger>(
+    ledger: &L,
+    principal: &Principal,
+    tenant_id: &TenantId,
+) -> Result<L::Books, E> {
+    let access = principal.require_member(tenant_id).map_err(E::NotAMember)?;
+    ledger.open(&access).await.map_err(E::Storage)
+}
+
+/// The content `input` describes, each side's tax category parsed or taken
+/// from its account title's default. Refuses an account title, a partner, or a
+/// tag the tenant does not have or has deleted.
+pub(crate) fn content(input: ContentInput, own: &OwnItems) -> Result<TransactionContent, E> {
+    let standard = standard_account_titles();
+    let account_titles: Vec<&AccountTitle> = standard
+        .iter()
+        .chain(
+            own.account_titles
+                .iter()
+                .filter(|t| !t.deleted)
+                .map(|t| &t.value),
+        )
+        .collect();
+    let side = |input: SideInput| {
+        let account_title = account_titles
+            .iter()
+            .find(|account_title| account_title.id() == input.account_title_id)
+            .ok_or_else(|| {
+                E::AccountTitleNotFound(AccountTitleNotFoundError {
+                    id: input.account_title_id.clone(),
+                })
+            })?;
+        parse_side(account_title, input.amount, input.tax_category)
+            .map_err(E::TaxCategoryNotAllowed)
+    };
+    let lines = input
+        .lines
+        .into_iter()
+        .map(|line| {
+            Ok(Line {
+                sides: line.sides.try_map(&side)?,
+                memo: line.memo,
+            })
+        })
+        .collect::<Result<Vec<_>, E>>()?;
+    let live_partner = |id: &&PartnerId| {
+        own.partners
+            .iter()
+            .any(|p| !p.deleted && p.value.id == **id)
+    };
+    if let Some(id) = input.partners.iter().find(|id| !live_partner(id)) {
+        return Err(E::PartnerNotFound(PartnerNotFoundError { id: id.clone() }));
+    }
+    let live_tag = |id: &&TagId| own.tags.iter().any(|t| !t.deleted && t.value.id == **id);
+    if let Some(id) = input.tags.iter().find(|id| !live_tag(id)) {
+        return Err(E::TagNotFound(TagNotFoundError { id: id.clone() }));
+    }
+    TransactionContent::new(
+        input.date,
+        lines,
+        input.partners,
+        input.tags,
+        BTreeSet::new(),
+    )
+    .map_err(E::Invalid)
+}
+
+/// Fiscal year `id`, if the tenant has it and it is open.
+pub(crate) async fn open_year<B: Books>(books: &B, id: FiscalYearId) -> Result<OpenFiscalYear, E> {
+    books
+        .fiscal_year(id)
+        .await
+        .map_err(E::Storage)?
+        .ok_or(E::FiscalYearNotFound(FiscalYearNotFoundError { id }))?
+        .into_open()
+        .map_err(E::FiscalYearClosed)
+}
+
+/// The live transaction `id`, if `base` is its current revision.
+pub(crate) async fn current<B: Books>(
+    books: &B,
+    id: &TransactionId,
+    base: RevisionNumber,
+) -> Result<LiveTransaction, E> {
+    match books.transaction(id).await.map_err(E::Storage)? {
+        None => Err(E::NotFound(TransactionNotFoundError { id: id.clone() })),
+        Some(Transaction::Deleted(_)) => {
+            Err(E::Deleted(TransactionDeletedError { id: id.clone() }))
+        }
+        Some(Transaction::Live(live)) if live.current.number != base => {
+            Err(E::StaleRevision(StaleRevisionError {
+                id: id.clone(),
+                base,
+                current: live.current.number,
+            }))
+        }
+        Some(Transaction::Live(live)) => Ok(live),
+    }
+}
+
+/// The write that makes `transaction` current over `read`, the transaction as
+/// read before (`None` when `transaction` is new), in the fiscal years
+/// `years` of its dates before and after.
+pub(crate) fn change(
+    read: Option<&LiveTransaction>,
+    transaction: Transaction,
+    years: Vec<OpenFiscalYear>,
+) -> TransactionWrite {
+    let previous = read.map(|read| &read.current.content);
+    let next = match &transaction {
+        Transaction::Live(live) => Some(&live.current.content),
+        Transaction::Deleted(_) => None,
+    };
+    let summary_deltas = summary_deltas(previous, next);
+    let references = reference_changes(previous, next);
+    TransactionWrite {
+        based_on: read.map(|read| read.current.number),
+        transaction,
+        years,
+        summary_deltas,
+        references,
+    }
+}
+
+/// Applies `write`, returning its transaction with `names`.
+pub(crate) async fn commit<B: Books>(
+    books: &B,
+    write: TransactionWrite,
+    names: Names,
+) -> Result<NamedTransaction, E> {
+    match books.write_transaction(&write).await {
+        Ok(()) => Ok(NamedTransaction {
+            transaction: write.transaction,
+            names,
+        }),
+        Err(error) => Err(refusal(books, &write, error).await),
+    }
+}
+
+/// The refusal of `write`, which the storage turned down with `error`. A
+/// failed condition is checked again against what is stored now, so the
+/// refusal names what changed; if that check passes, another write won.
+async fn refusal<B: Books>(books: &B, write: &TransactionWrite, error: WriteError) -> E {
+    match error {
+        WriteError::Exists => E::IdTaken(TransactionIdTakenError {
+            id: write.transaction.id().clone(),
+        }),
+        WriteError::Stale => match write.based_on {
+            Some(base) => or_conflict(current(books, write.transaction.id(), base).await),
+            None => E::Conflict(ConflictError),
+        },
+        WriteError::FiscalYearChanged(id) => or_conflict(open_year(books, id).await),
+        WriteError::AccountTitleDeleted(id) => {
+            E::AccountTitleNotFound(AccountTitleNotFoundError { id })
+        }
+        WriteError::PartnerDeleted(id) => E::PartnerNotFound(PartnerNotFoundError { id }),
+        WriteError::TagDeleted(id) => E::TagNotFound(TagNotFoundError { id }),
+        WriteError::TooLarge => E::TooManyChanges(TooManyChangesError),
+        WriteError::Conflict => E::Conflict(ConflictError),
+        WriteError::Storage(error) => E::Storage(error),
+    }
+}
+
+fn or_conflict<T>(check: Result<T, E>) -> E {
+    check.err().unwrap_or(E::Conflict(ConflictError))
+}
+
 /// A side booked to `account_title`, with the tax category the client named
 /// parsed into the type the account title's category allows, or the account
-/// title's default when the client named none. Refuses 免税 on an asset or an
-/// expense, and anything but 対象外 on a liability or equity.
+/// title's default when the client named none.
 pub fn parse_side(
     account_title: &AccountTitle,
     amount: PositiveMonetaryAmount,
     tax_category: Option<TaxCategory>,
 ) -> Result<Side, TaxCategoryNotAllowedError> {
-    let not_allowed = |tax_category| TaxCategoryNotAllowedError {
-        account_title_id: account_title.id(),
+    let tax_category = tax_category
+        .or(account_title.default_tax_category())
+        .unwrap_or(TaxCategory::OutOfScope);
+    side(account_title.id(), amount, tax_category)
+}
+
+/// A side booked to account title `id` with `tax_category` parsed into the
+/// type the ID's category allows. Refuses 免税 on an asset or an expense, and
+/// anything but 対象外 on a liability or equity. The repository reads stored
+/// sides through it too.
+pub fn side(
+    id: AccountTitleId,
+    amount: PositiveMonetaryAmount,
+    tax_category: TaxCategory,
+) -> Result<Side, TaxCategoryNotAllowedError> {
+    let not_allowed = TaxCategoryNotAllowedError {
+        account_title_id: id.clone(),
         tax_category,
     };
-    let purchase = |default| match tax_category {
-        None => Ok(default),
-        Some(TaxCategory::Taxable10) => Ok(PurchaseTaxCategory::Taxable10),
-        Some(TaxCategory::Taxable8) => Ok(PurchaseTaxCategory::Taxable8),
-        Some(TaxCategory::NonTaxable) => Ok(PurchaseTaxCategory::NonTaxable),
-        Some(TaxCategory::OutOfScope) => Ok(PurchaseTaxCategory::OutOfScope),
-        Some(t @ TaxCategory::TaxExempt) => Err(not_allowed(t)),
+    let purchase = || match tax_category {
+        TaxCategory::Taxable10 => Ok(PurchaseTaxCategory::Taxable10),
+        TaxCategory::Taxable8 => Ok(PurchaseTaxCategory::Taxable8),
+        TaxCategory::NonTaxable => Ok(PurchaseTaxCategory::NonTaxable),
+        TaxCategory::OutOfScope => Ok(PurchaseTaxCategory::OutOfScope),
+        TaxCategory::TaxExempt => Err(not_allowed.clone()),
     };
     let out_of_scope = || match tax_category {
-        None | Some(TaxCategory::OutOfScope) => Ok(()),
-        Some(t) => Err(not_allowed(t)),
+        TaxCategory::OutOfScope => Ok(()),
+        _ => Err(not_allowed.clone()),
     };
-    Ok(match account_title {
-        AccountTitle::Asset(asset) => Side::Asset {
-            account_title_id: asset.id().clone(),
-            tax_category: purchase(asset.default_tax_category())?,
+    Ok(match id {
+        AccountTitleId::Asset(account_title_id) => Side::Asset {
+            account_title_id,
+            tax_category: purchase()?,
             amount,
         },
-        AccountTitle::Liability(liability) => {
+        AccountTitleId::Liability(account_title_id) => {
             out_of_scope()?;
             Side::Liability {
-                account_title_id: liability.id().clone(),
+                account_title_id,
                 amount,
             }
         }
-        AccountTitle::Equity(equity) => {
+        AccountTitleId::Equity(account_title_id) => {
             out_of_scope()?;
             Side::Equity {
-                account_title_id: equity.id().clone(),
+                account_title_id,
                 amount,
             }
         }
-        AccountTitle::Revenue(revenue) => Side::Revenue {
-            account_title_id: revenue.id().clone(),
-            tax_category: tax_category
-                .map_or(revenue.default_tax_category(), SalesTaxCategory::from),
+        AccountTitleId::Revenue(account_title_id) => Side::Revenue {
+            account_title_id,
+            tax_category: SalesTaxCategory::from(tax_category),
             amount,
         },
-        AccountTitle::Expense(expense) => Side::Expense {
-            account_title_id: expense.id().clone(),
-            tax_category: purchase(expense.default_tax_category())?,
+        AccountTitleId::Expense(account_title_id) => Side::Expense {
+            account_title_id,
+            tax_category: purchase()?,
             amount,
         },
     })
@@ -70,10 +409,572 @@ pub fn parse_side(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use domain::account_title::Category;
+    use domain::fiscal_year::{ConsumptionTaxMethod, FiscalYear};
+    use domain::ids::{AccountTitleIdSuffix, UserId};
     use domain::money::MonetaryAmount;
+    use domain::monthly_summary::{Month, SideTotals};
+    use domain::name::Name;
+    use domain::transaction::{LineSides, Revision};
 
     use super::*;
-    use crate::fixtures::{account_title, chart};
+    use crate::add_account_title::add_account_title;
+    use crate::change_account_title::{ChangeAccountTitleError, delete_account_title};
+    use crate::change_tag::delete_tag;
+    use crate::create_partner::create_partner;
+    use crate::create_tag::create_tag;
+    use crate::fakes::InMemoryLedger;
+    use crate::fixtures::{account_title, chart, member_of, tenant};
+
+    pub(crate) fn yen(amount: i64) -> PositiveMonetaryAmount {
+        PositiveMonetaryAmount::new(MonetaryAmount::new(amount).unwrap()).unwrap()
+    }
+
+    pub(crate) fn day(year: i32, month: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(year, month, day).unwrap()
+    }
+
+    pub(crate) fn at(seconds: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(seconds, 0).unwrap()
+    }
+
+    pub(crate) fn transaction_id(n: u8) -> TransactionId {
+        TransactionId::new(format!("00000000-0000-4000-8000-0000000000{n:02x}")).unwrap()
+    }
+
+    pub(crate) fn input_side(id: AccountTitleId, amount: i64) -> SideInput {
+        SideInput {
+            account_title_id: id,
+            amount: yen(amount),
+            tax_category: None,
+        }
+    }
+
+    /// A line debiting and crediting `amount` yen to the account titles named
+    /// `debit` and `credit`, standard or listed in `own`.
+    pub(crate) fn journal(
+        debit: AccountTitleId,
+        credit: AccountTitleId,
+        amount: i64,
+    ) -> Line<SideInput> {
+        Line {
+            sides: LineSides::Both {
+                debit: input_side(debit, amount),
+                credit: input_side(credit, amount),
+            },
+            memo: String::new(),
+        }
+    }
+
+    pub(crate) fn id_of(name: &str) -> AccountTitleId {
+        account_title(name).id()
+    }
+
+    pub(crate) fn input(date: NaiveDate, lines: Vec<Line<SideInput>>) -> ContentInput {
+        ContentInput {
+            date,
+            lines,
+            partners: BTreeSet::new(),
+            tags: BTreeSet::new(),
+        }
+    }
+
+    /// 消耗品費 against 現金, `amount` yen on `date`.
+    pub(crate) fn supplies(date: NaiveDate, amount: i64) -> ContentInput {
+        input(
+            date,
+            vec![journal(id_of("消耗品費"), id_of("現金"), amount)],
+        )
+    }
+
+    pub(crate) fn alice() -> Principal {
+        member_of(&["t-1"])
+    }
+
+    /// A ledger where tenant `t-1` has fiscal year 2026, open.
+    pub(crate) fn ledger() -> InMemoryLedger {
+        let ledger = InMemoryLedger::default();
+        let year = OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt);
+        ledger.put_fiscal_year(&tenant("t-1"), year.into());
+        ledger
+    }
+
+    pub(crate) async fn record(
+        ledger: &InMemoryLedger,
+        input: ContentInput,
+    ) -> Result<NamedTransaction, WriteTransactionError> {
+        record_transaction(
+            ledger,
+            &alice(),
+            &tenant("t-1"),
+            transaction_id(1),
+            input,
+            at(1),
+        )
+        .await
+    }
+
+    pub(crate) async fn stored(ledger: &InMemoryLedger, id: &TransactionId) -> Option<Transaction> {
+        let access = alice().require_member(&tenant("t-1")).unwrap();
+        let books = ledger.open(&access).await.unwrap();
+        books.transaction(id).await.unwrap()
+    }
+
+    /// Adds expense account title 書籍代 to tenant `t-1` and returns its ID.
+    pub(crate) async fn add_books(ledger: &InMemoryLedger) -> AccountTitleId {
+        let id = AccountTitleId::new(
+            Category::Expense,
+            AccountTitleIdSuffix::new("own-1").unwrap(),
+        );
+        let name = Name::new("書籍代").unwrap();
+        add_account_title(
+            ledger,
+            &alice(),
+            &tenant("t-1"),
+            id.clone(),
+            name,
+            "otherExpenses",
+            Some(TaxCategory::Taxable10),
+        )
+        .await
+        .unwrap();
+        id
+    }
+
+    pub(crate) async fn add_partner(ledger: &InMemoryLedger, id: &str) -> PartnerId {
+        let id = PartnerId::new(id).unwrap();
+        let name = Name::new(format!("取引先{}", id.as_str())).unwrap();
+        create_partner(ledger, &alice(), &tenant("t-1"), id.clone(), name)
+            .await
+            .unwrap();
+        id
+    }
+
+    pub(crate) async fn add_tag(ledger: &InMemoryLedger, id: &str) -> TagId {
+        let id = TagId::new(id).unwrap();
+        let name = Name::new(format!("タグ{}", id.as_str())).unwrap();
+        create_tag(ledger, &alice(), &tenant("t-1"), id.clone(), name)
+            .await
+            .unwrap();
+        id
+    }
+
+    #[tokio::test]
+    async fn records_a_balanced_transaction_as_its_first_revision_in_its_month() {
+        let ledger = ledger();
+
+        let recorded = record(&ledger, supplies(day(2026, 1, 15), 1_000))
+            .await
+            .unwrap();
+
+        let side = |name: &str| parse_side(&account_title(name), yen(1_000), None).unwrap();
+        let expected = Transaction::Live(LiveTransaction {
+            id: transaction_id(1),
+            current: Revision {
+                number: RevisionNumber::FIRST,
+                content: TransactionContent::new(
+                    day(2026, 1, 15),
+                    vec![Line {
+                        sides: LineSides::Both {
+                            debit: side("消耗品費"),
+                            credit: side("現金"),
+                        },
+                        memo: String::new(),
+                    }],
+                    BTreeSet::new(),
+                    BTreeSet::new(),
+                    BTreeSet::new(),
+                )
+                .unwrap(),
+                recorded_by: UserId::new("alice").unwrap(),
+                recorded_at: at(1),
+            },
+        });
+        assert_eq!(recorded.transaction, expected);
+        assert_eq!(
+            recorded.names.account_titles[&id_of("消耗品費")],
+            "消耗品費"
+        );
+        assert_eq!(stored(&ledger, &transaction_id(1)).await, Some(expected));
+        assert_eq!(
+            ledger.monthly_summary(&tenant("t-1"), Month::of(day(2026, 1, 1))),
+            BTreeMap::from([
+                (
+                    id_of("消耗品費"),
+                    SideTotals {
+                        debit: 1_000,
+                        credit: 0
+                    }
+                ),
+                (
+                    id_of("現金"),
+                    SideTotals {
+                        debit: 0,
+                        credit: 1_000
+                    }
+                ),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn takes_the_tax_category_the_client_names_unless_the_account_title_forbids_it() {
+        let ledger = ledger();
+        let side = |name: &str, tax_category| SideInput {
+            tax_category: Some(tax_category),
+            ..input_side(id_of(name), 1_000)
+        };
+        let line = |debit, credit| Line {
+            sides: LineSides::Both { debit, credit },
+            memo: "コピー用紙".to_owned(),
+        };
+
+        let allowed = record(
+            &ledger,
+            input(
+                day(2026, 1, 15),
+                vec![line(
+                    side("消耗品費", TaxCategory::Taxable8),
+                    side("現金", TaxCategory::OutOfScope),
+                )],
+            ),
+        )
+        .await
+        .unwrap();
+        let forbidden = record(
+            &ledger,
+            input(
+                day(2026, 1, 15),
+                vec![line(
+                    side("消耗品費", TaxCategory::Taxable8),
+                    side("未払金", TaxCategory::Taxable10),
+                )],
+            ),
+        )
+        .await;
+
+        let line = &allowed.transaction.current().content.lines()[0];
+        assert_eq!(
+            line.sides.debit().unwrap().tax_category(),
+            TaxCategory::Taxable8
+        );
+        assert_eq!(line.memo, "コピー用紙");
+        assert_eq!(
+            forbidden,
+            Err(E::TaxCategoryNotAllowed(TaxCategoryNotAllowedError {
+                account_title_id: id_of("未払金"),
+                tax_category: TaxCategory::Taxable10,
+            }))
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_lines_that_do_not_balance_or_number_outside_one_to_fifty() {
+        let ledger = ledger();
+        let debit = |amount| Line {
+            sides: LineSides::Debit(input_side(id_of("消耗品費"), amount)),
+            memo: String::new(),
+        };
+        let credit = |amount| Line {
+            sides: LineSides::Credit(input_side(id_of("現金"), amount)),
+            memo: String::new(),
+        };
+        let lines = |count| vec![journal(id_of("消耗品費"), id_of("現金"), 1); count];
+
+        let unbalanced = record(
+            &ledger,
+            input(day(2026, 1, 15), vec![debit(1_000), credit(999)]),
+        )
+        .await;
+        let none = record(&ledger, input(day(2026, 1, 15), vec![])).await;
+        let too_many = record(&ledger, input(day(2026, 1, 15), lines(51))).await;
+
+        assert_eq!(
+            unbalanced,
+            Err(E::Invalid(TransactionContentError::Unbalanced {
+                debit_total: 1_000,
+                credit_total: 999
+            }))
+        );
+        assert_eq!(none, Err(E::Invalid(TransactionContentError::NoLines)));
+        assert_eq!(
+            too_many,
+            Err(E::Invalid(TransactionContentError::TooManyLines {
+                count: 51
+            }))
+        );
+        assert_eq!(stored(&ledger, &transaction_id(1)).await, None);
+    }
+
+    #[tokio::test]
+    async fn refuses_an_account_title_partner_or_tag_the_tenant_lacks_or_deleted() {
+        let ledger = ledger();
+        let books = add_books(&ledger).await;
+        delete_account_title(&ledger, &alice(), &tenant("t-1"), books.clone())
+            .await
+            .unwrap();
+        let tag = add_tag(&ledger, "g-1").await;
+        delete_tag(&ledger, &alice(), &tenant("t-1"), tag.clone())
+            .await
+            .unwrap();
+        let with = |partners: &[&str], tags: &[TagId]| ContentInput {
+            partners: partners
+                .iter()
+                .map(|p| PartnerId::new(*p).unwrap())
+                .collect(),
+            tags: tags.iter().cloned().collect(),
+            ..supplies(day(2026, 1, 15), 1_000)
+        };
+
+        let account_title = record(
+            &ledger,
+            input(
+                day(2026, 1, 15),
+                vec![journal(books.clone(), id_of("現金"), 1)],
+            ),
+        )
+        .await;
+        let partner = record(&ledger, with(&["p-9"], &[])).await;
+        let tag = record(&ledger, with(&[], &[tag])).await;
+
+        assert_eq!(
+            account_title,
+            Err(E::AccountTitleNotFound(AccountTitleNotFoundError {
+                id: books
+            }))
+        );
+        assert_eq!(
+            partner,
+            Err(E::PartnerNotFound(PartnerNotFoundError {
+                id: PartnerId::new("p-9").unwrap()
+            }))
+        );
+        assert_eq!(
+            tag,
+            Err(E::TagNotFound(TagNotFoundError {
+                id: TagId::new("g-1").unwrap()
+            }))
+        );
+        assert_eq!(stored(&ledger, &transaction_id(1)).await, None);
+    }
+
+    #[tokio::test]
+    async fn refuses_a_date_in_a_fiscal_year_that_is_missing_or_closed() {
+        let ledger = ledger();
+        let closed = OpenFiscalYear::new(FiscalYearId::new(2027), ConsumptionTaxMethod::Exempt)
+            .close(UserId::new("alice").unwrap(), at(0));
+        ledger.put_fiscal_year(&tenant("t-1"), closed.into());
+
+        let missing = record(&ledger, supplies(day(2025, 12, 31), 1_000)).await;
+        let closed = record(&ledger, supplies(day(2027, 1, 1), 1_000)).await;
+
+        assert_eq!(
+            missing,
+            Err(E::FiscalYearNotFound(FiscalYearNotFoundError {
+                id: FiscalYearId::new(2025)
+            }))
+        );
+        assert_eq!(
+            closed,
+            Err(E::FiscalYearClosed(FiscalYearClosedError {
+                id: FiscalYearId::new(2027)
+            }))
+        );
+    }
+
+    #[tokio::test]
+    async fn returns_the_stored_transaction_when_its_recorder_retries_the_same_content() {
+        let ledger = ledger();
+        let bob = Principal::new(UserId::new("bob").unwrap(), vec![tenant("t-1")]);
+
+        let first = record(&ledger, supplies(day(2026, 1, 15), 1_000))
+            .await
+            .unwrap();
+        let retry = record_transaction(
+            &ledger,
+            &alice(),
+            &tenant("t-1"),
+            transaction_id(1),
+            supplies(day(2026, 1, 15), 1_000),
+            at(2),
+        )
+        .await;
+        let other_content = record(&ledger, supplies(day(2026, 1, 15), 1_200)).await;
+        let other_user = record_transaction(
+            &ledger,
+            &bob,
+            &tenant("t-1"),
+            transaction_id(1),
+            supplies(day(2026, 1, 15), 1_000),
+            at(2),
+        )
+        .await;
+
+        assert_eq!(retry.map(|named| named.transaction), Ok(first.transaction));
+        let taken = Err(E::IdTaken(TransactionIdTakenError {
+            id: transaction_id(1),
+        }));
+        assert_eq!(other_content, taken);
+        assert_eq!(other_user, taken);
+        assert_eq!(
+            ledger.monthly_summary(&tenant("t-1"), Month::of(day(2026, 1, 1)))[&id_of("現金")],
+            SideTotals {
+                debit: 0,
+                credit: 1_000
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn keeps_each_tenants_transactions_and_items_apart() {
+        let ledger = ledger();
+        let partner = add_partner(&ledger, "p-1").await;
+        let bob = member_of(&["t-2"]);
+        let year = OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt);
+        ledger.put_fiscal_year(&tenant("t-2"), year.into());
+        record(&ledger, supplies(day(2026, 1, 15), 1_000))
+            .await
+            .unwrap();
+
+        let own_id = record_transaction(
+            &ledger,
+            &bob,
+            &tenant("t-2"),
+            transaction_id(1),
+            supplies(day(2026, 1, 15), 500),
+            at(2),
+        )
+        .await;
+        let others_partner = record_transaction(
+            &ledger,
+            &bob,
+            &tenant("t-2"),
+            transaction_id(2),
+            ContentInput {
+                partners: BTreeSet::from([partner.clone()]),
+                ..supplies(day(2026, 1, 15), 500)
+            },
+            at(2),
+        )
+        .await;
+
+        assert!(own_id.is_ok(), "{own_id:?}");
+        assert_eq!(
+            others_partner,
+            Err(E::PartnerNotFound(PartnerNotFoundError { id: partner }))
+        );
+        let month = Month::of(day(2026, 1, 1));
+        assert_eq!(
+            ledger.monthly_summary(&tenant("t-1"), month)[&id_of("現金")].credit,
+            1_000
+        );
+        assert_eq!(
+            ledger.monthly_summary(&tenant("t-2"), month)[&id_of("現金")].credit,
+            500
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_a_non_member_without_opening_the_ledger() {
+        let ledger = ledger();
+
+        let recorded = record_transaction(
+            &ledger,
+            &alice(),
+            &tenant("t-2"),
+            transaction_id(1),
+            supplies(day(2026, 1, 15), 1),
+            at(1),
+        )
+        .await;
+
+        assert_eq!(
+            recorded,
+            Err(E::NotAMember(NotAMemberError {
+                tenant_id: tenant("t-2")
+            }))
+        );
+        assert!(ledger.opened().is_empty());
+    }
+
+    #[tokio::test]
+    async fn keeps_an_own_item_in_use_while_a_transaction_names_it() {
+        let ledger = ledger();
+        let books = add_books(&ledger).await;
+
+        record(
+            &ledger,
+            input(
+                day(2026, 1, 15),
+                vec![
+                    journal(books.clone(), id_of("現金"), 1),
+                    journal(books.clone(), id_of("現金"), 2),
+                ],
+            ),
+        )
+        .await
+        .unwrap();
+        let deleted = delete_account_title(&ledger, &alice(), &tenant("t-1"), books.clone()).await;
+
+        assert!(
+            matches!(deleted, Err(ChangeAccountTitleError::InUse(_))),
+            "{deleted:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_a_write_that_changes_more_references_than_the_storage_holds() {
+        let ledger = ledger();
+        let mut tags = BTreeSet::new();
+        for n in 0..97 {
+            tags.insert(add_tag(&ledger, &format!("g-{n:02}")).await);
+        }
+        let named = |tags: BTreeSet<TagId>| ContentInput {
+            tags,
+            ..supplies(day(2026, 1, 15), 1)
+        };
+        let fewer: BTreeSet<_> = tags.iter().skip(1).cloned().collect();
+
+        let too_many = record(&ledger, named(tags)).await;
+        let most = record(&ledger, named(fewer)).await;
+
+        assert_eq!(too_many, Err(E::TooManyChanges(TooManyChangesError)));
+        assert!(most.is_ok(), "{most:?}");
+    }
+
+    #[tokio::test]
+    async fn names_the_closed_year_when_a_year_changed_during_the_write_and_else_a_conflict() {
+        let ledger = ledger();
+        let access = alice().require_member(&tenant("t-1")).unwrap();
+        let books = ledger.open(&access).await.unwrap();
+        let open = OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt);
+        let write = change(
+            None,
+            record(&ledger, supplies(day(2026, 1, 15), 1))
+                .await
+                .unwrap()
+                .transaction,
+            vec![open.clone()],
+        );
+        let changed = WriteError::FiscalYearChanged(FiscalYearId::new(2026));
+
+        let still_open = refusal(&books, &write, changed.clone()).await;
+        ledger.put_fiscal_year(
+            &tenant("t-1"),
+            FiscalYear::from(open.close(UserId::new("bob").unwrap(), at(5))),
+        );
+        let now_closed = refusal(&books, &write, changed).await;
+
+        assert_eq!(still_open, E::Conflict(ConflictError));
+        assert_eq!(
+            now_closed,
+            E::FiscalYearClosed(FiscalYearClosedError {
+                id: FiscalYearId::new(2026)
+            })
+        );
+    }
 
     fn side(
         account_title: &AccountTitle,

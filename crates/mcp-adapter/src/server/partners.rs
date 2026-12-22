@@ -136,7 +136,7 @@ impl<L: Ledger + Send + 'static> LedgyServer<L> {
     }
 }
 
-fn partner_id(id: String) -> Result<PartnerId, ErrorData> {
+pub(super) fn partner_id(id: String) -> Result<PartnerId, ErrorData> {
     PartnerId::new(id).map_err(|_| ErrorData::invalid_params("取引先IDを指定してください。", None))
 }
 

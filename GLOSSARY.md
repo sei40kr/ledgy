@@ -25,7 +25,7 @@ One business event in a **Tenant**'s books, written as **Lines** whose debits an
 _Avoid_: Journal entry, voucher, draft
 
 **Line**:
-One row of a **Transaction**: a debit side, a credit side, or both, plus one memo. A side names an account title and a positive amount.
+One row of a **Transaction**: a debit side, a credit side, or both, plus one memo. A side names an account title, a positive amount, and a tax category its account title allows.
 _Avoid_: Posting, entry, split
 
 **Account Title**:

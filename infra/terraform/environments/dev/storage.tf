@@ -14,6 +14,27 @@ resource "aws_dynamodb_table" "ledgy" {
     type = "S"
   }
 
+  attribute {
+    name = "live_date_id"
+    type = "S"
+  }
+
+  # Live transactions by date and then ID. Only a live transaction's item carries live_date_id.
+  global_secondary_index {
+    name            = "live_by_date"
+    projection_type = "ALL"
+
+    key_schema {
+      attribute_name = "tenant_id"
+      key_type       = "HASH"
+    }
+
+    key_schema {
+      attribute_name = "live_date_id"
+      key_type       = "RANGE"
+    }
+  }
+
   point_in_time_recovery {
     enabled = true
   }
@@ -60,7 +81,7 @@ resource "aws_iam_role_policy" "tenant" {
           "dynamodb:UpdateItem",
           "dynamodb:ConditionCheckItem",
         ]
-        Resource  = aws_dynamodb_table.ledgy.arn
+        Resource  = [aws_dynamodb_table.ledgy.arn, "${aws_dynamodb_table.ledgy.arn}/index/*"]
         Condition = { "ForAllValues:StringEquals" = { "dynamodb:LeadingKeys" = ["$${aws:PrincipalTag/tenant_id}"] } }
       },
       {

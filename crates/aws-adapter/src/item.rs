@@ -37,3 +37,10 @@ pub(crate) fn malformed(item: &Item, problem: &str) -> StorageError {
         message: format!("item {sk} is malformed: {problem}"),
     }
 }
+
+pub(crate) fn number<T: std::str::FromStr>(item: &Item, name: &str) -> Result<T, StorageError> {
+    item.get(name)
+        .and_then(|value| value.as_n().ok())
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| malformed(item, &format!("no number attribute {name}")))
+}

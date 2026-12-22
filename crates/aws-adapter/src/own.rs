@@ -5,7 +5,8 @@
 //! - `refs` (number): how many live transactions have a current revision
 //!   that references the item, 0 when it is added. A transaction write that
 //!   starts or stops referencing it adds 1 or -1 to `refs` in the same
-//!   `TransactWriteItems`, conditioned on `deleted = false`.
+//!   `TransactWriteItems`, conditioned on `deleted = false`
+//!   ([`crate::transactions`]).
 //! - `deleted` (boolean): true once the item is soft-deleted. No item is ever
 //!   removed.
 //!
@@ -20,7 +21,7 @@
 //! on condition that it does not exist or is released. Renaming and deleting
 //! set `released` on the lock of the old name.
 
-use application::ports::{AddError, RenameError, StorageError, Stored, UpdateError};
+use application::ports::{AddError, OwnItem, RenameError, StorageError, Stored, UpdateError};
 use aws_sdk_dynamodb::error::{BuildError, SdkError};
 use aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError;
 use aws_sdk_dynamodb::types::builders::UpdateBuilder;
@@ -58,7 +59,7 @@ const LOCK_FREE: &str = "attribute_not_exists(sk) OR released = :true";
 const UNCHANGED_AND_UNUSED: &str = "#name = :name AND deleted = :false AND refs = :zero";
 
 impl Kind {
-    fn sk(&self, id: &str) -> String {
+    pub(crate) fn sk(&self, id: &str) -> String {
         format!("{}{id}", self.prefix)
     }
 
@@ -82,13 +83,30 @@ impl DynamoDbBooks {
         kind: &Kind,
         parse: impl Fn(&Item) -> Result<T, StorageError>,
     ) -> Result<Vec<T>, StorageError> {
-        let mut live = Vec::new();
-        for item in self.query(kind.prefix).await? {
-            if !deleted(&item)? {
-                live.push(parse(&item)?);
-            }
-        }
-        Ok(live)
+        let every = self.every(kind, parse).await?;
+        Ok(every
+            .into_iter()
+            .filter(|item| !item.deleted)
+            .map(|item| item.value)
+            .collect())
+    }
+
+    /// Every item of `kind`, deleted ones included, read by `parse`.
+    pub(crate) async fn every<T>(
+        &self,
+        kind: &Kind,
+        parse: impl Fn(&Item) -> Result<T, StorageError>,
+    ) -> Result<Vec<OwnItem<T>>, StorageError> {
+        let items = self.query(kind.prefix).await?;
+        items
+            .iter()
+            .map(|item| {
+                Ok(OwnItem {
+                    value: parse(item)?,
+                    deleted: deleted(item)?,
+                })
+            })
+            .collect()
     }
 
     /// The item of `kind` with `id` read by `parse`, unless it is deleted.
@@ -252,7 +270,7 @@ impl DynamoDbBooks {
         Ok(TransactWriteItem::builder().update(update).build())
     }
 
-    async fn transact(
+    pub(crate) async fn transact(
         &self,
         actions: Vec<TransactWriteItem>,
     ) -> Result<(), SdkError<TransactWriteItemsError>> {

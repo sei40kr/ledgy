@@ -1,10 +1,14 @@
+use std::collections::BTreeMap;
 use std::future::Future;
 
+use chrono::NaiveDate;
 use domain::account_title::AccountTitle;
 use domain::fiscal_year::{FiscalYear, OpenFiscalYear};
-use domain::ids::{AccountTitleId, FiscalYearId, PartnerId, TagId};
+use domain::ids::{AccountTitleId, FiscalYearId, PartnerId, RevisionNumber, TagId, TransactionId};
+use domain::monthly_summary::{AccountTitleTotals, Month};
 use domain::partner::Partner;
 use domain::tag::Tag;
+use domain::transaction::{LiveTransaction, ReferenceChanges, Revision, Transaction};
 
 use crate::principal::TenantAccess;
 
@@ -21,7 +25,7 @@ pub trait Ledger: Sync {
 }
 
 /// One tenant's books.
-pub trait Books: Send {
+pub trait Books: Send + Sync {
     /// Writes the year only if the tenant has no fiscal year with its ID.
     fn create_fiscal_year(
         &self,
@@ -123,6 +127,35 @@ pub trait Books: Send {
 
     /// Like [`Books::delete_account_title`], for a tag.
     fn delete_tag(&self, read: &Tag) -> impl Future<Output = Result<(), UpdateError>> + Send;
+
+    /// Every one of the tenant's own account titles, partners, and tags,
+    /// deleted ones included, in no particular order.
+    fn own_items(&self) -> impl Future<Output = Result<OwnItems, StorageError>> + Send;
+
+    /// The transaction with this ID at its current revision, live or deleted.
+    fn transaction(
+        &self,
+        id: &TransactionId,
+    ) -> impl Future<Output = Result<Option<Transaction>, StorageError>> + Send;
+
+    /// Every revision of the transaction with this ID, oldest first.
+    fn revisions(
+        &self,
+        id: &TransactionId,
+    ) -> impl Future<Output = Result<Vec<Revision>, StorageError>> + Send;
+
+    /// One page of the live transactions `query` selects, by date and then
+    /// ID.
+    fn live_transactions(
+        &self,
+        query: &TransactionQuery,
+    ) -> impl Future<Output = Result<TransactionPage, StorageError>> + Send;
+
+    /// Applies `write` all at once, or nothing of it.
+    fn write_transaction(
+        &self,
+        write: &TransactionWrite,
+    ) -> impl Future<Output = Result<(), WriteError>> + Send;
 }
 
 /// One of the tenant's own account titles, partners, or tags that is not
@@ -132,6 +165,94 @@ pub struct Stored<T> {
     pub value: T,
     /// Whether the current revision of a live transaction references it.
     pub in_use: bool,
+}
+
+/// One of the tenant's own account titles, partners, or tags, and whether it
+/// is deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnItem<T> {
+    pub value: T,
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OwnItems {
+    pub account_titles: Vec<OwnItem<AccountTitle>>,
+    pub partners: Vec<OwnItem<Partner>>,
+    pub tags: Vec<OwnItem<Tag>>,
+}
+
+/// Which live transactions to list. Each filter left `None` selects every
+/// transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransactionQuery {
+    /// The first date, inclusive.
+    pub from: Option<NaiveDate>,
+    /// The last date, inclusive.
+    pub to: Option<NaiveDate>,
+    /// Only transactions whose current revision books to this account title.
+    pub account_title_id: Option<AccountTitleId>,
+    /// Only transactions whose current revision names this partner.
+    pub partner_id: Option<PartnerId>,
+    /// Only transactions whose current revision names this tag.
+    pub tag_id: Option<TagId>,
+    /// Only transactions after this position, where an earlier page ended.
+    pub after: Option<Position>,
+    /// The most transactions the page holds, at least 1.
+    pub limit: usize,
+}
+
+/// A place in the date-then-ID order of live transactions: just after the
+/// transaction with `id`, dated `date`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Position {
+    pub date: NaiveDate,
+    pub id: TransactionId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransactionPage {
+    pub transactions: Vec<LiveTransaction>,
+    /// Where the next page starts, if more transactions may follow.
+    pub next: Option<Position>,
+}
+
+/// One write to a transaction: the revision it appends, and what that does to
+/// the monthly summaries and to the references of the tenant's own items.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransactionWrite {
+    /// The revision the write replaces as current, or `None` when it creates
+    /// the transaction.
+    pub based_on: Option<RevisionNumber>,
+    /// The transaction after the write, its new revision current.
+    pub transaction: Transaction,
+    /// The fiscal years the transaction's dates fall in before and after the
+    /// write, each as read open. The write is refused if any changed since.
+    pub years: Vec<OpenFiscalYear>,
+    pub summary_deltas: BTreeMap<Month, AccountTitleTotals>,
+    pub references: ReferenceChanges,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteError {
+    /// The write creates the transaction, and the tenant has one with its ID.
+    Exists,
+    /// The transaction's current revision is no longer the one the write is
+    /// based on.
+    Stale,
+    /// The fiscal year changed after it was read.
+    FiscalYearChanged(FiscalYearId),
+    /// An own account title the write starts referencing is deleted.
+    AccountTitleDeleted(AccountTitleId),
+    /// A partner the write starts referencing is deleted.
+    PartnerDeleted(PartnerId),
+    /// A tag the write starts referencing is deleted.
+    TagDeleted(TagId),
+    /// The write changes more items than the storage can change at once.
+    TooLarge,
+    /// A concurrent write to the same items won.
+    Conflict,
+    Storage(StorageError),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

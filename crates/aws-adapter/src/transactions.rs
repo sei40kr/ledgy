@@ -1,0 +1,1134 @@
+//! Transactions, their revisions, and the monthly summaries, each an item in
+//! the tenant's partition.
+//!
+//! A revision's item, at sort key `REV#<transaction ID>#<revision>` with the
+//! revision number padded to 20 digits so the items sort by it, holds:
+//!
+//! - `revision` (number), from 1.
+//! - `date` (string), `YYYY-MM-DD`.
+//! - `lines` (list), in order, each a map of `memo` (string) and, for each
+//!   side the line has, `debit` or `credit`: a map of `account_title_id`
+//!   (string), `amount` (number of yen, positive), and `tax_category` (string,
+//!   its spelling).
+//! - `partner_ids`, `tag_ids`, and `supporting_document_ids` (string sets),
+//!   each absent when empty, as DynamoDB has no empty set.
+//! - `recorded_by` (string, the user ID) and `recorded_at` (string, RFC 3339).
+//!
+//! A transaction's item, at sort key `TX#<transaction ID>`, holds a copy of
+//! its current revision's attributes and adds:
+//!
+//! - `deleted` (boolean).
+//! - `account_title_ids` (string set): every account title its lines book
+//!   to, which a listing filters on.
+//! - `live_date_id` (string), `<YYYY-MM-DD>#<transaction ID>`, only while the
+//!   transaction is live: the sort key of index [`LIVE_BY_DATE`], keyed by
+//!   `tenant_id`, so the index lists live transactions by date and then ID and
+//!   a deletion takes the transaction out of it.
+//!
+//! A month's summary, at sort key `MS#<YYYY-MM>`, holds one number attribute
+//! per account title and side, `debit#<account title ID>` and
+//! `credit#<account title ID>`: the yen booked to that side in the month.
+//! Writes `ADD` to them, which starts a missing item or attribute from 0, so
+//! an account title nothing was ever booked to has no attribute and one whose
+//! bookings were all undone holds 0. They are top-level attributes because
+//! DynamoDB cannot update a path inside a map that does not exist yet.
+//!
+//! Every write to a transaction is one `TransactWriteItems` of these actions,
+//! in this order:
+//!
+//! 1. A put of the transaction's item, conditioned on `attribute_not_exists(sk)`
+//!    when it creates the transaction and on `revision = :base`, the revision
+//!    the write is based on, otherwise.
+//! 2. A put of the new revision's item, conditioned on
+//!    `attribute_not_exists(sk)`.
+//! 3. A condition check of each fiscal year the transaction's dates fall in
+//!    before and after, on [`fiscal_years::UNCHANGED`] as read open.
+//! 4. `ADD refs :one` on each own account title, partner, and tag the write
+//!    starts referencing, and then `ADD refs :minus_one` on each it stops
+//!    referencing, both conditioned on `deleted = :false` ([`crate::own`]).
+//! 5. `ADD` of the deltas to the summary of each month the write changes.
+
+use std::collections::{BTreeSet, HashMap};
+use std::num::NonZeroU64;
+
+use application::ports::{
+    Position, StorageError, TransactionPage, TransactionQuery, TransactionWrite, WriteError,
+};
+use application::record_transaction::side;
+use aws_sdk_dynamodb::error::{BuildError, SdkError};
+use aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError;
+use aws_sdk_dynamodb::types::{AttributeValue, ConditionCheck, Put, TransactWriteItem, Update};
+use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
+use domain::account_title::TaxCategory;
+use domain::ids::{
+    EmptyIdError, PartnerId, RevisionNumber, SupportingDocumentId, TagId, TransactionId, UserId,
+};
+use domain::money::{MonetaryAmount, PositiveMonetaryAmount};
+use domain::monthly_summary::{AccountTitleTotals, Month};
+use domain::transaction::{
+    DeletedTransaction, Line, LineSides, LiveTransaction, Revision, Side, Transaction,
+    TransactionContent,
+};
+
+use crate::item::{Item, list, malformed, number, s, string};
+use crate::own::{ACCOUNT_TITLES, Kind, PARTNERS, TAGS};
+use crate::{DynamoDbBooks, fiscal_years, storage_error};
+
+pub(crate) const LIVE_BY_DATE: &str = "live_by_date";
+
+/// The most actions one `TransactWriteItems` takes.
+const MAX_ACTIONS: usize = 100;
+
+const PREFIX: &str = "TX#";
+
+pub(crate) fn sk(id: &TransactionId) -> String {
+    format!("{PREFIX}{}", id.as_str())
+}
+
+/// The prefix of the sort keys of every revision of transaction `id`.
+pub(crate) fn revisions_prefix(id: &TransactionId) -> String {
+    format!("REV#{}#", id.as_str())
+}
+
+fn revision_sk(id: &TransactionId, number: RevisionNumber) -> String {
+    format!("{}{:020}", revisions_prefix(id), number.get())
+}
+
+fn summary_sk(month: Month) -> String {
+    format!("MS#{:04}-{:02}", month.year(), month.month())
+}
+
+fn live_date_id(date: NaiveDate, id: &TransactionId) -> String {
+    format!("{date}#{}", id.as_str())
+}
+
+fn n(value: impl ToString) -> AttributeValue {
+    AttributeValue::N(value.to_string())
+}
+
+/// A string set of `values`, or `None` when there are none.
+fn string_set<'a>(values: impl IntoIterator<Item = &'a str>) -> Option<AttributeValue> {
+    let values: Vec<String> = values.into_iter().map(str::to_owned).collect();
+    (!values.is_empty()).then_some(AttributeValue::Ss(values))
+}
+
+fn side_item(side: &Side) -> AttributeValue {
+    AttributeValue::M(Item::from([
+        (
+            "account_title_id".to_owned(),
+            s(side.account_title_id().to_string()),
+        ),
+        ("amount".to_owned(), n(side.amount().value())),
+        ("tax_category".to_owned(), s(side.tax_category().spelling())),
+    ]))
+}
+
+fn line_item(line: &Line) -> AttributeValue {
+    let mut item = Item::from([("memo".to_owned(), s(&line.memo))]);
+    if let Some(debit) = line.sides.debit() {
+        item.insert("debit".to_owned(), side_item(debit));
+    }
+    if let Some(credit) = line.sides.credit() {
+        item.insert("credit".to_owned(), side_item(credit));
+    }
+    AttributeValue::M(item)
+}
+
+/// The attributes of a revision, which the transaction's item copies.
+fn revision_attributes(revision: &Revision) -> Item {
+    let content = &revision.content;
+    let mut item = Item::from([
+        ("revision".to_owned(), n(revision.number.get())),
+        ("date".to_owned(), s(content.date().to_string())),
+        (
+            "lines".to_owned(),
+            AttributeValue::L(content.lines().iter().map(line_item).collect()),
+        ),
+        ("recorded_by".to_owned(), s(revision.recorded_by.as_str())),
+        (
+            "recorded_at".to_owned(),
+            s(revision
+                .recorded_at
+                .to_rfc3339_opts(SecondsFormat::AutoSi, true)),
+        ),
+    ]);
+    let sets = [
+        (
+            "partner_ids",
+            string_set(content.partners().iter().map(|id| id.as_str())),
+        ),
+        (
+            "tag_ids",
+            string_set(content.tags().iter().map(|id| id.as_str())),
+        ),
+        (
+            "supporting_document_ids",
+            string_set(content.supporting_documents().iter().map(|id| id.as_str())),
+        ),
+    ];
+    for (name, set) in sets {
+        if let Some(set) = set {
+            item.insert(name.to_owned(), set);
+        }
+    }
+    item
+}
+
+impl DynamoDbBooks {
+    fn revision_item(&self, id: &TransactionId, revision: &Revision) -> Item {
+        let mut item = self.key(revision_sk(id, revision.number));
+        item.extend(revision_attributes(revision));
+        item
+    }
+
+    fn transaction_item(&self, transaction: &Transaction) -> Item {
+        let (id, current) = (transaction.id(), transaction.current());
+        let mut item = self.key(sk(id));
+        item.extend(revision_attributes(current));
+        let account_title_ids: Vec<String> = current
+            .content
+            .account_title_ids()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        item.extend([
+            (
+                "deleted".to_owned(),
+                AttributeValue::Bool(matches!(transaction, Transaction::Deleted(_))),
+            ),
+            (
+                "account_title_ids".to_owned(),
+                AttributeValue::Ss(account_title_ids),
+            ),
+        ]);
+        if let Transaction::Live(_) = transaction {
+            item.insert(
+                "live_date_id".to_owned(),
+                s(live_date_id(current.content.date(), id)),
+            );
+        }
+        item
+    }
+
+    /// Applies `write` in one `TransactWriteItems`.
+    pub(crate) async fn write(&self, write: &TransactionWrite) -> Result<(), WriteError> {
+        let references = &write.references;
+        let count = 2
+            + write.years.len()
+            + references.added.len()
+            + references.removed.len()
+            + write.summary_deltas.len();
+        if count > MAX_ACTIONS {
+            return Err(WriteError::TooLarge);
+        }
+        let (actions, refusals): (Vec<_>, Vec<_>) = self
+            .actions(write)
+            .map_err(|error| WriteError::Storage(storage_error(error)))?
+            .into_iter()
+            .unzip();
+        self.transact(actions).await.map_err(|error| {
+            refusal(&error, &refusals).unwrap_or_else(|| WriteError::Storage(storage_error(error)))
+        })
+    }
+
+    /// Each action of `write`, with what a failure of its condition refuses.
+    fn actions(
+        &self,
+        write: &TransactionWrite,
+    ) -> Result<Vec<(TransactWriteItem, Option<WriteError>)>, BuildError> {
+        let transaction = &write.transaction;
+        let (condition, refusal) = match write.based_on {
+            None => ("attribute_not_exists(sk)", WriteError::Exists),
+            Some(_) => ("revision = :base", WriteError::Stale),
+        };
+        let base = write
+            .based_on
+            .map(|base| Item::from([(":base".to_owned(), n(base.get()))]));
+        let put = Put::builder()
+            .table_name(&self.table_name)
+            .set_item(Some(self.transaction_item(transaction)))
+            .condition_expression(condition)
+            .set_expression_attribute_values(base)
+            .build()?;
+        let revision = Put::builder()
+            .table_name(&self.table_name)
+            .set_item(Some(
+                self.revision_item(transaction.id(), transaction.current()),
+            ))
+            .condition_expression("attribute_not_exists(sk)")
+            .build()?;
+        let mut actions = vec![
+            (
+                TransactWriteItem::builder().put(put).build(),
+                Some(refusal.clone()),
+            ),
+            (
+                TransactWriteItem::builder().put(revision).build(),
+                Some(refusal),
+            ),
+        ];
+        for year in &write.years {
+            let check = ConditionCheck::builder()
+                .table_name(&self.table_name)
+                .set_key(Some(self.key(fiscal_years::sk(year.id()))))
+                .condition_expression(fiscal_years::UNCHANGED)
+                .set_expression_attribute_values(Some(fiscal_years::values(&year.clone().into())))
+                .build()?;
+            actions.push((
+                TransactWriteItem::builder().condition_check(check).build(),
+                Some(WriteError::FiscalYearChanged(year.id())),
+            ));
+        }
+        for (references, delta) in [
+            (&write.references.added, 1),
+            (&write.references.removed, -1),
+        ] {
+            // Only an item the write starts referencing can have been deleted.
+            let refused = |error| (delta > 0).then_some(error);
+            for id in &references.account_titles {
+                actions.push((
+                    self.count(&ACCOUNT_TITLES, &id.to_string(), delta)?,
+                    refused(WriteError::AccountTitleDeleted(id.clone())),
+                ));
+            }
+            for id in &references.partners {
+                actions.push((
+                    self.count(&PARTNERS, id.as_str(), delta)?,
+                    refused(WriteError::PartnerDeleted(id.clone())),
+                ));
+            }
+            for id in &references.tags {
+                actions.push((
+                    self.count(&TAGS, id.as_str(), delta)?,
+                    refused(WriteError::TagDeleted(id.clone())),
+                ));
+            }
+        }
+        for (month, totals) in &write.summary_deltas {
+            actions.push((self.add_to_summary(*month, totals)?, None));
+        }
+        Ok(actions)
+    }
+
+    /// Adds `delta` to the `refs` of the item of `kind` with `id`, unless it
+    /// is deleted.
+    fn count(&self, kind: &Kind, id: &str, delta: i64) -> Result<TransactWriteItem, BuildError> {
+        let update = Update::builder()
+            .table_name(&self.table_name)
+            .set_key(Some(self.key(kind.sk(id))))
+            .update_expression("ADD refs :delta")
+            .condition_expression("deleted = :false")
+            .expression_attribute_values(":delta", n(delta))
+            .expression_attribute_values(":false", AttributeValue::Bool(false))
+            .build()?;
+        Ok(TransactWriteItem::builder().update(update).build())
+    }
+
+    fn add_to_summary(
+        &self,
+        month: Month,
+        totals: &AccountTitleTotals,
+    ) -> Result<TransactWriteItem, BuildError> {
+        let mut names = HashMap::new();
+        let mut values = HashMap::new();
+        let mut adds = Vec::new();
+        for (id, totals) in totals {
+            for (side, yen) in [("debit", totals.debit), ("credit", totals.credit)] {
+                if yen == 0 {
+                    continue;
+                }
+                let index = adds.len();
+                names.insert(format!("#a{index}"), format!("{side}#{id}"));
+                values.insert(format!(":a{index}"), n(yen));
+                adds.push(format!("#a{index} :a{index}"));
+            }
+        }
+        let update = Update::builder()
+            .table_name(&self.table_name)
+            .set_key(Some(self.key(summary_sk(month))))
+            .update_expression(format!("ADD {}", adds.join(", ")))
+            .set_expression_attribute_names(Some(names))
+            .set_expression_attribute_values(Some(values))
+            .build()?;
+        Ok(TransactWriteItem::builder().update(update).build())
+    }
+
+    /// One page of the live transactions `query` selects, read from index
+    /// [`LIVE_BY_DATE`].
+    pub(crate) async fn live_page(
+        &self,
+        query: &TransactionQuery,
+    ) -> Result<TransactionPage, StorageError> {
+        let mut values = Item::from([(":tenant_id".to_owned(), s(self.tenant_id.as_str()))]);
+        // `$` sorts right after `#`, so `<to>$` follows every key dated `to`.
+        let from = query.from.map(|from| from.to_string());
+        let through = query.to.map(|to| format!("{to}$"));
+        let range = match (&from, &through) {
+            (Some(_), Some(_)) => " AND live_date_id BETWEEN :from AND :through",
+            (Some(_), None) => " AND live_date_id >= :from",
+            (None, Some(_)) => " AND live_date_id <= :through",
+            (None, None) => "",
+        };
+        for (name, value) in [(":from", from), (":through", through)] {
+            if let Some(value) = value {
+                values.insert(name.to_owned(), s(value));
+            }
+        }
+        let filters = [
+            (
+                "account_title_ids",
+                query.account_title_id.as_ref().map(ToString::to_string),
+            ),
+            (
+                "partner_ids",
+                query.partner_id.as_ref().map(|id| id.as_str().to_owned()),
+            ),
+            (
+                "tag_ids",
+                query.tag_id.as_ref().map(|id| id.as_str().to_owned()),
+            ),
+        ];
+        let mut conditions = Vec::new();
+        for (set, id) in filters {
+            if let Some(id) = id {
+                conditions.push(format!("contains({set}, :{set})"));
+                values.insert(format!(":{set}"), s(id));
+            }
+        }
+        let filter = (!conditions.is_empty()).then(|| conditions.join(" AND "));
+        let mut start = query.after.as_ref().map(|after| self.index_key(after));
+        let mut transactions: Vec<LiveTransaction> = Vec::new();
+        loop {
+            let output = self
+                .dynamodb
+                .query()
+                .table_name(&self.table_name)
+                .index_name(LIVE_BY_DATE)
+                .key_condition_expression(format!("tenant_id = :tenant_id{range}"))
+                .set_filter_expression(filter.clone())
+                .set_expression_attribute_values(Some(values.clone()))
+                .set_exclusive_start_key(start)
+                .limit(i32::try_from(query.limit + 1).unwrap_or(i32::MAX))
+                .send()
+                .await
+                .map_err(storage_error)?;
+            for item in output.items.unwrap_or_default() {
+                if let Some(last) = transactions
+                    .last()
+                    .filter(|_| transactions.len() == query.limit)
+                {
+                    let next = Position {
+                        date: last.current.content.date(),
+                        id: last.id.clone(),
+                    };
+                    return Ok(TransactionPage {
+                        transactions,
+                        next: Some(next),
+                    });
+                }
+                match transaction(&item)? {
+                    Transaction::Live(live) => transactions.push(live),
+                    Transaction::Deleted(_) => {
+                        return Err(malformed(
+                            &item,
+                            "a deleted transaction is in the live index",
+                        ));
+                    }
+                }
+            }
+            start = output.last_evaluated_key;
+            if start.is_none() {
+                return Ok(TransactionPage {
+                    transactions,
+                    next: None,
+                });
+            }
+        }
+    }
+
+    /// The key in index [`LIVE_BY_DATE`] of the transaction at `position`.
+    fn index_key(&self, position: &Position) -> Item {
+        let mut key = self.key(sk(&position.id));
+        key.insert(
+            "live_date_id".to_owned(),
+            s(live_date_id(position.date, &position.id)),
+        );
+        key
+    }
+}
+
+/// What turned the write down: the refusal of the first action whose
+/// condition failed, else a conflict with a concurrent write, else `None`.
+fn refusal<R>(
+    error: &SdkError<TransactWriteItemsError, R>,
+    refusals: &[Option<WriteError>],
+) -> Option<WriteError> {
+    let Some(TransactWriteItemsError::TransactionCanceledException(canceled)) =
+        error.as_service_error()
+    else {
+        return None;
+    };
+    let reasons = canceled.cancellation_reasons();
+    let failed = reasons
+        .iter()
+        .zip(refusals)
+        .filter(|(reason, _)| reason.code() == Some("ConditionalCheckFailed"))
+        .find_map(|(_, refusal)| refusal.clone());
+    let conflict = reasons
+        .iter()
+        .any(|reason| reason.code() == Some("TransactionConflict"));
+    failed.or(conflict.then_some(WriteError::Conflict))
+}
+
+/// A transaction's item: its current revision, live or deleted.
+pub(crate) fn transaction(item: &Item) -> Result<Transaction, StorageError> {
+    let id = string(item, "sk")?
+        .strip_prefix(PREFIX)
+        .and_then(|id| TransactionId::new(id).ok())
+        .ok_or_else(|| malformed(item, "the sort key holds no transaction ID"))?;
+    let current = revision(item)?;
+    let deleted = item
+        .get("deleted")
+        .and_then(|deleted| deleted.as_bool().ok())
+        .ok_or_else(|| malformed(item, "no boolean attribute deleted"))?;
+    Ok(if *deleted {
+        DeletedTransaction { id, current }.into()
+    } else {
+        LiveTransaction { id, current }.into()
+    })
+}
+
+pub(crate) fn revision(item: &Item) -> Result<Revision, StorageError> {
+    let number = NonZeroU64::new(number(item, "revision")?)
+        .map(RevisionNumber::new)
+        .ok_or_else(|| malformed(item, "revision 0"))?;
+    let recorded_by = UserId::new(string(item, "recorded_by")?)
+        .map_err(|_| malformed(item, "no user recorded the revision"))?;
+    let recorded_at = DateTime::parse_from_rfc3339(string(item, "recorded_at")?)
+        .map_err(|_| malformed(item, "recorded_at is not RFC 3339"))?
+        .with_timezone(&Utc);
+    Ok(Revision {
+        number,
+        content: content(item)?,
+        recorded_by,
+        recorded_at,
+    })
+}
+
+fn content(item: &Item) -> Result<TransactionContent, StorageError> {
+    let date = string(item, "date")?
+        .parse()
+        .map_err(|_| malformed(item, "date is not YYYY-MM-DD"))?;
+    let lines = list(item, "lines")?
+        .iter()
+        .map(|line| {
+            line.as_m()
+                .map_err(|_| malformed(item, "a line is not a map"))
+                .and_then(|line| self::line(item, line))
+        })
+        .collect::<Result<_, _>>()?;
+    let partners = ids(item, "partner_ids", PartnerId::new)?;
+    let tags = ids(item, "tag_ids", TagId::new)?;
+    let documents = ids(item, "supporting_document_ids", SupportingDocumentId::new)?;
+    TransactionContent::new(date, lines, partners, tags, documents)
+        .map_err(|error| malformed(item, &format!("{error:?}")))
+}
+
+/// The IDs in string set `name`, none when it is absent.
+fn ids<T: Ord>(
+    item: &Item,
+    name: &str,
+    new: impl Fn(String) -> Result<T, EmptyIdError>,
+) -> Result<BTreeSet<T>, StorageError> {
+    let Some(set) = item.get(name) else {
+        return Ok(BTreeSet::new());
+    };
+    let set = set
+        .as_ss()
+        .map_err(|_| malformed(item, &format!("{name} is not a string set")))?;
+    set.iter()
+        .map(|id| new(id.clone()).map_err(|_| malformed(item, &format!("an empty ID in {name}"))))
+        .collect()
+}
+
+fn line(item: &Item, line: &Item) -> Result<Line, StorageError> {
+    let side = |name: &str| {
+        line.get(name)
+            .map(|side| {
+                side.as_m()
+                    .map_err(|_| malformed(item, &format!("{name} is not a map")))
+                    .and_then(|side| self::side_of(item, side))
+            })
+            .transpose()
+    };
+    let sides = match (side("debit")?, side("credit")?) {
+        (Some(debit), Some(credit)) => LineSides::Both { debit, credit },
+        (Some(debit), None) => LineSides::Debit(debit),
+        (None, Some(credit)) => LineSides::Credit(credit),
+        (None, None) => return Err(malformed(item, "a line has no side")),
+    };
+    Ok(Line {
+        sides,
+        memo: string(line, "memo")?.to_owned(),
+    })
+}
+
+fn side_of(item: &Item, map: &Item) -> Result<Side, StorageError> {
+    let id = string(map, "account_title_id")?
+        .parse()
+        .map_err(|_| malformed(item, "a side names no account title ID"))?;
+    let amount = MonetaryAmount::new(number(map, "amount")?)
+        .ok()
+        .and_then(|amount| PositiveMonetaryAmount::new(amount).ok())
+        .ok_or_else(|| malformed(item, "a side's amount is not a positive safe integer"))?;
+    let tax_category = TaxCategory::from_spelling(string(map, "tax_category")?)
+        .ok_or_else(|| malformed(item, "unknown tax category"))?;
+    side(id, amount, tax_category).map_err(|error| malformed(item, &format!("{error:?}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use application::ports::Books;
+    use aws_sdk_dynamodb::operation::get_item::GetItemOutput;
+    use aws_sdk_dynamodb::operation::query::QueryOutput;
+    use aws_smithy_mocks::mock;
+    use domain::fiscal_year::{ConsumptionTaxMethod, OpenFiscalYear};
+    use domain::ids::{AccountTitleId, FiscalYearId};
+    use domain::monthly_summary::summary_deltas;
+    use domain::transaction::reference_changes;
+
+    use super::*;
+    use crate::tests::{Transactions, books, canceled, committed, expense_u, key, transact};
+
+    fn transaction_id(n: u8) -> TransactionId {
+        TransactionId::new(format!("00000000-0000-4000-8000-0000000000{n:02x}")).unwrap()
+    }
+
+    fn own() -> AccountTitleId {
+        expense_u("書籍代").id()
+    }
+
+    fn cash() -> AccountTitleId {
+        "asset_cash".parse().unwrap()
+    }
+
+    fn yen(amount: i64) -> PositiveMonetaryAmount {
+        PositiveMonetaryAmount::new(MonetaryAmount::new(amount).unwrap()).unwrap()
+    }
+
+    fn date(month: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, month, day).unwrap()
+    }
+
+    /// 書籍代, one of the tenant's own, against 現金 for 1,000 yen on `date`,
+    /// naming partner p-1 and tag g-1.
+    fn content(date: NaiveDate) -> TransactionContent {
+        let line = Line {
+            sides: LineSides::Both {
+                debit: side(own(), yen(1_000), TaxCategory::Taxable10).unwrap(),
+                credit: side(cash(), yen(1_000), TaxCategory::OutOfScope).unwrap(),
+            },
+            memo: "技術書".to_owned(),
+        };
+        TransactionContent::new(
+            date,
+            vec![line],
+            BTreeSet::from([PartnerId::new("p-1").unwrap()]),
+            BTreeSet::from([TagId::new("g-1").unwrap()]),
+            BTreeSet::new(),
+        )
+        .unwrap()
+    }
+
+    fn recorded(n: u8, date: NaiveDate) -> LiveTransaction {
+        LiveTransaction::create(
+            transaction_id(n),
+            content(date),
+            UserId::new("u-1").unwrap(),
+            DateTime::from_timestamp(1_767_225_600, 0).unwrap(),
+        )
+    }
+
+    fn year() -> OpenFiscalYear {
+        OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::General)
+    }
+
+    /// The write that records transaction 1 on 2026-01-15.
+    fn creation() -> TransactionWrite {
+        let recorded = recorded(1, date(1, 15));
+        let next = Some(&recorded.current.content);
+        TransactionWrite {
+            based_on: None,
+            summary_deltas: summary_deltas(None, next),
+            references: reference_changes(None, next),
+            years: vec![year()],
+            transaction: recorded.into(),
+        }
+    }
+
+    /// The write that deletes transaction 1, based on its first revision.
+    fn deletion() -> TransactionWrite {
+        let recorded = recorded(1, date(1, 15));
+        let previous = Some(&recorded.current.content);
+        let deleted = recorded.delete(
+            UserId::new("u-2").unwrap(),
+            DateTime::from_timestamp(1_767_225_601, 500_000_000).unwrap(),
+        );
+        TransactionWrite {
+            based_on: Some(RevisionNumber::FIRST),
+            summary_deltas: summary_deltas(previous, None),
+            references: reference_changes(previous, None),
+            years: vec![year()],
+            transaction: deleted.into(),
+        }
+    }
+
+    fn ss(values: &[&str]) -> AttributeValue {
+        AttributeValue::Ss(values.iter().map(|v| (*v).to_owned()).collect())
+    }
+
+    /// The attributes of the first revision of transaction 1.
+    fn first_revision() -> Item {
+        let side = |id: &str, tax: &str| {
+            AttributeValue::M(Item::from([
+                ("account_title_id".to_owned(), s(id)),
+                ("amount".to_owned(), n(1_000)),
+                ("tax_category".to_owned(), s(tax)),
+            ]))
+        };
+        Item::from([
+            ("revision".to_owned(), n(1)),
+            ("date".to_owned(), s("2026-01-15")),
+            (
+                "lines".to_owned(),
+                AttributeValue::L(vec![AttributeValue::M(Item::from([
+                    ("memo".to_owned(), s("技術書")),
+                    ("debit".to_owned(), side("expense_u", "taxable10")),
+                    ("credit".to_owned(), side("asset_cash", "outOfScope")),
+                ]))]),
+            ),
+            ("partner_ids".to_owned(), ss(&["p-1"])),
+            ("tag_ids".to_owned(), ss(&["g-1"])),
+            ("recorded_by".to_owned(), s("u-1")),
+            ("recorded_at".to_owned(), s("2026-01-01T00:00:00Z")),
+        ])
+    }
+
+    /// The names and values an update's `ADD` clause adds, by attribute name.
+    fn added(update: &Update) -> HashMap<String, AttributeValue> {
+        let names = update.expression_attribute_names().unwrap();
+        let values = update.expression_attribute_values().unwrap();
+        update
+            .update_expression()
+            .strip_prefix("ADD ")
+            .unwrap()
+            .split(", ")
+            .map(|pair| {
+                let (name, value) = pair.split_once(' ').unwrap();
+                (names[name].clone(), values[value].clone())
+            })
+            .collect()
+    }
+
+    /// The key and the `refs` change of a reference count's update.
+    fn counted(action: &TransactWriteItem) -> (Item, AttributeValue) {
+        let update = action.update().unwrap();
+        assert_eq!(update.update_expression(), "ADD refs :delta");
+        assert_eq!(update.condition_expression(), Some("deleted = :false"));
+        let values = update.expression_attribute_values().unwrap();
+        assert_eq!(values[":false"], AttributeValue::Bool(false));
+        (update.key().clone(), values[":delta"].clone())
+    }
+
+    #[tokio::test]
+    async fn records_a_transaction_its_revision_references_and_summary_in_one_transaction() {
+        let sent = Transactions::default();
+        let books = books(&[&transact(&sent).then_output(committed)]).await;
+
+        assert_eq!(books.write_transaction(&creation()).await, Ok(()));
+
+        let sent = sent.lock().unwrap();
+        let [item, revision, year, at, pt, tg, summary] = sent[0].as_slice() else {
+            panic!("{:?}", sent[0]);
+        };
+        let put = item.put().unwrap();
+        let mut expected = key("TX#00000000-0000-4000-8000-000000000001");
+        expected.extend(first_revision());
+        expected.extend([
+            ("deleted".to_owned(), AttributeValue::Bool(false)),
+            (
+                "account_title_ids".to_owned(),
+                ss(&["asset_cash", "expense_u"]),
+            ),
+            (
+                "live_date_id".to_owned(),
+                s("2026-01-15#00000000-0000-4000-8000-000000000001"),
+            ),
+        ]);
+        assert_eq!(put.item(), &expected);
+        assert_eq!(put.condition_expression(), Some("attribute_not_exists(sk)"));
+        let put = revision.put().unwrap();
+        let mut expected = key("REV#00000000-0000-4000-8000-000000000001#00000000000000000001");
+        expected.extend(first_revision());
+        assert_eq!(put.item(), &expected);
+        assert_eq!(put.condition_expression(), Some("attribute_not_exists(sk)"));
+        let check = year.condition_check().unwrap();
+        assert_eq!(check.key(), &key("FY#2026"));
+        assert_eq!(
+            check.condition_expression(),
+            "size(closing_records) = :count AND consumption_tax_method = :method"
+        );
+        assert_eq!(
+            check.expression_attribute_values(),
+            Some(&Item::from([
+                (":count".to_owned(), n(0)),
+                (":method".to_owned(), s("general")),
+            ]))
+        );
+        assert_eq!(counted(at), (key("AT#expense_u"), n(1)));
+        assert_eq!(counted(pt), (key("PT#p-1"), n(1)));
+        assert_eq!(counted(tg), (key("TG#g-1"), n(1)));
+        let summary = summary.update().unwrap();
+        assert_eq!(summary.key(), &key("MS#2026-01"));
+        assert_eq!(summary.condition_expression(), None);
+        assert_eq!(
+            added(summary),
+            HashMap::from([
+                ("debit#expense_u".to_owned(), n(1_000)),
+                ("credit#asset_cash".to_owned(), n(1_000)),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn deletes_on_the_base_revision_and_takes_the_transaction_out_of_the_index() {
+        let sent = Transactions::default();
+        let books = books(&[&transact(&sent).then_output(committed)]).await;
+
+        assert_eq!(books.write_transaction(&deletion()).await, Ok(()));
+
+        let sent = sent.lock().unwrap();
+        let [item, revision, _, at, pt, tg, summary] = sent[0].as_slice() else {
+            panic!("{:?}", sent[0]);
+        };
+        let put = item.put().unwrap();
+        assert_eq!(put.condition_expression(), Some("revision = :base"));
+        assert_eq!(
+            put.expression_attribute_values(),
+            Some(&Item::from([(":base".to_owned(), n(1))]))
+        );
+        assert_eq!(put.item()["deleted"], AttributeValue::Bool(true));
+        assert_eq!(put.item()["revision"], n(2));
+        assert!(!put.item().contains_key("live_date_id"), "{:?}", put.item());
+        let revision = revision.put().unwrap().item();
+        assert_eq!(
+            revision["sk"],
+            s("REV#00000000-0000-4000-8000-000000000001#00000000000000000002")
+        );
+        assert_eq!(revision["recorded_by"], s("u-2"));
+        assert_eq!(revision["recorded_at"], s("2026-01-01T00:00:01.500Z"));
+        assert!(!revision.contains_key("deleted"));
+        assert_eq!(counted(at), (key("AT#expense_u"), n(-1)));
+        assert_eq!(counted(pt), (key("PT#p-1"), n(-1)));
+        assert_eq!(counted(tg), (key("TG#g-1"), n(-1)));
+        assert_eq!(
+            added(summary.update().unwrap()),
+            HashMap::from([
+                ("debit#expense_u".to_owned(), n(-1_000)),
+                ("credit#asset_cash".to_owned(), n(-1_000)),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_by_the_first_action_whose_condition_failed() {
+        let sent = Transactions::default();
+        let failing = |codes| transact(&sent).then_error(canceled(codes));
+        let books = books(&[
+            &failing(&[
+                "ConditionalCheckFailed",
+                "ConditionalCheckFailed",
+                "None",
+                "None",
+                "None",
+                "None",
+                "None",
+            ]),
+            &failing(&[
+                "None",
+                "None",
+                "ConditionalCheckFailed",
+                "None",
+                "None",
+                "None",
+                "None",
+            ]),
+            &failing(&[
+                "None",
+                "None",
+                "None",
+                "ConditionalCheckFailed",
+                "None",
+                "None",
+                "None",
+            ]),
+            &failing(&[
+                "None",
+                "None",
+                "None",
+                "None",
+                "ConditionalCheckFailed",
+                "ConditionalCheckFailed",
+                "None",
+            ]),
+            &failing(&[
+                "None",
+                "None",
+                "None",
+                "None",
+                "None",
+                "ConditionalCheckFailed",
+                "None",
+            ]),
+            &failing(&[
+                "None",
+                "None",
+                "None",
+                "None",
+                "None",
+                "None",
+                "TransactionConflict",
+            ]),
+            &failing(&[
+                "ConditionalCheckFailed",
+                "None",
+                "None",
+                "None",
+                "None",
+                "None",
+                "None",
+            ]),
+            &failing(&[
+                "None",
+                "None",
+                "None",
+                "ConditionalCheckFailed",
+                "None",
+                "None",
+                "None",
+            ]),
+        ])
+        .await;
+        let mut refusals = Vec::new();
+        for _ in 0..6 {
+            refusals.push(books.write_transaction(&creation()).await);
+        }
+        for _ in 0..2 {
+            refusals.push(books.write_transaction(&deletion()).await);
+        }
+
+        assert_eq!(
+            refusals[..7],
+            [
+                Err(WriteError::Exists),
+                Err(WriteError::FiscalYearChanged(FiscalYearId::new(2026))),
+                Err(WriteError::AccountTitleDeleted(own())),
+                Err(WriteError::PartnerDeleted(PartnerId::new("p-1").unwrap())),
+                Err(WriteError::TagDeleted(TagId::new("g-1").unwrap())),
+                Err(WriteError::Conflict),
+                Err(WriteError::Stale),
+            ]
+        );
+        // Removing a reference fails its condition only if the storage is
+        // inconsistent, which is no refusal of the write.
+        assert!(
+            matches!(&refusals[7], Err(WriteError::Storage(error)) if error.message.contains("TransactionCanceledException")),
+            "{:?}",
+            refusals[7]
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_a_write_of_more_than_a_hundred_actions_without_sending_it() {
+        let sent = Transactions::default();
+        let books = books(&[&transact(&sent).then_output(committed)]).await;
+        let naming = |count: u8| {
+            let mut write = creation();
+            write.references.added.tags = (0..count)
+                .map(|n| TagId::new(format!("g-{n}")).unwrap())
+                .collect();
+            write
+        };
+
+        // 2 items, 1 year, 1 account title, 1 partner, the tags, and 1 month.
+        assert_eq!(books.write_transaction(&naming(94)).await, Ok(()));
+        assert_eq!(
+            books.write_transaction(&naming(95)).await,
+            Err(WriteError::TooLarge)
+        );
+        assert_eq!(sent.lock().unwrap()[0].len(), 100);
+        assert_eq!(sent.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn reads_back_the_transaction_and_the_revisions_it_writes() {
+        let sent = Transactions::default();
+        let writer = books(&[&transact(&sent).then_output(committed)]).await;
+        let write = deletion();
+        writer.write_transaction(&write).await.unwrap();
+        let actions = sent.lock().unwrap()[0].clone();
+        let item = actions[0].put().unwrap().item().clone();
+        let deleting = actions[1].put().unwrap().item().clone();
+        let mut recording = key("REV#00000000-0000-4000-8000-000000000001#00000000000000000001");
+        recording.extend(first_revision());
+        let revisions = vec![recording, deleting];
+        let reader = books(&[
+            &mock!(aws_sdk_dynamodb::Client::get_item)
+                .match_requests(|req| {
+                    req.key() == Some(&key("TX#00000000-0000-4000-8000-000000000001"))
+                })
+                .then_output(move || {
+                    GetItemOutput::builder()
+                        .set_item(Some(item.clone()))
+                        .build()
+                }),
+            &mock!(aws_sdk_dynamodb::Client::query)
+                .match_requests(|req| {
+                    req.expression_attribute_values().unwrap()[":prefix"]
+                        == s("REV#00000000-0000-4000-8000-000000000001#")
+                })
+                .then_output(move || {
+                    QueryOutput::builder()
+                        .set_items(Some(revisions.clone()))
+                        .build()
+                }),
+        ])
+        .await;
+
+        let id = transaction_id(1);
+        assert_eq!(
+            reader.transaction(&id).await,
+            Ok(Some(write.transaction.clone()))
+        );
+        assert_eq!(
+            reader.revisions(&id).await,
+            Ok(vec![
+                recorded(1, date(1, 15)).current,
+                write.transaction.current().clone()
+            ])
+        );
+    }
+
+    /// The item of live transaction `n`, dated `date`.
+    async fn indexed(n: u8, date: NaiveDate) -> Item {
+        let books = books(&[]).await;
+        books.transaction_item(&recorded(n, date).into())
+    }
+
+    #[tokio::test]
+    async fn lists_a_page_from_the_index_within_the_dates_and_filters_after_a_position() {
+        let items = vec![
+            indexed(2, date(1, 15)).await,
+            indexed(3, date(1, 20)).await,
+            indexed(4, date(1, 31)).await,
+        ];
+        let books = books(&[&mock!(aws_sdk_dynamodb::Client::query)
+            .match_requests(|req| {
+                req.index_name() == Some("live_by_date")
+                    && req.key_condition_expression()
+                        == Some("tenant_id = :tenant_id AND live_date_id BETWEEN :from AND :through")
+                    && req.filter_expression()
+                        == Some("contains(account_title_ids, :account_title_ids) AND contains(partner_ids, :partner_ids)")
+                    && req.expression_attribute_values()
+                        == Some(&Item::from([
+                            (":tenant_id".to_owned(), s("t-1")),
+                            (":from".to_owned(), s("2026-01-01")),
+                            (":through".to_owned(), s("2026-01-31$")),
+                            (":account_title_ids".to_owned(), s("expense_u")),
+                            (":partner_ids".to_owned(), s("p-1")),
+                        ]))
+                    && req.exclusive_start_key()
+                        == Some(&Item::from([
+                            ("tenant_id".to_owned(), s("t-1")),
+                            ("sk".to_owned(), s("TX#00000000-0000-4000-8000-000000000001")),
+                            (
+                                "live_date_id".to_owned(),
+                                s("2026-01-10#00000000-0000-4000-8000-000000000001"),
+                            ),
+                        ]))
+                    && req.limit() == Some(3)
+            })
+            .then_output(move || QueryOutput::builder().set_items(Some(items.clone())).build())])
+        .await;
+        let query = TransactionQuery {
+            from: Some(date(1, 1)),
+            to: Some(date(1, 31)),
+            account_title_id: Some(own()),
+            partner_id: Some(PartnerId::new("p-1").unwrap()),
+            tag_id: None,
+            after: Some(Position {
+                date: date(1, 10),
+                id: transaction_id(1),
+            }),
+            limit: 2,
+        };
+
+        let page = books.live_transactions(&query).await.unwrap();
+
+        assert_eq!(
+            page.transactions,
+            [recorded(2, date(1, 15)), recorded(3, date(1, 20))]
+        );
+        assert_eq!(
+            page.next,
+            Some(Position {
+                date: date(1, 20),
+                id: transaction_id(3)
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn follows_the_index_across_pages_and_ends_where_it_ends() {
+        let first = vec![indexed(1, date(3, 1)).await];
+        let last = vec![indexed(2, date(3, 2)).await];
+        let page_end = key("TX#00000000-0000-4000-8000-000000000001");
+        let resume = page_end.clone();
+        let books = books(&[
+            &mock!(aws_sdk_dynamodb::Client::query)
+                .match_requests(|req| {
+                    req.key_condition_expression()
+                        == Some("tenant_id = :tenant_id AND live_date_id <= :through")
+                        && req.filter_expression().is_none()
+                        && req.exclusive_start_key().is_none()
+                })
+                .then_output(move || {
+                    QueryOutput::builder()
+                        .set_items(Some(first.clone()))
+                        .set_last_evaluated_key(Some(page_end.clone()))
+                        .build()
+                }),
+            &mock!(aws_sdk_dynamodb::Client::query)
+                .match_requests(move |req| req.exclusive_start_key() == Some(&resume))
+                .then_output(move || QueryOutput::builder().set_items(Some(last.clone())).build()),
+        ])
+        .await;
+        let query = TransactionQuery {
+            from: None,
+            to: Some(date(3, 31)),
+            account_title_id: None,
+            partner_id: None,
+            tag_id: None,
+            after: None,
+            limit: 50,
+        };
+
+        let page = books.live_transactions(&query).await.unwrap();
+
+        assert_eq!(
+            page.transactions,
+            [recorded(1, date(3, 1)), recorded(2, date(3, 2))]
+        );
+        assert_eq!(page.next, None);
+    }
+}
