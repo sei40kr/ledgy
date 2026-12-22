@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
+export AWS_REGION="${AWS_REGION:-$(terraform output -raw region 2>/dev/null || echo ap-northeast-1)}"
 
 role=$(terraform output -raw tenant_role_arn)
 bucket=$(terraform output -raw supporting_documents_bucket)
@@ -28,6 +29,8 @@ expect allowed "GetItem on its own tenant" dynamodb:GetItem "$table" t-a
 expect allowed "PutItem on its own tenant" dynamodb:PutItem "$table" t-a
 expect implicitDeny "GetItem on another tenant" dynamodb:GetItem "$table" t-b
 expect implicitDeny "Query spanning two tenants" dynamodb:Query "$table" "t-a,t-b"
+expect allowed "Query on an index for its own tenant" dynamodb:Query "$table/index/live_by_date" t-a
+expect implicitDeny "Query on an index for another tenant" dynamodb:Query "$table/index/live_by_date" t-b
 expect implicitDeny "Scan" dynamodb:Scan "$table"
 expect implicitDeny "DeleteItem on its own tenant" dynamodb:DeleteItem "$table" t-a
 expect allowed "GetObject under its own prefix" s3:GetObject "arn:aws:s3:::$bucket/t-a/doc.pdf"
