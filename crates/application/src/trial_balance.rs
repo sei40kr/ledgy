@@ -3,8 +3,7 @@ use std::collections::BTreeMap;
 use domain::account_title::AccountTitle;
 use domain::balances::{self, AccountTitleActivity, TrialBalanceRow};
 use domain::fiscal_year::Period;
-use domain::ids::{AccountTitleId, FiscalYearId, TenantId};
-use domain::money::Balance;
+use domain::ids::{AccountTitleId, EquityAccountTitleId, FiscalYearId, TenantId};
 use domain::monthly_summary::{MonthlySummary, SideTotals};
 use domain::standard_account_titles::standard_account_titles;
 
@@ -13,7 +12,7 @@ use crate::change_fiscal_year::FiscalYearNotFoundError;
 use crate::ports::{Books, Ledger, OwnItems, StorageError};
 use crate::principal::{NotAMemberError, Principal};
 
-/// Why a trial balance or a general ledger was refused. Only the general
+/// Why a report over a fiscal year's balances was refused. Only the general
 /// ledger refuses with `AccountTitleNotFound`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GetBalancesError {
@@ -47,14 +46,20 @@ pub async fn get_trial_balance<L: Ledger>(
         .await
         .map_err(GetBalancesError::Storage)?;
     let (mut rows, _, _) = chart_rows(&books, &year).await?;
-    rows.retain(|(_, row)| {
-        row.opening != Balance::ZERO
-            || row.debit != 0
-            || row.credit != 0
-            || row.closing != Balance::ZERO
-    });
+    rows.retain(|(_, row)| !row.is_blank());
     let totals = balances::totals(rows.iter().map(|(_, row)| row));
     Ok(TrialBalance { rows, totals })
+}
+
+/// The tenant's whole chart over its monthly summaries, read for one fiscal
+/// year.
+pub(crate) struct ChartActivities {
+    /// The standard account titles in chart order, then the tenant's own,
+    /// deleted ones included, by category and then name.
+    pub(crate) activities: Vec<AccountTitleActivity>,
+    pub(crate) capital: EquityAccountTitleId,
+    pub(crate) own: OwnItems,
+    pub(crate) period: Period,
 }
 
 /// The trial balance rows of fiscal year `year` over the tenant's whole chart,
@@ -64,6 +69,18 @@ pub(crate) async fn chart_rows<B: Books>(
     books: &B,
     year: &FiscalYearId,
 ) -> Result<(Vec<(AccountTitle, TrialBalanceRow)>, OwnItems, Period), GetBalancesError> {
+    let chart = chart_activities(books, year).await?;
+    let rows = balances::trial_balance(chart.period, &chart.capital, &chart.activities);
+    let account_titles = chart.activities.into_iter().map(|a| a.account_title);
+    Ok((account_titles.zip(rows).collect(), chart.own, chart.period))
+}
+
+/// The activities of the tenant's whole chart for fiscal year `year`. A year
+/// the tenant does not have is refused.
+pub(crate) async fn chart_activities<B: Books>(
+    books: &B,
+    year: &FiscalYearId,
+) -> Result<ChartActivities, GetBalancesError> {
     use GetBalancesError as E;
     let period = books
         .fiscal_year(year)
@@ -79,16 +96,18 @@ pub(crate) async fn chart_rows<B: Books>(
         .map(|item| item.value.clone())
         .collect();
     own_titles.sort_by(|a, b| (a.category(), a.name()).cmp(&(b.category(), b.name())));
-    let chart: Vec<_> = standard_account_titles()
-        .into_iter()
-        .chain(own_titles)
-        .collect();
-    let rows = trial_balance(period, chart.clone(), &summaries).map_err(|error| {
+    let chart = standard_account_titles().into_iter().chain(own_titles);
+    let (activities, capital) = activities(chart.collect(), &summaries).map_err(|error| {
         E::Storage(StorageError {
             message: format!("the monthly summaries do not fit the chart: {error:?}"),
         })
     })?;
-    Ok((chart.into_iter().zip(rows).collect(), own, period))
+    Ok(ChartActivities {
+        activities,
+        capital,
+        own,
+        period,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,14 +119,13 @@ pub enum BalanceError {
     NoCapitalAccountTitle,
 }
 
-/// The trial balance of the year over `period` over the chart
-/// `account_titles`, in that order, from the tenant's monthly summaries. 元入金
-/// is the first equity account title in the chart.
-pub fn trial_balance(
-    period: Period,
+/// Each account title of the chart `account_titles`, in that order, with its
+/// monthly totals from the tenant's summaries, and 元入金: the first equity
+/// account title in the chart.
+pub fn activities(
     account_titles: Vec<AccountTitle>,
     summaries: &[MonthlySummary],
-) -> Result<Vec<TrialBalanceRow>, BalanceError> {
+) -> Result<(Vec<AccountTitleActivity>, EquityAccountTitleId), BalanceError> {
     let mut activities: Vec<_> = account_titles
         .into_iter()
         .map(|account_title| AccountTitleActivity {
@@ -133,11 +151,12 @@ pub fn trial_balance(
             _ => None,
         })
         .ok_or(BalanceError::NoCapitalAccountTitle)?;
-    Ok(balances::trial_balance(period, &capital, &activities))
+    Ok((activities, capital))
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use domain::money::Balance;
     use domain::monthly_summary::Month;
 
     use super::*;
@@ -286,7 +305,8 @@ pub(crate) mod tests {
             summary("2026-01", &[("消耗品費", 300, 0), ("現金", 0, 300)]),
             summary("2026-01", &[("消耗品費", 200, 0), ("現金", 0, 200)]),
         ];
-        let rows = trial_balance(calendar_year(2026), chart(), &summaries).unwrap();
+        let (activities, capital) = activities(chart(), &summaries).unwrap();
+        let rows = balances::trial_balance(calendar_year(2026), &capital, &activities);
         let row = |name| {
             rows.iter()
                 .find(|row| row.account_title_id == id(name))
@@ -320,7 +340,7 @@ pub(crate) mod tests {
             },
         );
         assert_eq!(
-            trial_balance(calendar_year(2025), chart(), &[summary]),
+            activities(chart(), &[summary]),
             Err(BalanceError::UnknownAccountTitle { id: unknown })
         );
     }
@@ -330,7 +350,7 @@ pub(crate) mod tests {
         let chart = vec![account_title("現金"), account_title("売上高")];
         let summaries = [summary("2025-01", &[("現金", 100, 0), ("売上高", 0, 100)])];
         assert_eq!(
-            trial_balance(calendar_year(2026), chart, &summaries),
+            activities(chart, &summaries),
             Err(BalanceError::NoCapitalAccountTitle)
         );
     }

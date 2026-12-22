@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
 
-use crate::account_title::{AccountTitle, AssetLine, LiabilityLine};
+use crate::account_title::{AccountTitle, AssetLine, Category, LiabilityLine};
 use crate::fiscal_year::Period;
 use crate::ids::{AccountTitleId, EquityAccountTitleId, TransactionId};
 use crate::money::Balance;
@@ -86,6 +86,16 @@ pub struct TrialBalanceRow {
     pub closing: Balance,
 }
 
+impl TrialBalanceRow {
+    /// Whether the row has neither a balance nor bookings.
+    pub fn is_blank(&self) -> bool {
+        self.opening == Balance::ZERO
+            && self.debit == 0
+            && self.credit == 0
+            && self.closing == Balance::ZERO
+    }
+}
+
 /// The trial balance of the year over `period`: a row for each of
 /// `activities`, in that order, with its opening balance, the debit and credit
 /// totals of the period's months, and its closing balance. Given the months up
@@ -110,6 +120,87 @@ pub fn trial_balance(
                 credit,
                 closing: opening.after(debit, credit),
             }
+        })
+        .collect()
+}
+
+/// One month of a year: a trial balance row for each account title, opening
+/// where the month before closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonthlyTrend {
+    pub month: Month,
+    pub rows: Vec<TrialBalanceRow>,
+}
+
+impl MonthlyTrend {
+    /// The month's revenue: credits minus debits of its revenue account
+    /// titles.
+    pub fn revenue(&self) -> i64 {
+        self.flow(Category::Revenue)
+            .map(|row| row.credit - row.debit)
+            .sum()
+    }
+
+    /// The month's expenses: debits minus credits of its expense account
+    /// titles.
+    pub fn expense(&self) -> i64 {
+        self.flow(Category::Expense)
+            .map(|row| row.debit - row.credit)
+            .sum()
+    }
+
+    pub fn profit(&self) -> i64 {
+        self.revenue() - self.expense()
+    }
+
+    fn flow(&self, category: Category) -> impl Iterator<Item = &TrialBalanceRow> {
+        self.rows
+            .iter()
+            .filter(move |row| row.account_title_id.category() == category)
+    }
+}
+
+/// The trend of the year over `period`: a [`MonthlyTrend`] for each month of
+/// the period, oldest first, each with a row for each of `activities`, in that
+/// order. The first month opens with the year's [`opening_balances`], so a
+/// revenue's or expense's balance runs on from the start of the year.
+pub fn monthly_trends(
+    period: Period,
+    capital: &EquityAccountTitleId,
+    activities: &[AccountTitleActivity],
+) -> Vec<MonthlyTrend> {
+    let opening = opening_balances(period, capital, activities);
+    let mut balances: Vec<Balance> = activities
+        .iter()
+        .map(|activity| {
+            let id = activity.account_title.id();
+            opening.get(&id).copied().unwrap_or_default()
+        })
+        .collect();
+    period
+        .months()
+        .map(|month| {
+            let rows = activities
+                .iter()
+                .zip(&mut balances)
+                .map(|(activity, balance)| {
+                    let SideTotals { debit, credit } = activity
+                        .monthly_totals
+                        .get(&month)
+                        .copied()
+                        .unwrap_or_default();
+                    let opening = *balance;
+                    *balance = opening.after(debit, credit);
+                    TrialBalanceRow {
+                        account_title_id: activity.account_title.id(),
+                        opening,
+                        debit,
+                        credit,
+                        closing: *balance,
+                    }
+                })
+                .collect();
+            MonthlyTrend { month, rows }
         })
         .collect()
 }
@@ -344,6 +435,74 @@ mod tests {
                 credit: 1_470_000
             }
         );
+    }
+
+    #[test]
+    fn runs_each_months_balances_on_from_the_years_opening() {
+        let trends = monthly_trends(calendar_year(2025), &capital_id(), &books());
+        let closings = |name| -> Vec<i64> {
+            let id = account_title_id(name);
+            trends
+                .iter()
+                .map(|trend| {
+                    let row = trend.rows.iter().find(|row| row.account_title_id == id);
+                    row.unwrap().closing.value()
+                })
+                .collect()
+        };
+        let june = &trends[5];
+        let cash = june
+            .rows
+            .iter()
+            .find(|row| row.account_title_id == account_title_id("現金"));
+
+        assert_eq!(trends.len(), 12);
+        assert_eq!((june.month.year(), june.month.month()), (2025, 6));
+        assert_eq!(
+            closings("現金"),
+            [[500_000; 5].as_slice(), &[1_100_000; 7]].concat()
+        );
+        assert_eq!(
+            closings("売上高"),
+            [[0; 5].as_slice(), &[-1_000_000; 7]].concat()
+        );
+        assert_eq!(
+            cash.map(|row| (row.opening.value(), row.debit, row.credit)),
+            Some((500_000, 1_000_000, 400_000))
+        );
+        assert_eq!(
+            (june.revenue(), june.expense(), june.profit()),
+            (1_000_000, 170_000, 830_000)
+        );
+        assert_eq!(
+            (trends[6].revenue(), trends[6].expense(), trends[6].profit()),
+            (0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn opens_the_first_month_as_the_year_opens_and_closes_the_last_as_it_closes() {
+        for period in [
+            calendar_year(2026),
+            Period::new(date(2025, 7, 1), date(2026, 6, 30)).unwrap(),
+        ] {
+            let trends = monthly_trends(period, &capital_id(), &books());
+            let year = trial_balance(period, &capital_id(), &books());
+
+            let first = &trends.first().unwrap().rows;
+            let last = &trends.last().unwrap().rows;
+            let opening: Vec<_> = year.iter().map(|row| row.opening).collect();
+            let closing: Vec<_> = year.iter().map(|row| row.closing).collect();
+            assert_eq!(
+                first.iter().map(|row| row.opening).collect::<Vec<_>>(),
+                opening
+            );
+            assert_eq!(
+                last.iter().map(|row| row.closing).collect::<Vec<_>>(),
+                closing
+            );
+            assert_eq!(trends.len(), period.months().count());
+        }
     }
 
     #[test]

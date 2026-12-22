@@ -40,6 +40,10 @@ _Avoid_: Account, ledger account, 科目コード
 An **Account Title**'s debits minus its credits up to a point in time, negative when its credits are larger. A side of a **Line** carries an amount, never a Balance.
 _Avoid_: Amount, total, net
 
+**Monthly Trends**:
+A **Fiscal Year** month by month (月次推移): each month of its **Period** with every **Account Title**'s debits, credits, and closing **Balance**, and the month's revenue, expenses, and profit. The first month opens with the Fiscal Year's derived opening balances, so a revenue's or expense's Balance runs on from the start of the Fiscal Year.
+_Avoid_: Monthly report, monthly summary
+
 **Partner**:
 A business or person a **Tenant** trades with. A **Transaction** names any number of Partners, including none, and a Partner appears on any number of Transactions. Each Partner of a Tenant has its own name, and it can be renamed or deleted only while no Transaction names it.
 _Avoid_: Customer, vendor, counterparty, client
