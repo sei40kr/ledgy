@@ -85,7 +85,9 @@ resource "aws_lambda_function" "mcp" {
 
   environment {
     variables = {
-      LEDGY_OAUTH_ISSUER = local.issuer
+      LEDGY_OAUTH_ISSUER    = local.issuer
+      LEDGY_TABLE_NAME      = aws_dynamodb_table.ledgy.name
+      LEDGY_TENANT_ROLE_ARN = aws_iam_role.tenant.arn
     }
   }
 

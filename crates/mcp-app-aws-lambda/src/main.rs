@@ -3,5 +3,11 @@ async fn main() -> Result<(), lambda_http::Error> {
     let config = mcp_adapter::Config {
         oauth_issuer: std::env::var("LEDGY_OAUTH_ISSUER")?,
     };
-    lambda_http::run(mcp_adapter::router(config)).await
+    let aws = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
+    let ledger = aws_adapter::DynamoDbLedger::new(
+        &aws,
+        std::env::var("LEDGY_TENANT_ROLE_ARN")?,
+        std::env::var("LEDGY_TABLE_NAME")?,
+    );
+    lambda_http::run(mcp_adapter::router(config, ledger)).await
 }
