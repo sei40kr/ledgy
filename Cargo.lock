@@ -16,6 +16,7 @@ name = "application"
 version = "0.0.0"
 dependencies = [
  "domain",
+ "tokio",
 ]
 
 [[package]]
