@@ -2,6 +2,7 @@ mod account_titles;
 mod business_shares;
 mod documents;
 mod fiscal_years;
+mod fixed_assets;
 mod item;
 mod own;
 mod tenants;
@@ -10,9 +11,9 @@ mod transactions;
 pub use tenants::CognitoTenantDirectory;
 
 use application::ports::{
-    AddError, Books, CreateError, CreateFiscalYearError, Ledger, OwnItems, RenameError,
-    SignedRequest, StorageError, Stored, StoredFile, TransactionPage, TransactionQuery,
-    TransactionWrite, UpdateError, WriteError,
+    AddError, Books, CreateError, CreateFiscalYearError, FixedAssetRegister, FixedAssetWrite,
+    Ledger, OwnItems, RenameError, SignedRequest, StorageError, Stored, StoredFile,
+    TransactionPage, TransactionQuery, TransactionWrite, UpdateError, WriteError,
 };
 use application::principal::TenantAccess;
 use aws_sdk_dynamodb::config::Credentials;
@@ -184,6 +185,14 @@ impl Books for DynamoDbBooks {
         share: BusinessShare,
     ) -> Result<(), UpdateError> {
         self.put_share(year, account_title_id, share).await
+    }
+
+    async fn fixed_assets(&self) -> Result<FixedAssetRegister, StorageError> {
+        self.register().await
+    }
+
+    async fn write_fixed_asset(&self, write: &FixedAssetWrite) -> Result<(), UpdateError> {
+        self.write_register(write).await
     }
 
     async fn account_titles(&self) -> Result<Vec<AccountTitle>, StorageError> {

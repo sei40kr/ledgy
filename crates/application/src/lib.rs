@@ -12,7 +12,9 @@ pub mod delete_supporting_document;
 pub mod download_supporting_document;
 #[cfg(any(test, feature = "fakes"))]
 pub mod fakes;
+pub mod fixed_assets;
 pub mod general_ledger;
+mod generated_transaction;
 pub mod get_transaction;
 pub mod household_apportionment;
 pub mod list_account_titles;

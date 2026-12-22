@@ -1,5 +1,6 @@
 //! The 青色申告決算書 (一般用) of a fiscal year: its 損益計算書 and 貸借対照表,
-//! each line the sum of the balances of the account titles reported on it.
+//! each line the sum of the balances of the account titles reported on it,
+//! and its 減価償却費の計算, a row per fixed asset.
 //!
 //! Ledgy records no stock count and no 引当金 or 準備金, so the form's
 //! 期首・期末商品棚卸高 and 各種引当金・準備金等 lines are left out. It stops at
@@ -10,11 +11,14 @@ use std::ops::AddAssign;
 
 use crate::account_title::{AccountTitle, AssetLine, ExpenseLine, LiabilityLine, RevenueLine};
 use crate::balances::TrialBalanceRow;
+use crate::fixed_asset::Depreciation;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlueReturn {
     pub income_statement: IncomeStatement,
     pub balance_sheet: BalanceSheet,
+    /// 減価償却費の計算, computed from the fixed asset register.
+    pub depreciation: Vec<Depreciation>,
 }
 
 /// The 損益計算書, every amount in yen as the form prints it: a revenue as
@@ -125,9 +129,10 @@ impl BalanceSheet {
 }
 
 /// The 青色申告決算書 (一般用) of a year from its trial balance: `rows`, each
-/// beside its account title, in chart order.
+/// beside its account title, in chart order, and its `depreciation` rows.
 pub fn blue_return<'a>(
     rows: impl IntoIterator<Item = &'a (AccountTitle, TrialBalanceRow)>,
+    depreciation: Vec<Depreciation>,
 ) -> BlueReturn {
     let mut revenues: BTreeMap<RevenueLine, i64> = BTreeMap::new();
     let mut expenses: BTreeMap<ExpenseLine, i64> = BTreeMap::new();
@@ -197,6 +202,7 @@ pub fn blue_return<'a>(
     BlueReturn {
         income_statement,
         balance_sheet: sheet,
+        depreciation,
     }
 }
 
@@ -225,23 +231,26 @@ mod tests {
     /// of tools on credit, then sells and spends in cash, pays the credit,
     /// draws 100,000 yen, and pays 専従者給与 from the owner's own money.
     fn year() -> BlueReturn {
-        blue_return(&[
-            row("現金", 1_000_000, 1_235_000),
-            row("普通預金", 0, 0),
-            row("工具器具備品", 200_000, 200_000),
-            row("事業主貸", 0, 100_000),
-            row("未払金", -200_000, 0),
-            row("事業主借", 0, -30_000),
-            row("元入金", -1_000_000, -1_000_000),
-            row("売上高", 0, -700_000),
-            row("雑収入", 0, -100_000),
-            row("仕入高", 0, 200_000),
-            row("消耗品費", 0, 50_000),
-            row("支払手数料", 0, 10_000),
-            row("新聞図書費", 0, 0),
-            row("雑費", 0, 5_000),
-            row("専従者給与", 0, 30_000),
-        ])
+        blue_return(
+            &[
+                row("現金", 1_000_000, 1_235_000),
+                row("普通預金", 0, 0),
+                row("工具器具備品", 200_000, 200_000),
+                row("事業主貸", 0, 100_000),
+                row("未払金", -200_000, 0),
+                row("事業主借", 0, -30_000),
+                row("元入金", -1_000_000, -1_000_000),
+                row("売上高", 0, -700_000),
+                row("雑収入", 0, -100_000),
+                row("仕入高", 0, 200_000),
+                row("消耗品費", 0, 50_000),
+                row("支払手数料", 0, 10_000),
+                row("新聞図書費", 0, 0),
+                row("雑費", 0, 5_000),
+                row("専従者給与", 0, 30_000),
+            ],
+            Vec::new(),
+        )
     }
 
     #[test]

@@ -4,11 +4,11 @@ use chrono::{DateTime, NaiveDate, Utc};
 
 use crate::account_title::{PurchaseTaxCategory, SalesTaxCategory, TaxCategory};
 use crate::ids::{
-    AccountTitleId, AssetAccountTitleId, EquityAccountTitleId, ExpenseAccountTitleId,
+    AccountTitleId, AssetAccountTitleId, EquityAccountTitleId, ExpenseAccountTitleId, FiscalYearId,
     LiabilityAccountTitleId, PartnerId, RevenueAccountTitleId, RevisionNumber,
     SupportingDocumentId, TagId, TransactionId, UserId,
 };
-use crate::money::{MAX_SAFE_YEN, PositiveMonetaryAmount};
+use crate::money::{MAX_SAFE_YEN, MonetaryAmountOutOfRangeError, PositiveMonetaryAmount};
 use crate::monthly_summary::Month;
 use crate::spelling::spellings;
 use crate::standard_account_titles::standard_account_titles;
@@ -328,12 +328,39 @@ pub enum TransactionOrigin {
     /// A fiscal year's household transfer (家事按分), which only the household
     /// apportionment writes.
     HouseholdApportionment,
+    /// A fiscal year's depreciation entry (減価償却), which only booking the
+    /// year's depreciation writes.
+    Depreciation,
 }
 
 spellings!(TransactionOrigin {
     Manual => "manual",
     HouseholdApportionment => "householdApportionment",
+    Depreciation => "depreciation",
 });
+
+/// The ID of generation `generation` of the transaction a fiscal year
+/// generates, counting from 0: a UUID v5 of the year and the generation in
+/// `namespace`, one per kind of generated transaction, so every run finds the
+/// same transactions. Each generation starts only once the one before it is
+/// deleted, so a year has at most one live transaction of each kind.
+pub(crate) fn generated_id(
+    namespace: &uuid::Uuid,
+    year: &FiscalYearId,
+    generation: u32,
+) -> TransactionId {
+    let name = format!("{}#{generation}", year.as_str());
+    let id = uuid::Uuid::new_v5(namespace, name.as_bytes());
+    TransactionId::new(id.to_string()).expect("a UUID is canonical")
+}
+
+/// Why the content of a transaction the books generate could not be made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeneratedContentError {
+    /// An amount is more yen than a side carries.
+    AmountOutOfRange(MonetaryAmountOutOfRangeError),
+    Invalid(TransactionContentError),
+}
 
 /// A transaction as of its current revision, which counts toward the
 /// summaries, the ledgers, and the trial balance.

@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 
 use super::account_titles::account_title_id;
 use super::fiscal_years::{FiscalYearParams, fiscal_year_id, not_found};
+use super::fixed_assets::depreciation_value;
 use super::{LedgyServer, answer, not_a_member, principal, read_failure, refused, tenant_id};
 
 #[derive(Deserialize, JsonSchema)]
@@ -69,7 +70,7 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
     }
 
     #[tool(
-        description = "Get the 青色申告決算書 (一般用) of a fiscal year: its 損益計算書 (incomeStatement) and 貸借対照表 (balanceSheet), each line the sum of the balances of the account titles reported on it, in yen as the form prints it: an asset or expense as debits minus credits, a revenue, liability, or 元入金 as credits minus debits. incomeStatement holds revenues, the parts of 売上(収入)金額 (雑収入を含む), whose sum is salesTotal; purchases, 仕入金額, the whole of 売上原価 since Ledgy records no 期首・期末商品棚卸高; grossProfit, 差引金額 after 売上原価; expenses, the 経費 lines from 租税公課 to 雑費 in form order, with a line named after each その他 account title that has an amount; expensesTotal, 経費の計; netProfit, 差引金額 after 経費; familyEmployeeSalaries, 専従者給与; and income, 青色申告特別控除前の所得金額. Ledgy records no 引当金 or 準備金 and computes neither 青色申告特別控除 nor tax. balanceSheet gives each line an opening (期首) and closing (期末) column: assets, each asset account title with a balance at either end; ownerDrawings, 事業主貸; assetsTotal; liabilities, each liability account title with a balance at either end; ownerContributions, 事業主借; capital, 元入金; income, 青色申告特別控除前の所得金額; and liabilitiesAndCapitalTotal. Opening balances are derived from every earlier fiscal year as the trial balance derives them."
+        description = "Get the 青色申告決算書 (一般用) of a fiscal year: its 損益計算書 (incomeStatement) and 貸借対照表 (balanceSheet), each line the sum of the balances of the account titles reported on it, in yen as the form prints it: an asset or expense as debits minus credits, a revenue, liability, or 元入金 as credits minus debits. incomeStatement holds revenues, the parts of 売上(収入)金額 (雑収入を含む), whose sum is salesTotal; purchases, 仕入金額, the whole of 売上原価 since Ledgy records no 期首・期末商品棚卸高; grossProfit, 差引金額 after 売上原価; expenses, the 経費 lines from 租税公課 to 雑費 in form order, with a line named after each その他 account title that has an amount; expensesTotal, 経費の計; netProfit, 差引金額 after 経費; familyEmployeeSalaries, 専従者給与; and income, 青色申告特別控除前の所得金額. Ledgy records no 引当金 or 準備金 and computes neither 青色申告特別控除 nor tax. balanceSheet gives each line an opening (期首) and closing (期末) column: assets, each asset account title with a balance at either end; ownerDrawings, 事業主貸; assetsTotal; liabilities, each liability account title with a balance at either end; ownerContributions, 事業主借; capital, 元入金; income, 青色申告特別控除前の所得金額; and liabilitiesAndCapitalTotal. Opening balances are derived from every earlier fiscal year as the trial balance derives them. depreciation is the 減価償却費の計算, computed from the fixed asset register: a row per asset in service during the year, held at a book value, or still being expensed, in register order. Each row gives name; acquiredIn, 取得年月 as YYYY-MM; cost, ㋑取得価額; guaranteeAmount, the 償却保証額 printed under it for decliningBalance, else null; base, ㋺償却の基礎になる金額; method and methodName, 償却方法 (null where the form prints —); usefulLife, 耐用年数; rate, ㋩償却率又は改定償却率 as a decimal string or 1/3; months, ㋥本年中の償却期間 out of 12 (null where the form prints —); ordinaryDepreciation, ㋭; specialDepreciation, ㋬割増(特別)償却費, always 0; depreciationTotal, ㋣; businessShare, ㋠事業専用割合 in percent; businessAmount, ㋷本年分の必要経費算入額, whose sum is the 減価償却費 line; householdAmount, the rest; closingBookValue, ㋦未償却残高(期末残高); and note, 摘要 (措法28の2, 改定償却, or the disposal day)."
     )]
     async fn get_blue_return(
         &self,
@@ -231,6 +232,11 @@ fn blue_return_value(blue_return: &BlueReturn) -> Value {
             "income": columns(sheet.income),
             "liabilitiesAndCapitalTotal": columns(sheet.liabilities_and_capital_total()),
         },
+        "depreciation": blue_return
+            .depreciation
+            .iter()
+            .map(depreciation_value)
+            .collect::<Vec<_>>(),
     })
 }
 
@@ -500,6 +506,7 @@ mod tests {
                     "income": columns(0, -1_400),
                     "liabilitiesAndCapitalTotal": columns(0, -1_400),
                 },
+                "depreciation": [],
             })
         );
     }

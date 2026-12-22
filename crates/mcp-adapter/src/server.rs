@@ -1,6 +1,7 @@
 mod account_titles;
 mod balances;
 mod fiscal_years;
+mod fixed_assets;
 mod household_apportionment;
 mod partners;
 mod supporting_documents;
@@ -49,7 +50,8 @@ struct TenantParams {
         + Self::transaction_router()
         + Self::balance_router()
         + Self::supporting_document_router()
-        + Self::household_apportionment_router())
+        + Self::household_apportionment_router()
+        + Self::fixed_asset_router())
 )]
 impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> ServerHandler
     for LedgyServer<L, D>
@@ -196,11 +198,14 @@ mod tests {
             [
                 "add_account_title",
                 "apportion_household_share",
+                "book_depreciation",
                 "close_fiscal_year",
+                "correct_fixed_asset",
                 "create_fiscal_year",
                 "create_partner",
                 "create_tag",
                 "delete_account_title",
+                "delete_fixed_asset",
                 "delete_partner",
                 "delete_supporting_document",
                 "delete_tag",
@@ -214,12 +219,14 @@ mod tests {
                 "list_account_titles",
                 "list_business_shares",
                 "list_fiscal_years",
+                "list_fixed_assets",
                 "list_partners",
                 "list_supporting_documents",
                 "list_tags",
                 "list_tenants",
                 "list_transactions",
                 "record_transaction",
+                "register_fixed_asset",
                 "register_supporting_document",
                 "rename_account_title",
                 "rename_partner",
@@ -263,6 +270,25 @@ mod tests {
         assert_eq!(
             required("get_general_ledger"),
             json!(["tenantId", "fiscalYearId", "accountTitleId"])
+        );
+        let mut register = required("register_fixed_asset").as_array().unwrap().clone();
+        register.sort_by_key(|field| field.as_str().unwrap().to_owned());
+        assert_eq!(
+            register,
+            [
+                "accountTitleId",
+                "acquiredOn",
+                "businessShare",
+                "cost",
+                "inServiceOn",
+                "method",
+                "name",
+                "tenantId"
+            ]
+        );
+        assert_eq!(
+            properties("correct_fixed_asset")["method"]["enum"],
+            json!(["straightLine", "decliningBalance", "lumpSum", "smallAmount"])
         );
         let line = add["line"]["description"].as_str().unwrap();
         assert!(

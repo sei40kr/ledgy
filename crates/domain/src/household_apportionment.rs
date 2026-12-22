@@ -10,11 +10,11 @@ use crate::ids::{
     AccountTitleId, AccountTitleIdSuffix, AssetAccountTitleId, ExpenseAccountTitleId, FiscalYearId,
     TransactionId,
 };
-use crate::money::{
-    Balance, MonetaryAmount, MonetaryAmountOutOfRangeError, PositiveMonetaryAmount,
-};
+use crate::money::{Balance, MonetaryAmount, PositiveMonetaryAmount};
 use crate::monthly_summary::{MonthlySummary, summary_deltas};
-use crate::transaction::{Line, LineSides, Side, TransactionContent, TransactionContentError};
+use crate::transaction::{
+    GeneratedContentError, Line, LineSides, Side, TransactionContent, generated_id,
+};
 
 /// The percent of an expense account title's balance a fiscal year counts as
 /// business, from 0 to 100. An expense account title with none is wholly
@@ -107,13 +107,6 @@ pub fn apportion(
         .collect()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HouseholdTransferError {
-    /// A household share is more yen than a side carries.
-    AmountOutOfRange(MonetaryAmountOutOfRangeError),
-    Invalid(TransactionContentError),
-}
-
 /// The content of the transfer of a year over `period`: dated its last day,
 /// with a line for each of `apportionments` that has a household share,
 /// debiting 事業主貸 and crediting the expense at its default tax category.
@@ -121,11 +114,11 @@ pub enum HouseholdTransferError {
 pub fn household_transfer(
     period: Period,
     apportionments: &[Apportionment],
-) -> Result<Option<TransactionContent>, HouseholdTransferError> {
+) -> Result<Option<TransactionContent>, GeneratedContentError> {
     let mut lines = Vec::new();
     for apportionment in apportionments.iter().filter(|a| a.household() > 0) {
         let amount = MonetaryAmount::new(apportionment.household())
-            .map_err(HouseholdTransferError::AmountOutOfRange)?;
+            .map_err(GeneratedContentError::AmountOutOfRange)?;
         let amount = PositiveMonetaryAmount::new(amount).expect("the household share is positive");
         let expense = &apportionment.expense;
         lines.push(Line {
@@ -150,11 +143,11 @@ pub fn household_transfer(
     let (partners, tags, documents) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     TransactionContent::new(period.last_day(), lines, partners, tags, documents)
         .map(Some)
-        .map_err(HouseholdTransferError::Invalid)
+        .map_err(GeneratedContentError::Invalid)
 }
 
 /// 事業主貸, the standard account title the household share is booked to.
-fn owner_drawings() -> AssetAccountTitleId {
+pub(crate) fn owner_drawings() -> AssetAccountTitleId {
     AssetAccountTitleId::new(AccountTitleIdSuffix::from_static("owner_drawings"))
 }
 
@@ -162,14 +155,9 @@ fn owner_drawings() -> AssetAccountTitleId {
 const TRANSFER_NAMESPACE: uuid::Uuid =
     uuid::Uuid::from_u128(0x7acf65a2_f35a_46ce_ad8f_3bab47d8f0fa);
 
-/// The ID of transfer `generation` of fiscal year `year`, counting from 0: a
-/// UUID v5 of both, so every run finds the same transfers. Each generation
-/// starts only once the one before it is deleted, so a year has at most one
-/// live transfer.
+/// The ID of transfer `generation` of fiscal year `year`, counting from 0.
 pub fn household_transfer_id(year: &FiscalYearId, generation: u32) -> TransactionId {
-    let name = format!("{}#{generation}", year.as_str());
-    let id = uuid::Uuid::new_v5(&TRANSFER_NAMESPACE, name.as_bytes());
-    TransactionId::new(id.to_string()).expect("a UUID is canonical")
+    generated_id(&TRANSFER_NAMESPACE, year, generation)
 }
 
 #[cfg(test)]
@@ -177,7 +165,7 @@ mod tests {
     use super::*;
     use crate::account_title::AccountTitle;
     use crate::fixtures::*;
-    use crate::money::MAX_SAFE_YEN;
+    use crate::money::{MAX_SAFE_YEN, MonetaryAmountOutOfRangeError};
     use crate::monthly_summary::{Month, SideTotals};
 
     fn share(percent: u64) -> BusinessShare {
@@ -333,7 +321,7 @@ mod tests {
 
         assert_eq!(
             transfer,
-            Err(HouseholdTransferError::AmountOutOfRange(
+            Err(GeneratedContentError::AmountOutOfRange(
                 MonetaryAmountOutOfRangeError {
                     value: MAX_SAFE_YEN + 1
                 }
