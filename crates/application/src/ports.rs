@@ -41,18 +41,19 @@ pub trait TenantDirectory: Sync {
 
 /// One tenant's books.
 pub trait Books: Send + Sync {
-    /// Writes the year only if the tenant has no fiscal year with its ID.
+    /// Writes the year only if its period overlaps no other fiscal year of the
+    /// tenant.
     fn create_fiscal_year(
         &self,
         year: &OpenFiscalYear,
-    ) -> impl Future<Output = Result<(), CreateError>> + Send;
+    ) -> impl Future<Output = Result<(), CreateFiscalYearError>> + Send;
 
     /// Every fiscal year of the tenant, in no particular order.
     fn fiscal_years(&self) -> impl Future<Output = Result<Vec<FiscalYear>, StorageError>> + Send;
 
     fn fiscal_year(
         &self,
-        id: FiscalYearId,
+        id: &FiscalYearId,
     ) -> impl Future<Output = Result<Option<FiscalYear>, StorageError>> + Send;
 
     /// Replaces the stored year `read` with `updated`, the same year after one
@@ -357,6 +358,13 @@ pub enum WriteError {
     TooLarge,
     /// A concurrent write to the same items won.
     Conflict,
+    Storage(StorageError),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreateFiscalYearError {
+    /// The period overlaps another fiscal year of the tenant.
+    Overlaps,
     Storage(StorageError),
 }
 

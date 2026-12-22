@@ -9,9 +9,9 @@ mod transactions;
 pub use tenants::CognitoTenantDirectory;
 
 use application::ports::{
-    AddError, Books, CreateError, Ledger, OwnItems, RenameError, SignedRequest, StorageError,
-    Stored, StoredFile, TransactionPage, TransactionQuery, TransactionWrite, UpdateError,
-    WriteError,
+    AddError, Books, CreateError, CreateFiscalYearError, Ledger, OwnItems, RenameError,
+    SignedRequest, StorageError, Stored, StoredFile, TransactionPage, TransactionQuery,
+    TransactionWrite, UpdateError, WriteError,
 };
 use application::principal::TenantAccess;
 use aws_sdk_dynamodb::config::Credentials;
@@ -126,9 +126,16 @@ impl Ledger for DynamoDbLedger {
 }
 
 impl Books for DynamoDbBooks {
-    async fn create_fiscal_year(&self, year: &OpenFiscalYear) -> Result<(), CreateError> {
-        self.put_new(fiscal_years::item(&self.tenant_id, &year.clone().into()))
-            .await
+    async fn create_fiscal_year(&self, year: &OpenFiscalYear) -> Result<(), CreateFiscalYearError> {
+        let actions = fiscal_years::creation(&self.table_name, &self.tenant_id, year)
+            .map_err(|error| CreateFiscalYearError::Storage(storage_error(error)))?;
+        self.transact(actions).await.map_err(|error| {
+            if fiscal_years::month_claimed(&error) {
+                CreateFiscalYearError::Overlaps
+            } else {
+                CreateFiscalYearError::Storage(storage_error(error))
+            }
+        })
     }
 
     async fn fiscal_years(&self) -> Result<Vec<FiscalYear>, StorageError> {
@@ -136,7 +143,7 @@ impl Books for DynamoDbBooks {
         items.iter().map(fiscal_years::parse).collect()
     }
 
-    async fn fiscal_year(&self, id: FiscalYearId) -> Result<Option<FiscalYear>, StorageError> {
+    async fn fiscal_year(&self, id: &FiscalYearId) -> Result<Option<FiscalYear>, StorageError> {
         let item = self.get(fiscal_years::sk(id)).await?;
         item.as_ref().map(fiscal_years::parse).transpose()
     }
@@ -491,7 +498,7 @@ mod tests {
     use aws_sdk_dynamodb::config::{ConfigBag, Intercept, RuntimeComponents};
     use aws_sdk_dynamodb::error::BoxError;
     use aws_sdk_dynamodb::operation::get_item::GetItemOutput;
-    use aws_sdk_dynamodb::operation::put_item::{PutItemError, PutItemInput, PutItemOutput};
+    use aws_sdk_dynamodb::operation::put_item::{PutItemError, PutItemOutput};
     use aws_sdk_dynamodb::operation::query::QueryOutput;
     use aws_sdk_dynamodb::operation::transact_write_items::{
         TransactWriteItemsError, TransactWriteItemsInput, TransactWriteItemsOutput,
@@ -508,8 +515,9 @@ mod tests {
         mock_client,
     };
     use chrono::DateTime;
+    use chrono::NaiveDate;
     use domain::account_title::{Category, TaxCategory};
-    use domain::fiscal_year::ConsumptionTaxMethod;
+    use domain::fiscal_year::{ConsumptionTaxMethod, Period};
     use domain::ids::AccountTitleIdSuffix;
     use domain::name::Name;
 
@@ -523,8 +531,17 @@ mod tests {
 
     const ROLE_ARN: &str = "arn:aws:iam::123456789012:role/ledgy-dev-tenant";
 
-    fn year(year: i32, method: ConsumptionTaxMethod) -> OpenFiscalYear {
-        OpenFiscalYear::new(FiscalYearId::new(year), method)
+    /// The ID these tests give the fiscal year over calendar year `year`.
+    pub(crate) fn year_id(year: i32) -> FiscalYearId {
+        FiscalYearId::new(format!("00000000-0000-4000-8000-{year:012}")).unwrap()
+    }
+
+    /// Fiscal year [`year_id`]`(year)` over January to December of `year`,
+    /// open.
+    pub(crate) fn year(year: i32, method: ConsumptionTaxMethod) -> OpenFiscalYear {
+        let day = |month, day| NaiveDate::from_ymd_opt(year, month, day).unwrap();
+        let period = Period::new(day(1, 1), day(12, 31)).unwrap();
+        OpenFiscalYear::new(year_id(year), period, method)
     }
 
     #[test]
@@ -624,15 +641,6 @@ mod tests {
             })
     }
 
-    /// A conditional PutItem into `tenant_id`'s partition.
-    fn put_into(tenant_id: &'static str) -> RuleBuilder<PutItemInput, PutItemOutput, PutItemError> {
-        mock!(aws_sdk_dynamodb::Client::put_item).match_requests(move |req| {
-            req.table_name() == Some("ledgy-dev")
-                && req.condition_expression() == Some("attribute_not_exists(sk)")
-                && req.item().and_then(|item| item.get("tenant_id")) == Some(&s(tenant_id))
-        })
-    }
-
     fn written() -> PutItemOutput {
         PutItemOutput::builder().build()
     }
@@ -645,16 +653,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn writes_a_year_once_with_the_tenant_roles_credentials() {
+    async fn creates_a_year_and_claims_each_month_of_its_period_in_one_transaction() {
         let tokens = SessionTokens::default();
-        let exists = put_into(TENANT_A).then_error(|| {
-            PutItemError::ConditionalCheckFailedException(
-                ConditionalCheckFailedException::builder().build(),
-            )
-        });
+        let sent = Transactions::default();
         let ledger = ledger(
             &[&assume_tenant_role(TENANT_A, "tenant-a-session")],
-            &[&put_into(TENANT_A).then_output(written), &exists],
+            &[&transact(&sent).then_output(committed)],
             &[],
             &tokens,
         );
@@ -662,27 +666,63 @@ mod tests {
         let year = year(2026, ConsumptionTaxMethod::Exempt);
 
         assert_eq!(books.create_fiscal_year(&year).await, Ok(()));
+
+        let sent = sent.lock().unwrap();
+        let puts: Vec<_> = sent[0].iter().map(|action| action.put().unwrap()).collect();
+        let claims: Vec<Item> = (1..=12)
+            .map(|month| {
+                let mut claim = key(&format!("FYM#2026-{month:02}"));
+                claim.insert("fiscal_year_id".to_owned(), s(year_id(2026).as_str()));
+                claim
+            })
+            .collect();
+        assert_eq!(puts[0].item(), &fiscal_year_item(&year.into()));
         assert_eq!(
-            books.create_fiscal_year(&year).await,
-            Err(CreateError::Exists)
+            puts[1..]
+                .iter()
+                .map(|put| put.item().clone())
+                .collect::<Vec<_>>(),
+            claims
         );
-        assert_eq!(
-            *tokens.0.lock().unwrap(),
-            ["tenant-a-session", "tenant-a-session"]
+        for put in puts {
+            assert_eq!(put.table_name(), "ledgy-dev");
+            assert_eq!(put.condition_expression(), Some("attribute_not_exists(sk)"));
+        }
+        assert_eq!(*tokens.0.lock().unwrap(), ["tenant-a-session"]);
+    }
+
+    #[tokio::test]
+    async fn refuses_a_year_when_another_claims_one_of_its_months() {
+        let sent = Transactions::default();
+        let books = books(&[
+            &transact(&sent).then_error(canceled(&["None", "None", "ConditionalCheckFailed"])),
+            &transact(&sent).then_error(canceled(&["ConditionalCheckFailed", "None"])),
+        ])
+        .await;
+        let year = year(2026, ConsumptionTaxMethod::Exempt);
+
+        let overlapping = books.create_fiscal_year(&year).await;
+        let id_taken = books.create_fiscal_year(&year).await;
+
+        assert_eq!(overlapping, Err(CreateFiscalYearError::Overlaps));
+        assert!(
+            matches!(id_taken, Err(CreateFiscalYearError::Storage(_))),
+            "{id_taken:?}"
         );
     }
 
     #[tokio::test]
     async fn writes_each_tenant_with_its_own_credentials() {
         let tokens = SessionTokens::default();
+        let sent = Transactions::default();
         let ledger = ledger(
             &[
                 &assume_tenant_role(TENANT_A, "tenant-a-session"),
                 &assume_tenant_role(TENANT_B, "tenant-b-session"),
             ],
             &[
-                &put_into(TENANT_A).then_output(written),
-                &put_into(TENANT_B).then_output(written),
+                &transact(&sent).then_output(committed),
+                &transact(&sent).then_output(committed),
             ],
             &[],
             &tokens,
@@ -694,6 +734,13 @@ mod tests {
             assert_eq!(books.create_fiscal_year(&year).await, Ok(()));
         }
 
+        let partitions: Vec<_> = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|actions| actions[0].put().unwrap().item()["tenant_id"].clone())
+            .collect();
+        assert_eq!(partitions, [s(TENANT_A), s(TENANT_B)]);
         assert_eq!(
             *tokens.0.lock().unwrap(),
             ["tenant-a-session", "tenant-b-session"]
@@ -722,8 +769,8 @@ mod tests {
             error.message
         );
 
-        let missing = mock!(aws_sdk_dynamodb::Client::put_item).then_error(|| {
-            PutItemError::ResourceNotFoundException(
+        let missing = mock!(aws_sdk_dynamodb::Client::transact_write_items).then_error(|| {
+            TransactWriteItemsError::ResourceNotFoundException(
                 ResourceNotFoundException::builder()
                     .message("Requested resource not found")
                     .build(),
@@ -740,7 +787,7 @@ mod tests {
             .create_fiscal_year(&year(2026, ConsumptionTaxMethod::Exempt))
             .await
         {
-            Err(CreateError::Storage(error)) => assert!(
+            Err(CreateFiscalYearError::Storage(error)) => assert!(
                 error.message.contains("Requested resource not found"),
                 "{}",
                 error.message
@@ -783,20 +830,18 @@ mod tests {
             })
         };
         let books = books(&[
-            &get("FY#2026").then_output(move || {
+            &get("FY#00000000-0000-4000-8000-000000002026").then_output(move || {
                 GetItemOutput::builder()
                     .set_item(Some(item.clone()))
                     .build()
             }),
-            &get("FY#2025").then_output(|| GetItemOutput::builder().build()),
+            &get("FY#00000000-0000-4000-8000-000000002025")
+                .then_output(|| GetItemOutput::builder().build()),
         ])
         .await;
 
-        assert_eq!(
-            books.fiscal_year(FiscalYearId::new(2026)).await,
-            Ok(Some(stored))
-        );
-        assert_eq!(books.fiscal_year(FiscalYearId::new(2025)).await, Ok(None));
+        assert_eq!(books.fiscal_year(&year_id(2026)).await, Ok(Some(stored)));
+        assert_eq!(books.fiscal_year(&year_id(2025)).await, Ok(None));
     }
 
     #[tokio::test]
@@ -809,7 +854,10 @@ mod tests {
         let last_page = items[2..].to_vec();
         let last_key = Item::from([
             ("tenant_id".to_owned(), s(TENANT_A)),
-            ("sk".to_owned(), s("FY#2025")),
+            (
+                "sk".to_owned(),
+                s("FY#00000000-0000-4000-8000-000000002025"),
+            ),
         ]);
         let page_key = last_key.clone();
         let query = |start: Option<Item>| {

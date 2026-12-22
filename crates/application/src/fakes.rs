@@ -19,9 +19,9 @@ use domain::tag::Tag;
 use domain::transaction::{LiveTransaction, OwnReferences, Revision, Transaction};
 
 use crate::ports::{
-    AddError, Books, CreateError, Ledger, OwnItem, OwnItems, Position, RenameError, SignedRequest,
-    StorageError, Stored, StoredFile, TenantDirectory, TransactionPage, TransactionQuery,
-    TransactionWrite, UpdateError, WriteError,
+    AddError, Books, CreateError, CreateFiscalYearError, Ledger, OwnItem, OwnItems, Position,
+    RenameError, SignedRequest, StorageError, Stored, StoredFile, TenantDirectory, TransactionPage,
+    TransactionQuery, TransactionWrite, UpdateError, WriteError,
 };
 use crate::principal::TenantAccess;
 
@@ -247,9 +247,11 @@ impl State {
             (None, None) => {}
         }
         for year in &write.years {
-            let stored = self.fiscal_years.get(&(tenant_id.clone(), year.id()));
+            let stored = self
+                .fiscal_years
+                .get(&(tenant_id.clone(), year.id().clone()));
             if stored != Some(&year.clone().into()) {
-                return Some(WriteError::FiscalYearChanged(year.id()));
+                return Some(WriteError::FiscalYearChanged(year.id().clone()));
             }
         }
         first_deleted(&self.account_titles, tenant_id, account_titles)
@@ -298,9 +300,12 @@ impl InMemoryLedger {
         self.opened.lock().unwrap().clone()
     }
 
-    pub fn fiscal_year(&self, tenant_id: &TenantId, id: FiscalYearId) -> Option<FiscalYear> {
+    pub fn fiscal_year(&self, tenant_id: &TenantId, id: &FiscalYearId) -> Option<FiscalYear> {
         let state = self.state.lock().unwrap();
-        state.fiscal_years.get(&(tenant_id.clone(), id)).cloned()
+        state
+            .fiscal_years
+            .get(&(tenant_id.clone(), id.clone()))
+            .cloned()
     }
 
     /// Counts one more live transaction referencing the tenant's own account
@@ -350,7 +355,7 @@ impl InMemoryLedger {
         let mut state = self.state.lock().unwrap();
         state
             .fiscal_years
-            .insert((tenant_id.clone(), year.id()), year);
+            .insert((tenant_id.clone(), year.id().clone()), year);
     }
 }
 
@@ -380,18 +385,17 @@ impl TenantDirectory for InMemoryLedger {
 }
 
 impl Books for InMemoryBooks {
-    async fn create_fiscal_year(&self, year: &OpenFiscalYear) -> Result<(), CreateError> {
+    async fn create_fiscal_year(&self, year: &OpenFiscalYear) -> Result<(), CreateFiscalYearError> {
         let mut state = self.state.lock().unwrap();
-        match state
-            .fiscal_years
-            .entry((self.tenant_id.clone(), year.id()))
-        {
-            Entry::Occupied(_) => Err(CreateError::Exists),
-            Entry::Vacant(entry) => {
-                entry.insert(year.clone().into());
-                Ok(())
-            }
+        let overlaps = state.fiscal_years.iter().any(|((tenant_id, _), stored)| {
+            *tenant_id == self.tenant_id && stored.period().overlaps(year.period())
+        });
+        if overlaps {
+            return Err(CreateFiscalYearError::Overlaps);
         }
+        let key = (self.tenant_id.clone(), year.id().clone());
+        state.fiscal_years.insert(key, year.clone().into());
+        Ok(())
     }
 
     async fn fiscal_years(&self) -> Result<Vec<FiscalYear>, StorageError> {
@@ -404,11 +408,11 @@ impl Books for InMemoryBooks {
             .collect())
     }
 
-    async fn fiscal_year(&self, id: FiscalYearId) -> Result<Option<FiscalYear>, StorageError> {
+    async fn fiscal_year(&self, id: &FiscalYearId) -> Result<Option<FiscalYear>, StorageError> {
         let state = self.state.lock().unwrap();
         Ok(state
             .fiscal_years
-            .get(&(self.tenant_id.clone(), id))
+            .get(&(self.tenant_id.clone(), id.clone()))
             .cloned())
     }
 
@@ -420,7 +424,7 @@ impl Books for InMemoryBooks {
         let mut state = self.state.lock().unwrap();
         match state
             .fiscal_years
-            .get_mut(&(self.tenant_id.clone(), read.id()))
+            .get_mut(&(self.tenant_id.clone(), read.id().clone()))
         {
             Some(stored) if stored == read => {
                 *stored = updated.clone();

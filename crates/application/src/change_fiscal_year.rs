@@ -90,7 +90,7 @@ async fn change<L: Ledger, E>(
         .await
         .map_err(ChangeFiscalYearError::Storage)?;
     let read = books
-        .fiscal_year(id)
+        .fiscal_year(&id)
         .await
         .map_err(ChangeFiscalYearError::Storage)?
         .ok_or(ChangeFiscalYearError::NotFound(FiscalYearNotFoundError {
@@ -109,29 +109,25 @@ async fn change<L: Ledger, E>(
 
 #[cfg(test)]
 mod tests {
-    use domain::fiscal_year::{ClosingAction, ClosingRecord, OpenFiscalYear};
+    use domain::fiscal_year::{ClosingAction, ClosingRecord};
     use domain::ids::UserId;
 
     use super::*;
     use crate::fakes::InMemoryLedger;
-    use crate::fixtures::{TENANT_A, TENANT_B, member_of, tenant};
+    use crate::fixtures::{TENANT_A, TENANT_B, member_of, open_year, tenant, year_id};
 
     fn at(seconds: i64) -> DateTime<Utc> {
         DateTime::from_timestamp(seconds, 0).unwrap()
     }
 
     fn id() -> FiscalYearId {
-        FiscalYearId::new(2026)
-    }
-
-    fn open_year() -> OpenFiscalYear {
-        OpenFiscalYear::new(id(), ConsumptionTaxMethod::Exempt)
+        year_id(2026)
     }
 
     /// A ledger where tenant `TENANT_A` has fiscal year 2026, open and exempt.
     fn ledger() -> InMemoryLedger {
         let ledger = InMemoryLedger::default();
-        ledger.put_fiscal_year(&tenant(TENANT_A), open_year().into());
+        ledger.put_fiscal_year(&tenant(TENANT_A), open_year(2026).into());
         ledger
     }
 
@@ -171,7 +167,7 @@ mod tests {
                 record(ClosingAction::Reopen, 2)
             ]
         );
-        assert_eq!(ledger.fiscal_year(&tenant(TENANT_A), id()), Some(reopened));
+        assert_eq!(ledger.fiscal_year(&tenant(TENANT_A), &id()), Some(reopened));
     }
 
     #[tokio::test]
@@ -196,7 +192,7 @@ mod tests {
                 id: id()
             }))
         );
-        let stored = ledger.fiscal_year(&tenant(TENANT_A), id()).unwrap();
+        let stored = ledger.fiscal_year(&tenant(TENANT_A), &id()).unwrap();
         assert_eq!(stored.closing_records(), [record(ClosingAction::Close, 2)]);
     }
 
@@ -232,7 +228,7 @@ mod tests {
                 id: id()
             }))
         );
-        let stored = ledger.fiscal_year(&tenant(TENANT_A), id()).unwrap();
+        let stored = ledger.fiscal_year(&tenant(TENANT_A), &id()).unwrap();
         assert_eq!(
             stored.consumption_tax_method(),
             ConsumptionTaxMethod::General
@@ -242,13 +238,13 @@ mod tests {
     #[tokio::test]
     async fn refuses_a_year_the_tenant_does_not_have() {
         let ledger = ledger();
-        ledger.put_fiscal_year(&tenant(TENANT_B), open_year().into());
+        ledger.put_fiscal_year(&tenant(TENANT_B), open_year(2026).into());
 
         let result = close_fiscal_year(
             &ledger,
             &member_of(&[TENANT_A, TENANT_B]),
             &tenant(TENANT_A),
-            FiscalYearId::new(2025),
+            year_id(2025),
             at(1),
         )
         .await;
@@ -256,7 +252,7 @@ mod tests {
         assert_eq!(
             result,
             Err(ChangeFiscalYearError::NotFound(FiscalYearNotFoundError {
-                id: FiscalYearId::new(2025)
+                id: year_id(2025)
             }))
         );
     }
@@ -264,7 +260,7 @@ mod tests {
     #[tokio::test]
     async fn refuses_a_non_member_without_opening_the_ledger() {
         let ledger = InMemoryLedger::default();
-        ledger.put_fiscal_year(&tenant(TENANT_B), open_year().into());
+        ledger.put_fiscal_year(&tenant(TENANT_B), open_year(2026).into());
 
         let result = close_fiscal_year(&ledger, &alice(), &tenant(TENANT_B), id(), at(1)).await;
 
@@ -276,15 +272,17 @@ mod tests {
         );
         assert!(ledger.opened().is_empty());
         assert_eq!(
-            ledger.fiscal_year(&tenant(TENANT_B), id()),
-            Some(open_year().into())
+            ledger.fiscal_year(&tenant(TENANT_B), &id()),
+            Some(open_year(2026).into())
         );
     }
 
     #[tokio::test]
     async fn refuses_to_overwrite_a_change_made_after_the_read() {
         let ledger = ledger();
-        let concurrent: FiscalYear = open_year().close(UserId::new("bob").unwrap(), at(1)).into();
+        let concurrent: FiscalYear = open_year(2026)
+            .close(UserId::new("bob").unwrap(), at(1))
+            .into();
 
         let result = change(&ledger, &alice(), &tenant(TENANT_A), id(), |stored, _| {
             ledger.put_fiscal_year(&tenant(TENANT_A), concurrent.clone());
@@ -296,7 +294,7 @@ mod tests {
 
         assert_eq!(result, Err(ChangeFiscalYearError::Conflict(ConflictError)));
         assert_eq!(
-            ledger.fiscal_year(&tenant(TENANT_A), id()),
+            ledger.fiscal_year(&tenant(TENANT_A), &id()),
             Some(concurrent)
         );
     }

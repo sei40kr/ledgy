@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use chrono::{DateTime, NaiveDate, Utc};
 
 use crate::account_title::AccountTitle;
+use crate::fiscal_year::Period;
 use crate::ids::{AccountTitleId, EquityAccountTitleId, TransactionId, UserId};
 use crate::money::{MonetaryAmount, PositiveMonetaryAmount};
 use crate::standard_account_titles::standard_account_titles;
@@ -10,6 +11,11 @@ use crate::transaction::{Line, LineSides, Side, TransactionContent};
 
 pub fn date(year: i32, month: u32, day: u32) -> NaiveDate {
     NaiveDate::from_ymd_opt(year, month, day).unwrap()
+}
+
+/// The period of January to December of `year`.
+pub fn calendar_year(year: i32) -> Period {
+    Period::new(date(year, 1, 1), date(year, 12, 31)).unwrap()
 }
 
 pub fn at(seconds: i64) -> DateTime<Utc> {

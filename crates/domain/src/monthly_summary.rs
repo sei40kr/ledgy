@@ -6,25 +6,26 @@ use std::collections::BTreeMap;
 
 use chrono::{Datelike, NaiveDate};
 
-use crate::ids::{AccountTitleId, FiscalYearId};
+use crate::ids::AccountTitleId;
 use crate::transaction::TransactionContent;
 
+/// A calendar month.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Month {
-    year: FiscalYearId,
+    year: i32,
     month: u8,
 }
 
 impl Month {
     pub fn of(date: NaiveDate) -> Self {
         Self {
-            year: FiscalYearId::of(date),
+            year: date.year(),
             month: date.month() as u8,
         }
     }
 
     pub fn year(self) -> i32 {
-        self.year.year()
+        self.year
     }
 
     /// The month of the year, from 1 to 12.
@@ -32,8 +33,29 @@ impl Month {
         self.month
     }
 
-    pub fn fiscal_year(self) -> FiscalYearId {
-        self.year
+    pub fn first_day(self) -> NaiveDate {
+        NaiveDate::from_ymd_opt(self.year, self.month.into(), 1).expect("a month comes from a date")
+    }
+
+    pub fn last_day(self) -> NaiveDate {
+        (28..=31)
+            .rev()
+            .find_map(|day| NaiveDate::from_ymd_opt(self.year, self.month.into(), day))
+            .expect("a month comes from a date")
+    }
+
+    /// The month after this one.
+    pub fn next(self) -> Self {
+        match self.month {
+            12 => Self {
+                year: self.year + 1,
+                month: 1,
+            },
+            month => Self {
+                year: self.year,
+                month: month + 1,
+            },
+        }
     }
 }
 

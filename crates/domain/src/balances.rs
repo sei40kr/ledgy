@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 use chrono::NaiveDate;
 
 use crate::account_title::{AccountTitle, AssetLine, LiabilityLine};
-use crate::ids::{AccountTitleId, EquityAccountTitleId, FiscalYearId, TransactionId};
+use crate::fiscal_year::Period;
+use crate::ids::{AccountTitleId, EquityAccountTitleId, TransactionId};
 use crate::money::Balance;
 use crate::monthly_summary::{Month, SideTotals};
 use crate::transaction::{LiveTransaction, Side};
@@ -21,10 +22,10 @@ pub struct AccountTitleActivity {
 }
 
 impl AccountTitleActivity {
-    fn totals(&self, in_year: impl Fn(FiscalYearId) -> bool) -> SideTotals {
+    fn totals(&self, counted: impl Fn(Month) -> bool) -> SideTotals {
         let mut sum = SideTotals::default();
         for (month, totals) in &self.monthly_totals {
-            if in_year(month.fiscal_year()) {
+            if counted(*month) {
                 sum.debit += totals.debit;
                 sum.credit += totals.credit;
             }
@@ -33,21 +34,23 @@ impl AccountTitleActivity {
     }
 }
 
-/// The balances `year` opens with, derived from the monthly totals of every
-/// earlier year (ADR 0004). Months of `year` and later are ignored.
+/// The balances a year over `period` opens with, derived from the monthly
+/// totals of every month before it (ADR 0004). Months of the period and later
+/// are ignored.
 ///
 /// A balance sheet account title carries its balance forward. Revenues,
 /// expenses, 事業主貸, and 事業主借 start every year at zero: their balances
 /// fold into 元入金, the account title `capital` names.
 pub fn opening_balances(
-    year: FiscalYearId,
+    period: Period,
     capital: &EquityAccountTitleId,
     activities: &[AccountTitleActivity],
 ) -> Balances {
     let mut balances = Balances::new();
     let mut folded = Balance::ZERO;
     for activity in activities {
-        let SideTotals { debit, credit } = activity.totals(|y| y < year);
+        let SideTotals { debit, credit } =
+            activity.totals(|month| month.first_day() < period.first_day());
         let carried = match &activity.account_title {
             AccountTitle::Asset(asset) => match asset.line() {
                 AssetLine::Depreciation | AssetLine::BalanceSheet => true,
@@ -83,22 +86,23 @@ pub struct TrialBalanceRow {
     pub closing: Balance,
 }
 
-/// The trial balance of `year`: a row for each of `activities`, in that
-/// order, with its opening balance, the debit and credit totals of the year's
-/// months, and its closing balance. Given the months up to some month only,
-/// it is the trial balance as of that month.
+/// The trial balance of the year over `period`: a row for each of
+/// `activities`, in that order, with its opening balance, the debit and credit
+/// totals of the period's months, and its closing balance. Given the months up
+/// to some month only, it is the trial balance as of that month.
 pub fn trial_balance(
-    year: FiscalYearId,
+    period: Period,
     capital: &EquityAccountTitleId,
     activities: &[AccountTitleActivity],
 ) -> Vec<TrialBalanceRow> {
-    let opening = opening_balances(year, capital, activities);
+    let opening = opening_balances(period, capital, activities);
     activities
         .iter()
         .map(|activity| {
             let id = activity.account_title.id();
             let opening = opening.get(&id).copied().unwrap_or_default();
-            let SideTotals { debit, credit } = activity.totals(|y| y == year);
+            let SideTotals { debit, credit } =
+                activity.totals(|month| period.contains_month(month));
             TrialBalanceRow {
                 account_title_id: id,
                 opening,
@@ -257,7 +261,7 @@ mod tests {
     }
 
     fn opening(year: i32) -> Balances {
-        opening_balances(FiscalYearId::new(year), &capital_id(), &books())
+        opening_balances(calendar_year(year), &capital_id(), &books())
     }
 
     #[test]
@@ -286,8 +290,28 @@ mod tests {
     }
 
     #[test]
+    fn splits_the_months_at_a_period_that_starts_mid_year() {
+        let period = Period::new(date(2025, 7, 1), date(2026, 6, 30)).unwrap();
+
+        let rows = trial_balance(period, &capital_id(), &books());
+
+        let cash = rows
+            .iter()
+            .find(|row| row.account_title_id == account_title_id("現金"))
+            .unwrap();
+        assert_eq!(
+            opening_balances(period, &capital_id(), &books()),
+            opening(2026)
+        );
+        assert_eq!(
+            (cash.opening, cash.debit, cash.credit),
+            (Balance::new(1_100_000), 0, 3_000)
+        );
+    }
+
+    #[test]
     fn totals_the_year_on_top_of_its_opening_balances() {
-        let rows = trial_balance(FiscalYearId::new(2025), &capital_id(), &books());
+        let rows = trial_balance(calendar_year(2025), &capital_id(), &books());
         let row = |name| {
             rows.iter()
                 .find(|row| row.account_title_id == account_title_id(name))
