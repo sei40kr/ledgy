@@ -23,11 +23,11 @@ use super::{
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-struct FiscalYearParams {
+pub(super) struct FiscalYearParams {
     /// The tenant (set of books) the year belongs to.
-    tenant_id: String,
+    pub(super) tenant_id: String,
     /// The calendar year. A sole proprietor's fiscal year runs from January to December.
-    year: i32,
+    pub(super) year: i32,
 }
 
 #[derive(Deserialize, JsonSchema)]

@@ -64,7 +64,7 @@ use domain::ids::{
     EmptyIdError, PartnerId, RevisionNumber, SupportingDocumentId, TagId, TransactionId, UserId,
 };
 use domain::money::{MonetaryAmount, PositiveMonetaryAmount};
-use domain::monthly_summary::{AccountTitleTotals, Month};
+use domain::monthly_summary::{AccountTitleTotals, Month, MonthlySummary, SideTotals};
 use domain::transaction::{
     DeletedTransaction, Line, LineSides, LiveTransaction, Revision, Side, Transaction,
     TransactionContent,
@@ -94,8 +94,11 @@ fn revision_sk(id: &TransactionId, number: RevisionNumber) -> String {
     format!("{}{:020}", revisions_prefix(id), number.get())
 }
 
+/// The prefix of the sort keys of every monthly summary.
+pub(crate) const SUMMARIES_PREFIX: &str = "MS#";
+
 fn summary_sk(month: Month) -> String {
-    format!("MS#{:04}-{:02}", month.year(), month.month())
+    format!("{SUMMARIES_PREFIX}{:04}-{:02}", month.year(), month.month())
 }
 
 fn live_date_id(date: NaiveDate, id: &TransactionId) -> String {
@@ -571,6 +574,34 @@ fn line(item: &Item, line: &Item) -> Result<Line, StorageError> {
         sides,
         memo: string(line, "memo")?.to_owned(),
     })
+}
+
+/// A month's summary. An account title whose totals are all 0, as undoing
+/// every booking to it leaves them, is absent.
+pub(crate) fn summary(item: &Item) -> Result<MonthlySummary, StorageError> {
+    let month = string(item, "sk")?
+        .strip_prefix(SUMMARIES_PREFIX)
+        .and_then(|month| NaiveDate::parse_from_str(&format!("{month}-01"), "%Y-%m-%d").ok())
+        .map(Month::of)
+        .ok_or_else(|| malformed(item, "the sort key holds no month"))?;
+    let mut totals = AccountTitleTotals::new();
+    for name in item.keys() {
+        let Some((side, id)) = name.split_once('#') else {
+            continue;
+        };
+        let id = id
+            .parse()
+            .map_err(|_| malformed(item, &format!("{name} names no account title ID")))?;
+        let yen = number(item, name)?;
+        let side_totals = totals.entry(id).or_default();
+        match side {
+            "debit" => side_totals.debit = yen,
+            "credit" => side_totals.credit = yen,
+            _ => return Err(malformed(item, &format!("{name} is neither side"))),
+        }
+    }
+    totals.retain(|_, side_totals| *side_totals != SideTotals::default());
+    Ok(MonthlySummary { month, totals })
 }
 
 fn side_of(item: &Item, map: &Item) -> Result<Side, StorageError> {
@@ -1130,5 +1161,81 @@ mod tests {
             [recorded(1, date(3, 1)), recorded(2, date(3, 2))]
         );
         assert_eq!(page.next, None);
+    }
+
+    fn summary_item(sk: &str, attributes: &[(&str, i64)]) -> Item {
+        let mut item = key(sk);
+        item.extend(
+            attributes
+                .iter()
+                .map(|&(name, yen)| (name.to_owned(), n(yen))),
+        );
+        item
+    }
+
+    #[tokio::test]
+    async fn reads_every_monthly_summary_across_pages_without_totals_left_at_zero() {
+        let first = vec![summary_item(
+            "MS#2025-12",
+            &[
+                ("debit#asset_cash", 1_000),
+                ("credit#expense_u", 1_000),
+                ("debit#expense_x", 0),
+                ("credit#expense_x", 0),
+            ],
+        )];
+        let last = vec![summary_item("MS#2026-01", &[("credit#asset_cash", 300)])];
+        let page_end = key("MS#2025-12");
+        let resume = page_end.clone();
+        let query = |start: Option<Item>| {
+            mock!(aws_sdk_dynamodb::Client::query).match_requests(move |req| {
+                req.key_condition_expression()
+                    == Some("tenant_id = :tenant_id AND begins_with(sk, :prefix)")
+                    && req.expression_attribute_values()
+                        == Some(&Item::from([
+                            (":tenant_id".to_owned(), s("t-1")),
+                            (":prefix".to_owned(), s("MS#")),
+                        ]))
+                    && req.consistent_read() == Some(true)
+                    && req.exclusive_start_key() == start.as_ref()
+            })
+        };
+        let books = books(&[
+            &query(None).then_output(move || {
+                QueryOutput::builder()
+                    .set_items(Some(first.clone()))
+                    .set_last_evaluated_key(Some(page_end.clone()))
+                    .build()
+            }),
+            &query(Some(resume))
+                .then_output(move || QueryOutput::builder().set_items(Some(last.clone())).build()),
+        ])
+        .await;
+        let totals = |id: AccountTitleId, debit, credit| (id, SideTotals { debit, credit });
+
+        assert_eq!(
+            books.monthly_summaries().await,
+            Ok(vec![
+                MonthlySummary {
+                    month: Month::of(NaiveDate::from_ymd_opt(2025, 12, 1).unwrap()),
+                    totals: AccountTitleTotals::from([
+                        totals(cash(), 1_000, 0),
+                        totals(own(), 0, 1_000),
+                    ]),
+                },
+                MonthlySummary {
+                    month: Month::of(date(1, 1)),
+                    totals: AccountTitleTotals::from([totals(cash(), 0, 300)]),
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn refuses_a_summary_attribute_that_names_no_account_title_or_side() {
+        for name in ["debit#cash", "total#asset_cash"] {
+            let item = summary_item("MS#2026-01", &[(name, 1)]);
+            assert!(summary(&item).is_err(), "{name}");
+        }
     }
 }

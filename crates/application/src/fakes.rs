@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use domain::account_title::AccountTitle;
 use domain::fiscal_year::{FiscalYear, OpenFiscalYear};
 use domain::ids::{AccountTitleId, FiscalYearId, PartnerId, TagId, TenantId, TransactionId};
-use domain::monthly_summary::{AccountTitleTotals, Month};
+use domain::monthly_summary::{AccountTitleTotals, Month, MonthlySummary, SideTotals};
 use domain::partner::Partner;
 use domain::tag::Tag;
 use domain::transaction::{LiveTransaction, OwnReferences, Revision, Transaction};
@@ -552,6 +552,23 @@ impl Books for InMemoryBooks {
             transactions: live,
             next,
         })
+    }
+
+    async fn monthly_summaries(&self) -> Result<Vec<MonthlySummary>, StorageError> {
+        let state = self.state.lock().unwrap();
+        Ok(state
+            .summaries
+            .iter()
+            .filter(|((tenant_id, _), _)| *tenant_id == self.tenant_id)
+            .map(|((_, month), totals)| {
+                let mut totals = totals.clone();
+                totals.retain(|_, side_totals| *side_totals != SideTotals::default());
+                MonthlySummary {
+                    month: *month,
+                    totals,
+                }
+            })
+            .collect())
     }
 
     async fn write_transaction(&self, write: &TransactionWrite) -> Result<(), WriteError> {

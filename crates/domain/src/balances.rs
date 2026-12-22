@@ -110,51 +110,97 @@ pub fn trial_balance(
         .collect()
 }
 
+/// The debit and credit totals of `rows`, equal when the books balance.
+pub fn totals<'a>(rows: impl IntoIterator<Item = &'a TrialBalanceRow>) -> SideTotals {
+    let mut sum = SideTotals::default();
+    for row in rows {
+        sum.debit += row.debit;
+        sum.credit += row.credit;
+    }
+    sum
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LedgerEntry {
     pub transaction_id: TransactionId,
     pub date: NaiveDate,
-    pub memo: String,
+    /// The memos of the lines booked to the account title, in line order.
+    pub memos: Vec<String>,
+    /// The account titles booked against it, in line order: the other sides
+    /// of its lines, or, when those have none, every side of the transaction
+    /// opposite one booked to it.
+    pub counterparts: Vec<AccountTitleId>,
     pub debit: i64,
     pub credit: i64,
     /// The balance after this entry.
     pub balance: Balance,
 }
 
-/// The general ledger of one account title: each line of `transactions`
-/// booked to it, by date, with the balance running on from `opening`.
-/// Transactions on the same date keep the order given.
+/// The general ledger of one account title: an entry for each of
+/// `transactions` booked to it, by date and then ID, with the balance running
+/// on from `opening`.
 pub fn general_ledger(
     account_title_id: &AccountTitleId,
     opening: Balance,
     transactions: &[LiveTransaction],
 ) -> Vec<LedgerEntry> {
     let mut transactions: Vec<_> = transactions.iter().collect();
-    transactions.sort_by_key(|t| t.current.content.date());
-    let amount_on = |side: Option<&Side>| {
-        side.filter(|side| side.account_title_id() == *account_title_id)
-            .map_or(0, |side| side.amount().value())
+    transactions.sort_by_key(|t| (t.current.content.date(), &t.id));
+    let on_it =
+        |side: Option<&Side>| side.is_some_and(|s| s.account_title_id() == *account_title_id);
+    let yen = |side: Option<&Side>| {
+        side.filter(|_| on_it(side))
+            .map_or(0, |s| s.amount().value())
     };
     let mut balance = opening;
     let mut entries = Vec::new();
     for transaction in transactions {
-        let content = &transaction.current.content;
-        for line in content.lines() {
-            let debit = amount_on(line.sides.debit());
-            let credit = amount_on(line.sides.credit());
-            if debit == 0 && credit == 0 {
-                continue;
-            }
-            balance = balance.after(debit, credit);
-            entries.push(LedgerEntry {
-                transaction_id: transaction.id.clone(),
-                date: content.date(),
-                memo: line.memo.clone(),
-                debit,
-                credit,
-                balance,
-            });
+        let lines = transaction.current.content.lines();
+        let (mut memos, mut debit, mut credit) = (Vec::new(), 0, 0);
+        let (mut on_its_lines, mut opposite) = (Vec::new(), Vec::new());
+        let debited = lines.iter().any(|line| on_it(line.sides.debit()));
+        let credited = lines.iter().any(|line| on_it(line.sides.credit()));
+        if !debited && !credited {
+            continue;
         }
+        for line in lines {
+            let (d, c) = (line.sides.debit(), line.sides.credit());
+            if on_it(d) || on_it(c) {
+                memos.push(line.memo.clone());
+                debit += yen(d);
+                credit += yen(c);
+                on_its_lines.extend(if on_it(d) { c } else { d });
+            }
+            if debited {
+                opposite.extend(c);
+            }
+            if credited {
+                opposite.extend(d);
+            }
+        }
+        let others = |sides: Vec<&Side>| {
+            let mut ids: Vec<AccountTitleId> = Vec::new();
+            for id in sides.into_iter().map(Side::account_title_id) {
+                if id != *account_title_id && !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            ids
+        };
+        let mut counterparts = others(on_its_lines);
+        if counterparts.is_empty() {
+            counterparts = others(opposite);
+        }
+        balance = balance.after(debit, credit);
+        entries.push(LedgerEntry {
+            transaction_id: transaction.id.clone(),
+            date: transaction.current.content.date(),
+            memos,
+            counterparts,
+            debit,
+            credit,
+            balance,
+        });
     }
     entries
 }
@@ -267,10 +313,17 @@ mod tests {
         );
         assert_eq!(row("消耗品費"), expected("消耗品費", 0, 0, 0, 0));
         assert_eq!(rows.iter().map(|row| row.closing.value()).sum::<i64>(), 0);
+        assert_eq!(
+            totals(&rows),
+            SideTotals {
+                debit: 1_470_000,
+                credit: 1_470_000
+            }
+        );
     }
 
     #[test]
-    fn runs_the_balance_of_one_account_title_by_date() {
+    fn runs_the_balance_of_one_account_title_by_date_then_id() {
         let transaction =
             |n, content| LiveTransaction::create(transaction_id(n), content, user("alice"), at(0));
         let cash = cash();
@@ -285,36 +338,54 @@ mod tests {
             ),
         );
         let early = transaction(
-            2,
+            3,
             content(date(2026, 1, 5), vec![journal(&cash, &sales(), 5_000)]),
+        );
+        let compound = transaction(
+            2,
+            content(
+                date(2026, 1, 5),
+                vec![
+                    Line {
+                        memo: "釣銭".to_owned(),
+                        ..debit(&cash, 1_000)
+                    },
+                    debit(&cash, 100),
+                    credit(&sales(), 1_100),
+                ],
+            ),
         );
         let elsewhere = transaction(
             4,
             content(date(2026, 1, 15), vec![journal(&rent(), &payable(), 700)]),
         );
+        let entry = |n, day, memos: &[&str], counterpart: &AccountTitle, debit, credit, balance| {
+            LedgerEntry {
+                transaction_id: transaction_id(n),
+                date: date(2026, 1, day),
+                memos: memos.iter().map(|&memo| memo.to_owned()).collect(),
+                counterparts: vec![counterpart.id()],
+                debit,
+                credit,
+                balance: Balance::new(balance),
+            }
+        };
 
-        let entries = general_ledger(&cash.id(), Balance::new(10_000), &[late, early, elsewhere]);
+        let entries = general_ledger(
+            &cash.id(),
+            Balance::new(10_000),
+            &[late, early, compound.clone(), elsewhere],
+        );
+        let sales_entries = general_ledger(&sales().id(), Balance::ZERO, &[compound]);
 
         assert_eq!(
             entries,
-            vec![
-                LedgerEntry {
-                    transaction_id: transaction_id(2),
-                    date: date(2026, 1, 5),
-                    memo: String::new(),
-                    debit: 5_000,
-                    credit: 0,
-                    balance: Balance::new(15_000),
-                },
-                LedgerEntry {
-                    transaction_id: transaction_id(1),
-                    date: date(2026, 1, 20),
-                    memo: "コピー用紙".to_owned(),
-                    debit: 0,
-                    credit: 1_000,
-                    balance: Balance::new(14_000),
-                },
+            [
+                entry(2, 5, &["釣銭", ""], &sales(), 1_100, 0, 11_100),
+                entry(3, 5, &[""], &sales(), 5_000, 0, 16_100),
+                entry(1, 20, &["コピー用紙"], &supplies(), 0, 1_000, 15_100),
             ]
         );
+        assert_eq!(sales_entries, [entry(2, 5, &[""], &cash, 0, 1_100, -1_100)]);
     }
 }

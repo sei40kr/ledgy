@@ -19,6 +19,7 @@ use domain::fiscal_year::{FiscalYear, OpenFiscalYear};
 use domain::ids::{
     AccountTitleId, FiscalYearId, PartnerId, TagId, TenantId, TransactionId, UserId,
 };
+use domain::monthly_summary::MonthlySummary;
 use domain::partner::Partner;
 use domain::tag::Tag;
 use domain::transaction::{Revision, Transaction};
@@ -252,6 +253,11 @@ impl Books for DynamoDbBooks {
         query: &TransactionQuery,
     ) -> Result<TransactionPage, StorageError> {
         self.live_page(query).await
+    }
+
+    async fn monthly_summaries(&self) -> Result<Vec<MonthlySummary>, StorageError> {
+        let items = self.query(transactions::SUMMARIES_PREFIX).await?;
+        items.iter().map(transactions::summary).collect()
     }
 
     async fn write_transaction(&self, write: &TransactionWrite) -> Result<(), WriteError> {

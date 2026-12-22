@@ -5,7 +5,7 @@ use chrono::NaiveDate;
 use domain::account_title::AccountTitle;
 use domain::fiscal_year::{FiscalYear, OpenFiscalYear};
 use domain::ids::{AccountTitleId, FiscalYearId, PartnerId, RevisionNumber, TagId, TransactionId};
-use domain::monthly_summary::{AccountTitleTotals, Month};
+use domain::monthly_summary::{AccountTitleTotals, Month, MonthlySummary};
 use domain::partner::Partner;
 use domain::tag::Tag;
 use domain::transaction::{LiveTransaction, ReferenceChanges, Revision, Transaction};
@@ -150,6 +150,11 @@ pub trait Books: Send + Sync {
         &self,
         query: &TransactionQuery,
     ) -> impl Future<Output = Result<TransactionPage, StorageError>> + Send;
+
+    /// Every monthly summary of the tenant, in no particular order.
+    fn monthly_summaries(
+        &self,
+    ) -> impl Future<Output = Result<Vec<MonthlySummary>, StorageError>> + Send;
 
     /// Applies `write` all at once, or nothing of it.
     fn write_transaction(
