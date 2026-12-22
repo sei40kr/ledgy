@@ -25,6 +25,10 @@ use aws_sdk_dynamodb::error::{BuildError, SdkError};
 use aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError;
 use aws_sdk_dynamodb::types::builders::UpdateBuilder;
 use aws_sdk_dynamodb::types::{AttributeValue, Put, TransactWriteItem, Update};
+use domain::ids::{PartnerId, TagId};
+use domain::name::Name;
+use domain::partner::Partner;
+use domain::tag::Tag;
 
 use crate::item::{Item, malformed, s, string};
 use crate::{DynamoDbBooks, storage_error};
@@ -38,6 +42,16 @@ pub(crate) struct Kind {
 pub(crate) const ACCOUNT_TITLES: Kind = Kind {
     prefix: "AT#",
     lock_prefix: "NAME#AT#",
+};
+
+pub(crate) const PARTNERS: Kind = Kind {
+    prefix: "PT#",
+    lock_prefix: "NAME#PT#",
+};
+
+pub(crate) const TAGS: Kind = Kind {
+    prefix: "TG#",
+    lock_prefix: "NAME#TG#",
 };
 
 const LOCK_FREE: &str = "attribute_not_exists(sk) OR released = :true";
@@ -62,23 +76,28 @@ fn boolean(value: bool) -> AttributeValue {
 }
 
 impl DynamoDbBooks {
-    /// Every item of `kind` that is not deleted.
-    pub(crate) async fn live(&self, kind: &Kind) -> Result<Vec<Item>, StorageError> {
+    /// Every item of `kind` that is not deleted, read by `parse`.
+    pub(crate) async fn live<T>(
+        &self,
+        kind: &Kind,
+        parse: impl Fn(&Item) -> Result<T, StorageError>,
+    ) -> Result<Vec<T>, StorageError> {
         let mut live = Vec::new();
         for item in self.query(kind.prefix).await? {
             if !deleted(&item)? {
-                live.push(item);
+                live.push(parse(&item)?);
             }
         }
         Ok(live)
     }
 
-    /// The item of `kind` with `id`, unless it is deleted.
-    pub(crate) async fn find(
+    /// The item of `kind` with `id` read by `parse`, unless it is deleted.
+    pub(crate) async fn find<T>(
         &self,
         kind: &Kind,
         id: &str,
-    ) -> Result<Option<Stored<Item>>, StorageError> {
+        parse: impl Fn(&Item) -> Result<T, StorageError>,
+    ) -> Result<Option<Stored<T>>, StorageError> {
         let Some(item) = self.get(kind.sk(id)).await? else {
             return Ok(None);
         };
@@ -91,7 +110,7 @@ impl DynamoDbBooks {
             .and_then(|refs| refs.parse::<u64>().ok())
             .ok_or_else(|| malformed(&item, "refs is not a count"))?;
         Ok(Some(Stored {
-            value: item,
+            value: parse(&item)?,
             in_use: refs > 0,
         }))
     }
@@ -266,6 +285,28 @@ fn condition_failed<R>(error: &SdkError<TransactWriteItemsError, R>, index: usiz
         .get(index)
         .and_then(|reason| reason.code())
         == Some("ConditionalCheckFailed")
+}
+
+pub(crate) fn name(item: &Item) -> Result<Name, StorageError> {
+    Name::new(string(item, "name")?).map_err(|_| malformed(item, "invalid name"))
+}
+
+/// A partner, which holds nothing but what every kind holds.
+pub(crate) fn partner(item: &Item) -> Result<Partner, StorageError> {
+    let id = PartnerId::new(id(&PARTNERS, item)?).map_err(|_| malformed(item, "no ID"))?;
+    Ok(Partner {
+        id,
+        name: name(item)?,
+    })
+}
+
+/// A tag, which holds nothing but what every kind holds.
+pub(crate) fn tag(item: &Item) -> Result<Tag, StorageError> {
+    let id = TagId::new(id(&TAGS, item)?).map_err(|_| malformed(item, "no ID"))?;
+    Ok(Tag {
+        id,
+        name: name(item)?,
+    })
 }
 
 /// The ID in an item's sort key.

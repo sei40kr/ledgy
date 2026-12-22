@@ -37,11 +37,11 @@ An **Account Title**'s debits minus its credits up to a point in time, negative 
 _Avoid_: Amount, total, net
 
 **Partner**:
-A business or person a **Tenant** trades with. A **Transaction** names any number of Partners, including none, and a Partner appears on any number of Transactions.
+A business or person a **Tenant** trades with. A **Transaction** names any number of Partners, including none, and a Partner appears on any number of Transactions. Each Partner of a Tenant has its own name, and it can be renamed or deleted only while no Transaction names it.
 _Avoid_: Customer, vendor, counterparty, client
 
 **Tag**:
-A label a **Member** defines to group **Transactions** across **Account Titles**.
+A label a **Member** defines to group **Transactions** across **Account Titles**. Each Tag of a **Tenant** has its own name, and it can be renamed or deleted only while no Transaction names it.
 _Avoid_: Category, label, department
 
 **Revision**:

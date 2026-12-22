@@ -2,7 +2,9 @@ use std::future::Future;
 
 use domain::account_title::AccountTitle;
 use domain::fiscal_year::{FiscalYear, OpenFiscalYear};
-use domain::ids::{AccountTitleId, FiscalYearId};
+use domain::ids::{AccountTitleId, FiscalYearId, PartnerId, TagId};
+use domain::partner::Partner;
+use domain::tag::Tag;
 
 use crate::principal::TenantAccess;
 
@@ -76,6 +78,51 @@ pub trait Books: Send {
         &self,
         read: &AccountTitle,
     ) -> impl Future<Output = Result<(), UpdateError>> + Send;
+
+    /// The tenant's partners that are not deleted, in no particular order.
+    fn partners(&self) -> impl Future<Output = Result<Vec<Partner>, StorageError>> + Send;
+
+    fn partner(
+        &self,
+        id: &PartnerId,
+    ) -> impl Future<Output = Result<Option<Stored<Partner>>, StorageError>> + Send;
+
+    /// Adds a partner, only if no other one that is not deleted has its name.
+    fn add_partner(&self, partner: &Partner) -> impl Future<Output = Result<(), AddError>> + Send;
+
+    /// Like [`Books::rename_account_title`], for a partner.
+    fn rename_partner(
+        &self,
+        read: &Partner,
+        renamed: &Partner,
+    ) -> impl Future<Output = Result<(), RenameError>> + Send;
+
+    /// Like [`Books::delete_account_title`], for a partner.
+    fn delete_partner(
+        &self,
+        read: &Partner,
+    ) -> impl Future<Output = Result<(), UpdateError>> + Send;
+
+    /// The tenant's tags that are not deleted, in no particular order.
+    fn tags(&self) -> impl Future<Output = Result<Vec<Tag>, StorageError>> + Send;
+
+    fn tag(
+        &self,
+        id: &TagId,
+    ) -> impl Future<Output = Result<Option<Stored<Tag>>, StorageError>> + Send;
+
+    /// Adds a tag, only if no other one that is not deleted has its name.
+    fn add_tag(&self, tag: &Tag) -> impl Future<Output = Result<(), AddError>> + Send;
+
+    /// Like [`Books::rename_account_title`], for a tag.
+    fn rename_tag(
+        &self,
+        read: &Tag,
+        renamed: &Tag,
+    ) -> impl Future<Output = Result<(), RenameError>> + Send;
+
+    /// Like [`Books::delete_account_title`], for a tag.
+    fn delete_tag(&self, read: &Tag) -> impl Future<Output = Result<(), UpdateError>> + Send;
 }
 
 /// One of the tenant's own account titles, partners, or tags that is not

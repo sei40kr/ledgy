@@ -10,14 +10,16 @@ use application::principal::TenantAccess;
 use aws_sdk_dynamodb::config::Credentials;
 use aws_sdk_dynamodb::error::{DisplayErrorContext, SdkError};
 use aws_sdk_dynamodb::operation::put_item::PutItemError;
-use aws_sdk_sts::types::Tag;
+use aws_sdk_sts::types::Tag as SessionTag;
 use aws_types::SdkConfig;
 use domain::account_title::AccountTitle;
 use domain::fiscal_year::{FiscalYear, OpenFiscalYear};
-use domain::ids::{AccountTitleId, FiscalYearId, TenantId, UserId};
+use domain::ids::{AccountTitleId, FiscalYearId, PartnerId, TagId, TenantId, UserId};
+use domain::partner::Partner;
+use domain::tag::Tag;
 
 use crate::item::{Item, s};
-use crate::own::ACCOUNT_TITLES;
+use crate::own::{ACCOUNT_TITLES, PARTNERS, TAGS};
 
 /// Opens a tenant's books by assuming the tenant role with a `tenant_id`
 /// session tag, so IAM limits every access to that tenant's partition.
@@ -51,7 +53,7 @@ impl Ledger for DynamoDbLedger {
     type Books = DynamoDbBooks;
 
     async fn open(&self, access: &TenantAccess) -> Result<DynamoDbBooks, StorageError> {
-        let tag = Tag::builder()
+        let tag = SessionTag::builder()
             .key("tenant_id")
             .value(access.tenant_id().as_str())
             .build()
@@ -143,21 +145,15 @@ impl Books for DynamoDbBooks {
     }
 
     async fn account_titles(&self) -> Result<Vec<AccountTitle>, StorageError> {
-        let items = self.live(&ACCOUNT_TITLES).await?;
-        items.iter().map(account_titles::parse).collect()
+        self.live(&ACCOUNT_TITLES, account_titles::parse).await
     }
 
     async fn account_title(
         &self,
         id: &AccountTitleId,
     ) -> Result<Option<Stored<AccountTitle>>, StorageError> {
-        let Some(stored) = self.find(&ACCOUNT_TITLES, &id.to_string()).await? else {
-            return Ok(None);
-        };
-        Ok(Some(Stored {
-            value: account_titles::parse(&stored.value)?,
-            in_use: stored.in_use,
-        }))
+        let id = id.to_string();
+        self.find(&ACCOUNT_TITLES, &id, account_titles::parse).await
     }
 
     async fn add_account_title(&self, account_title: &AccountTitle) -> Result<(), AddError> {
@@ -180,6 +176,52 @@ impl Books for DynamoDbBooks {
     async fn delete_account_title(&self, read: &AccountTitle) -> Result<(), UpdateError> {
         let id = read.id().to_string();
         self.delete(&ACCOUNT_TITLES, &id, read.name()).await
+    }
+
+    async fn partners(&self) -> Result<Vec<Partner>, StorageError> {
+        self.live(&PARTNERS, own::partner).await
+    }
+
+    async fn partner(&self, id: &PartnerId) -> Result<Option<Stored<Partner>>, StorageError> {
+        self.find(&PARTNERS, id.as_str(), own::partner).await
+    }
+
+    async fn add_partner(&self, partner: &Partner) -> Result<(), AddError> {
+        let (id, name) = (partner.id.as_str(), partner.name.as_str());
+        self.add(&PARTNERS, id, name, Item::new()).await
+    }
+
+    async fn rename_partner(&self, read: &Partner, renamed: &Partner) -> Result<(), RenameError> {
+        let (old, new) = (read.name.as_str(), renamed.name.as_str());
+        self.rename(&PARTNERS, read.id.as_str(), old, new).await
+    }
+
+    async fn delete_partner(&self, read: &Partner) -> Result<(), UpdateError> {
+        let (id, name) = (read.id.as_str(), read.name.as_str());
+        self.delete(&PARTNERS, id, name).await
+    }
+
+    async fn tags(&self) -> Result<Vec<Tag>, StorageError> {
+        self.live(&TAGS, own::tag).await
+    }
+
+    async fn tag(&self, id: &TagId) -> Result<Option<Stored<Tag>>, StorageError> {
+        self.find(&TAGS, id.as_str(), own::tag).await
+    }
+
+    async fn add_tag(&self, tag: &Tag) -> Result<(), AddError> {
+        let (id, name) = (tag.id.as_str(), tag.name.as_str());
+        self.add(&TAGS, id, name, Item::new()).await
+    }
+
+    async fn rename_tag(&self, read: &Tag, renamed: &Tag) -> Result<(), RenameError> {
+        let (old, new) = (read.name.as_str(), renamed.name.as_str());
+        self.rename(&TAGS, read.id.as_str(), old, new).await
+    }
+
+    async fn delete_tag(&self, read: &Tag) -> Result<(), UpdateError> {
+        let (id, name) = (read.id.as_str(), read.name.as_str());
+        self.delete(&TAGS, id, name).await
     }
 }
 
@@ -891,5 +933,95 @@ mod tests {
             }))
         );
         assert_eq!(books.account_title(&id).await, Ok(None));
+    }
+
+    fn partner() -> Partner {
+        Partner {
+            id: PartnerId::new("p-1").unwrap(),
+            name: Name::new("山田商店").unwrap(),
+        }
+    }
+
+    fn tag() -> Tag {
+        Tag {
+            id: TagId::new("g-1").unwrap(),
+            name: Name::new("出張").unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn adds_a_partner_and_a_tag_under_their_own_prefixes_with_a_name_each() {
+        let sent = Transactions::default();
+        let books = books(&[
+            &transact(&sent).then_output(committed),
+            &transact(&sent).then_output(committed),
+        ])
+        .await;
+
+        assert_eq!(books.add_partner(&partner()).await, Ok(()));
+        assert_eq!(books.add_tag(&tag()).await, Ok(()));
+
+        let sent = sent.lock().unwrap();
+        let items: Vec<_> = sent
+            .iter()
+            .flatten()
+            .map(|action| action.put().unwrap().item().clone())
+            .collect();
+        let mut partner = key("PT#p-1");
+        partner.extend([
+            ("name".to_owned(), s("山田商店")),
+            ("refs".to_owned(), AttributeValue::N("0".to_owned())),
+            ("deleted".to_owned(), AttributeValue::Bool(false)),
+        ]);
+        let mut tag = key("TG#g-1");
+        tag.extend([
+            ("name".to_owned(), s("出張")),
+            ("refs".to_owned(), AttributeValue::N("0".to_owned())),
+            ("deleted".to_owned(), AttributeValue::Bool(false)),
+        ]);
+        assert_eq!(items[0], partner);
+        assert_eq!(items[1]["sk"], s("NAME#PT#山田商店"));
+        assert_eq!(items[1]["holder"], s("PT#p-1"));
+        assert_eq!(items[2], tag);
+        assert_eq!(items[3]["sk"], s("NAME#TG#出張"));
+        assert_eq!(items[3]["holder"], s("TG#g-1"));
+    }
+
+    #[tokio::test]
+    async fn reads_back_partners_and_tags_that_are_not_deleted() {
+        let item = |sk: &str, name: &str, deleted: bool| {
+            let mut item = key(sk);
+            item.extend([
+                ("name".to_owned(), s(name)),
+                ("refs".to_owned(), AttributeValue::N("0".to_owned())),
+                ("deleted".to_owned(), AttributeValue::Bool(deleted)),
+            ]);
+            item
+        };
+        let partners = vec![
+            item("PT#p-1", "山田商店", false),
+            item("PT#p-2", "佐藤商会", true),
+        ];
+        let tags = vec![item("TG#g-1", "出張", false)];
+        let books = books(&[
+            &mock!(aws_sdk_dynamodb::Client::query)
+                .match_requests(|req| {
+                    req.expression_attribute_values().unwrap()[":prefix"] == s("PT#")
+                })
+                .then_output(move || {
+                    QueryOutput::builder()
+                        .set_items(Some(partners.clone()))
+                        .build()
+                }),
+            &mock!(aws_sdk_dynamodb::Client::query)
+                .match_requests(|req| {
+                    req.expression_attribute_values().unwrap()[":prefix"] == s("TG#")
+                })
+                .then_output(move || QueryOutput::builder().set_items(Some(tags.clone())).build()),
+        ])
+        .await;
+
+        assert_eq!(books.partners().await, Ok(vec![partner()]));
+        assert_eq!(books.tags().await, Ok(vec![tag()]));
     }
 }

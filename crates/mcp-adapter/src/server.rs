@@ -1,5 +1,7 @@
 mod account_titles;
 mod fiscal_years;
+mod partners;
+mod tags;
 
 use std::sync::Arc;
 
@@ -32,7 +34,13 @@ struct TenantParams {
 }
 
 // `tool_router(server_handler)` emits `LedgyServer<L><L>`, so the handler is spelled out.
-#[tool_handler(router = (Self::tool_router() + Self::fiscal_year_router() + Self::account_title_router()))]
+#[tool_handler(
+    router = (Self::tool_router()
+        + Self::fiscal_year_router()
+        + Self::account_title_router()
+        + Self::partner_router()
+        + Self::tag_router())
+)]
 impl<L: Ledger + Send + 'static> ServerHandler for LedgyServer<L> {}
 
 #[tool_router]
@@ -150,11 +158,19 @@ mod tests {
                 "add_account_title",
                 "close_fiscal_year",
                 "create_fiscal_year",
+                "create_partner",
+                "create_tag",
                 "delete_account_title",
+                "delete_partner",
+                "delete_tag",
                 "list_account_titles",
                 "list_fiscal_years",
+                "list_partners",
+                "list_tags",
                 "list_tenants",
                 "rename_account_title",
+                "rename_partner",
+                "rename_tag",
                 "reopen_fiscal_year",
                 "set_consumption_tax_method",
             ]

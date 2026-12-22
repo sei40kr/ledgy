@@ -7,7 +7,6 @@ use application::add_account_title::account_title;
 use application::ports::StorageError;
 use domain::account_title::{AccountTitle, TaxCategory};
 use domain::ids::AccountTitleId;
-use domain::name::Name;
 
 use crate::item::{Item, malformed, s, string};
 use crate::own::{self, ACCOUNT_TITLES};
@@ -28,7 +27,7 @@ pub(crate) fn parse(item: &Item) -> Result<AccountTitle, StorageError> {
     let id: AccountTitleId = own::id(&ACCOUNT_TITLES, item)?
         .parse()
         .map_err(|_| malformed(item, "the sort key holds no account title ID"))?;
-    let name = Name::new(string(item, "name")?).map_err(|_| malformed(item, "invalid name"))?;
+    let name = own::name(item)?;
     let default_tax_category = match item.get("default_tax_category") {
         None => None,
         Some(_) => Some(
@@ -44,6 +43,7 @@ pub(crate) fn parse(item: &Item) -> Result<AccountTitle, StorageError> {
 mod tests {
     use domain::account_title::Category;
     use domain::ids::AccountTitleIdSuffix;
+    use domain::name::Name;
 
     use super::*;
 

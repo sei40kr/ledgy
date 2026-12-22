@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 
 use domain::account_title::AccountTitle;
 use domain::fiscal_year::{FiscalYear, OpenFiscalYear};
-use domain::ids::{AccountTitleId, FiscalYearId, TenantId};
+use domain::ids::{AccountTitleId, FiscalYearId, PartnerId, TagId, TenantId};
+use domain::partner::Partner;
+use domain::tag::Tag;
 
 use crate::ports::{
     AddError, Books, CreateError, Ledger, RenameError, StorageError, Stored, UpdateError,
@@ -19,6 +21,8 @@ use crate::principal::TenantAccess;
 struct State {
     fiscal_years: BTreeMap<(TenantId, FiscalYearId), FiscalYear>,
     account_titles: Own<AccountTitleId, AccountTitle>,
+    partners: Own<PartnerId, Partner>,
+    tags: Own<TagId, Tag>,
 }
 
 /// A tenant's own account titles, partners, or tags, each with the number of
@@ -38,6 +42,18 @@ trait Named {
 impl Named for AccountTitle {
     fn name(&self) -> &str {
         AccountTitle::name(self)
+    }
+}
+
+impl Named for Partner {
+    fn name(&self) -> &str {
+        self.name.as_str()
+    }
+}
+
+impl Named for Tag {
+    fn name(&self) -> &str {
+        self.name.as_str()
     }
 }
 
@@ -162,6 +178,20 @@ impl InMemoryLedger {
         state.account_titles.get_mut(&key).unwrap().refs += 1;
     }
 
+    /// Like [`InMemoryLedger::reference_account_title`], for a partner.
+    pub fn reference_partner(&self, tenant_id: &TenantId, id: &PartnerId) {
+        let mut state = self.state.lock().unwrap();
+        let key = (tenant_id.clone(), id.clone());
+        state.partners.get_mut(&key).unwrap().refs += 1;
+    }
+
+    /// Like [`InMemoryLedger::reference_account_title`], for a tag.
+    pub fn reference_tag(&self, tenant_id: &TenantId, id: &TagId) {
+        let mut state = self.state.lock().unwrap();
+        let key = (tenant_id.clone(), id.clone());
+        state.tags.get_mut(&key).unwrap().refs += 1;
+    }
+
     /// Stores `year` as another request would, replacing any stored one.
     pub fn put_fiscal_year(&self, tenant_id: &TenantId, year: FiscalYear) {
         let mut state = self.state.lock().unwrap();
@@ -282,5 +312,62 @@ impl Books for InMemoryBooks {
     async fn delete_account_title(&self, read: &AccountTitle) -> Result<(), UpdateError> {
         let mut state = self.state.lock().unwrap();
         delete(&mut state.account_titles, &self.tenant_id, &read.id(), read)
+    }
+
+    async fn partners(&self) -> Result<Vec<Partner>, StorageError> {
+        let state = self.state.lock().unwrap();
+        Ok(live(&state.partners, &self.tenant_id).cloned().collect())
+    }
+
+    async fn partner(&self, id: &PartnerId) -> Result<Option<Stored<Partner>>, StorageError> {
+        let state = self.state.lock().unwrap();
+        Ok(find(&state.partners, &self.tenant_id, id))
+    }
+
+    async fn add_partner(&self, partner: &Partner) -> Result<(), AddError> {
+        let mut state = self.state.lock().unwrap();
+        let id = partner.id.clone();
+        add(&mut state.partners, &self.tenant_id, id, partner)
+    }
+
+    async fn rename_partner(&self, read: &Partner, renamed: &Partner) -> Result<(), RenameError> {
+        let mut state = self.state.lock().unwrap();
+        rename(
+            &mut state.partners,
+            &self.tenant_id,
+            &read.id,
+            read,
+            renamed,
+        )
+    }
+
+    async fn delete_partner(&self, read: &Partner) -> Result<(), UpdateError> {
+        let mut state = self.state.lock().unwrap();
+        delete(&mut state.partners, &self.tenant_id, &read.id, read)
+    }
+
+    async fn tags(&self) -> Result<Vec<Tag>, StorageError> {
+        let state = self.state.lock().unwrap();
+        Ok(live(&state.tags, &self.tenant_id).cloned().collect())
+    }
+
+    async fn tag(&self, id: &TagId) -> Result<Option<Stored<Tag>>, StorageError> {
+        let state = self.state.lock().unwrap();
+        Ok(find(&state.tags, &self.tenant_id, id))
+    }
+
+    async fn add_tag(&self, tag: &Tag) -> Result<(), AddError> {
+        let mut state = self.state.lock().unwrap();
+        add(&mut state.tags, &self.tenant_id, tag.id.clone(), tag)
+    }
+
+    async fn rename_tag(&self, read: &Tag, renamed: &Tag) -> Result<(), RenameError> {
+        let mut state = self.state.lock().unwrap();
+        rename(&mut state.tags, &self.tenant_id, &read.id, read, renamed)
+    }
+
+    async fn delete_tag(&self, read: &Tag) -> Result<(), UpdateError> {
+        let mut state = self.state.lock().unwrap();
+        delete(&mut state.tags, &self.tenant_id, &read.id, read)
     }
 }
