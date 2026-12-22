@@ -3,7 +3,9 @@ use std::collections::BTreeSet;
 use chrono::{DateTime, NaiveDate, Utc};
 
 use crate::account_title::AccountTitle;
-use crate::ids::{AccountTitleId, AccountTitleIdSuffix, TransactionId, UserId};
+use crate::ids::{
+    AccountTitleId, AccountTitleIdSuffix, EquityAccountTitleId, TransactionId, UserId,
+};
 use crate::money::{MonetaryAmount, PositiveMonetaryAmount};
 use crate::standard_account_titles::standard_account_titles;
 use crate::transaction::{Line, LineSides, Side, TransactionContent};
@@ -40,8 +42,31 @@ pub fn cash() -> AccountTitle {
     standard("現金")
 }
 
+pub fn drawings() -> AccountTitle {
+    standard("事業主貸")
+}
+
 pub fn payable() -> AccountTitle {
     standard("未払金")
+}
+
+pub fn contributions() -> AccountTitle {
+    standard("事業主借")
+}
+
+pub fn capital() -> AccountTitle {
+    standard("元入金")
+}
+
+pub fn capital_id() -> EquityAccountTitleId {
+    let AccountTitle::Equity(capital) = capital() else {
+        unreachable!("元入金 is equity")
+    };
+    capital.id().clone()
+}
+
+pub fn sales() -> AccountTitle {
+    standard("売上高")
 }
 
 pub fn supplies() -> AccountTitle {
