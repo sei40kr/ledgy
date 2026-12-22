@@ -13,3 +13,15 @@ output "user_pool_id" {
 output "oauth_issuer" {
   value = local.issuer
 }
+
+output "table_name" {
+  value = aws_dynamodb_table.ledgy.name
+}
+
+output "supporting_documents_bucket" {
+  value = aws_s3_bucket.supporting_documents.bucket
+}
+
+output "tenant_role_arn" {
+  value = aws_iam_role.tenant.arn
+}

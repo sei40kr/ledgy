@@ -1,0 +1,82 @@
+resource "aws_dynamodb_table" "ledgy" {
+  name         = "ledgy-dev"
+  billing_mode = "PAY_PER_REQUEST"
+  hash_key     = "tenant_id"
+  range_key    = "sk"
+
+  attribute {
+    name = "tenant_id"
+    type = "S"
+  }
+
+  attribute {
+    name = "sk"
+    type = "S"
+  }
+
+  point_in_time_recovery {
+    enabled = true
+  }
+}
+
+resource "aws_s3_bucket" "supporting_documents" {
+  bucket = "ledgy-dev-supporting-documents-${random_id.suffix.hex}"
+}
+
+resource "aws_s3_bucket_public_access_block" "supporting_documents" {
+  bucket                  = aws_s3_bucket.supporting_documents.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+resource "aws_iam_role" "tenant" {
+  name = "ledgy-dev-tenant"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { AWS = aws_iam_role.mcp.arn }
+      Action    = ["sts:AssumeRole", "sts:TagSession"]
+      Condition = { StringLike = { "aws:RequestTag/tenant_id" = "?*" } }
+    }]
+  })
+}
+
+resource "aws_iam_role_policy" "tenant" {
+  name = "tenant-scoped-books"
+  role = aws_iam_role.tenant.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect = "Allow"
+        Action = [
+          "dynamodb:GetItem",
+          "dynamodb:BatchGetItem",
+          "dynamodb:Query",
+          "dynamodb:PutItem",
+          "dynamodb:UpdateItem",
+          "dynamodb:ConditionCheckItem",
+        ]
+        Resource  = aws_dynamodb_table.ledgy.arn
+        Condition = { "ForAllValues:StringEquals" = { "dynamodb:LeadingKeys" = ["$${aws:PrincipalTag/tenant_id}"] } }
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["s3:GetObject", "s3:PutObject"]
+        Resource = "${aws_s3_bucket.supporting_documents.arn}/$${aws:PrincipalTag/tenant_id}/*"
+      },
+    ]
+  })
+}
+
+resource "aws_iam_role_policy" "mcp_assume_tenant" {
+  name = "assume-tenant-role"
+  role = aws_iam_role.mcp.id
+  policy = jsonencode({
+    Version   = "2012-10-17"
+    Statement = [{ Effect = "Allow", Action = ["sts:AssumeRole", "sts:TagSession"], Resource = aws_iam_role.tenant.arn }]
+  })
+}

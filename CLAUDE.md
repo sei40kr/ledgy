@@ -17,6 +17,7 @@ Run every command inside `nix develop`, which provides the Rust toolchain.
 | `cargo fmt --all` | Formats the Rust code; `nix fmt` formats Rust and Nix together |
 | `cargo lambda build --release --x86-64 --output-format zip -p mcp-app-aws-lambda` | Builds the Lambda zip. The function is x86_64 because the Nix toolchain has no aarch64 standard library. |
 | `cd infra/terraform/environments/dev && terraform apply` | Deploys the dev stack (Cognito, API Gateway, Lambda) to `ap-northeast-1`. The state is local and gitignored. |
+| `cd infra/terraform/environments/dev && ./check-tenant-isolation.sh` | Evaluates the tenant role's policy with the IAM policy simulator: own tenant allowed, other tenants and deletes denied |
 
 ## Architecture (Clean Architecture)
 
