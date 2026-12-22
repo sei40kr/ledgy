@@ -1,12 +1,14 @@
 use std::num::NonZeroU64;
 
 use application::change_transaction;
+use application::get_transaction::{self, GetTransactionError, TransactionHistory};
+use application::list_transactions::{self, Limit, ListTransactionsError, TransactionFilter};
 use application::names::Names;
-use application::ports::Ledger;
+use application::ports::{Ledger, Position};
 use application::record_transaction::{
     self, ContentInput, NamedTransaction, SideInput, WriteTransactionError,
 };
-use chrono::{NaiveDate, Utc};
+use chrono::{NaiveDate, SecondsFormat, Utc};
 use domain::ids::{RevisionNumber, TransactionId};
 use domain::money::{MAX_SAFE_YEN, MonetaryAmount, PositiveMonetaryAmount};
 use domain::transaction::{
@@ -27,7 +29,8 @@ use super::account_titles::{account_title_id, tax_category};
 use super::partners::partner_id;
 use super::tags::tag_id;
 use super::{
-    LedgyServer, answer, conflict, not_a_member, principal, refused, tenant_id, write_failure,
+    LedgyServer, answer, conflict, not_a_member, principal, read_failure, refused, tenant_id,
+    write_failure,
 };
 
 #[derive(Deserialize, JsonSchema)]
@@ -109,6 +112,37 @@ struct DeleteTransactionParams {
     base_revision: u64,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct GetTransactionParams {
+    /// The tenant (set of books) the transaction belongs to.
+    tenant_id: String,
+    /// The transaction's ID.
+    transaction_id: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct ListTransactionsParams {
+    /// The tenant (set of books) to list.
+    tenant_id: String,
+    /// The first date, YYYY-MM-DD, inclusive.
+    from: Option<String>,
+    /// The last date, YYYY-MM-DD, inclusive.
+    to: Option<String>,
+    /// Only transactions with a side on this account title.
+    account_title_id: Option<String>,
+    /// Only transactions that name this partner.
+    partner_id: Option<String>,
+    /// Only transactions that name this tag.
+    tag_id: Option<String>,
+    /// The nextCursor of the previous page, to continue from where it ended.
+    cursor: Option<String>,
+    /// The most transactions to return, 50 when omitted.
+    #[schemars(range(min = 1, max = Limit::MAX))]
+    limit: Option<u64>,
+}
+
 #[tool_router(router = transaction_router, vis = "pub(super)")]
 impl<L: Ledger + Send + 'static> LedgyServer<L> {
     #[tool(
@@ -182,6 +216,104 @@ impl<L: Ledger + Send + 'static> LedgyServer<L> {
         .await;
         written("delete_transaction", result)
     }
+
+    #[tool(
+        description = "Get a transaction, live or deleted, with every revision: what each recorded, who recorded it and when, and whether it recorded, updated, or deleted the transaction."
+    )]
+    async fn get_transaction(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(params): Parameters<GetTransactionParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let principal = principal(&parts)?;
+        let tenant_id = tenant_id(params.tenant_id)?;
+        let id = transaction_id(params.transaction_id)?;
+        match get_transaction::get_transaction(&*self.ledger, &principal, &tenant_id, id).await {
+            Ok(found) => answer(history(&found)),
+            Err(GetTransactionError::NotAMember(error)) => not_a_member(error),
+            Err(GetTransactionError::NotFound(error)) => {
+                refused(format!("取引「{}」はありません。", error.id.as_str()))
+            }
+            Err(GetTransactionError::Storage(error)) => read_failure("get_transaction", error),
+        }
+    }
+
+    #[tool(
+        description = "List live transactions by date and then ID, optionally only those between two dates or with a side on an account title, naming a partner, or naming a tag. When more remain, nextCursor continues the list. A transaction just written may take a moment to appear."
+    )]
+    async fn list_transactions(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(params): Parameters<ListTransactionsParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let principal = principal(&parts)?;
+        let tenant_id = tenant_id(params.tenant_id)?;
+        let filter = TransactionFilter {
+            from: params.from.as_deref().map(date).transpose()?,
+            to: params.to.as_deref().map(date).transpose()?,
+            account_title_id: params
+                .account_title_id
+                .as_deref()
+                .map(account_title_id)
+                .transpose()?,
+            partner_id: params.partner_id.map(partner_id).transpose()?,
+            tag_id: params.tag_id.map(tag_id).transpose()?,
+            after: params.cursor.as_deref().map(position).transpose()?,
+            limit: params
+                .limit
+                .map(limit)
+                .transpose()?
+                .unwrap_or(Limit::DEFAULT),
+        };
+        match list_transactions::list_transactions(&*self.ledger, &principal, &tenant_id, filter)
+            .await
+        {
+            Ok(list) => answer(json!({
+                "transactions": list
+                    .transactions
+                    .into_iter()
+                    .map(|live| transaction(&live.into(), &list.names))
+                    .collect::<Vec<_>>(),
+                "nextCursor": list.next.as_ref().map(cursor),
+            })),
+            Err(ListTransactionsError::NotAMember(error)) => not_a_member(error),
+            Err(ListTransactionsError::Storage(error)) => read_failure("list_transactions", error),
+        }
+    }
+}
+
+fn limit(limit: u64) -> Result<Limit, ErrorData> {
+    Limit::new(limit).map_err(|error| {
+        ErrorData::invalid_params(
+            format!(
+                "limit「{}」は1以上{}以下で指定してください。",
+                error.limit,
+                Limit::MAX
+            ),
+            None,
+        )
+    })
+}
+
+fn cursor(position: &Position) -> String {
+    format!("{}#{}", position.date, position.id.as_str())
+}
+
+fn position(cursor: &str) -> Result<Position, ErrorData> {
+    cursor
+        .split_once('#')
+        .and_then(|(date, id)| {
+            Some(Position {
+                date: NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?,
+                id: TransactionId::new(id).ok()?,
+            })
+        })
+        .ok_or_else(|| {
+            ErrorData::invalid_params(
+                format!("cursor「{cursor}」は読み取れません。前のページの nextCursor をそのまま指定してください。"),
+                None,
+            )
+        })
 }
 
 fn transaction_id(id: String) -> Result<TransactionId, ErrorData> {
@@ -342,6 +474,27 @@ fn transaction(transaction: &Transaction, names: &Names) -> Value {
     value["id"] = json!(transaction.id().as_str());
     value["revision"] = json!(current.number.get());
     value["deleted"] = json!(matches!(transaction, Transaction::Deleted(_)));
+    value
+}
+
+fn history(history: &TransactionHistory) -> Value {
+    let mut value = transaction(&history.transaction, &history.names);
+    value["revisions"] = history
+        .revisions
+        .iter()
+        .map(|revision| {
+            let mut entry = content_value(&revision.content, &history.names);
+            entry["revision"] = json!(revision.number.get());
+            entry["action"] = json!(history.transaction.action(revision.number).spelling());
+            entry["recordedBy"] = json!(revision.recorded_by.as_str());
+            entry["recordedAt"] = json!(
+                revision
+                    .recorded_at
+                    .to_rfc3339_opts(SecondsFormat::AutoSi, true)
+            );
+            entry
+        })
+        .collect();
     value
 }
 
@@ -544,6 +697,116 @@ mod tests {
             refusal(&deleted),
             format!("取引「{ID}」は削除されているため、変更できません。")
         );
+    }
+
+    #[tokio::test]
+    async fn gets_a_deleted_transaction_with_what_each_revision_did() {
+        let ledger = ledger();
+        call(&ledger, "record_transaction", supplies(1_000)).await;
+        let key = json!({ "tenantId": "t-1", "transactionId": ID });
+        let mut deletion = key.clone();
+        deletion["baseRevision"] = json!(1);
+        call(&ledger, "delete_transaction", deletion).await;
+
+        let found = call(&ledger, "get_transaction", key).await;
+
+        let found = answer(&found);
+        assert_eq!(found["deleted"], json!(true));
+        let revisions = found["revisions"].as_array().unwrap();
+        let done: Vec<_> = revisions
+            .iter()
+            .map(|r| (&r["revision"], &r["action"], &r["recordedBy"]))
+            .collect();
+        assert_eq!(
+            done,
+            [
+                (&json!(1), &json!("record"), &json!("u-1")),
+                (&json!(2), &json!("delete"), &json!("u-1")),
+            ]
+        );
+        assert_eq!(revisions[0]["lines"], found["lines"]);
+        let at = revisions[1]["recordedAt"].as_str().unwrap();
+        assert!(chrono::DateTime::parse_from_rfc3339(at).is_ok(), "{at}");
+    }
+
+    #[tokio::test]
+    async fn refuses_a_transaction_the_tenant_lacks_as_a_tool_error() {
+        let ledger = ledger();
+
+        let missing = call(
+            &ledger,
+            "get_transaction",
+            json!({ "tenantId": "t-1", "transactionId": ID }),
+        )
+        .await;
+
+        assert_eq!(refusal(&missing), format!("取引「{ID}」はありません。"));
+    }
+
+    #[tokio::test]
+    async fn lists_a_page_and_continues_it_from_its_cursor() {
+        let ledger = ledger();
+        let ids = [
+            "0192f5c4-8a3e-7b21-9c4d-5e6f7a8b9c01",
+            "0192f5c4-8a3e-7b21-9c4d-5e6f7a8b9c02",
+        ];
+        for id in ids {
+            let mut arguments = supplies(1_000);
+            arguments["transactionId"] = json!(id);
+            call(&ledger, "record_transaction", arguments).await;
+        }
+        let page = |cursor: Value| json!({ "tenantId": "t-1", "from": "2026-01-01", "accountTitleId": "asset_cash", "limit": 1, "cursor": cursor });
+
+        let first = call(&ledger, "list_transactions", page(Value::Null)).await;
+        let first = answer(&first);
+        let second = call(
+            &ledger,
+            "list_transactions",
+            page(first["nextCursor"].clone()),
+        )
+        .await;
+        let second = answer(&second);
+
+        assert_eq!(first["transactions"][0]["id"], json!(ids[0]));
+        assert_eq!(first["nextCursor"], json!(format!("2026-01-15#{}", ids[0])));
+        assert_eq!(second["transactions"][0]["id"], json!(ids[1]));
+        assert_eq!(
+            second["transactions"][0]["lines"][0]["memo"],
+            json!("コピー用紙")
+        );
+        assert_eq!(second["nextCursor"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn refuses_a_member_of_another_tenant_listing_as_a_tool_error() {
+        let ledger = ledger();
+
+        let listed = call(&ledger, "list_transactions", json!({ "tenantId": "t-2" })).await;
+
+        assert_eq!(
+            refusal(&listed),
+            "テナント「t-2」のメンバーではありません。"
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_a_limit_or_a_cursor_it_cannot_take_as_invalid_params() {
+        let ledger = ledger();
+        let cases = [
+            (
+                json!({ "tenantId": "t-1", "limit": 201 }),
+                "limit「201」は1以上200以下で指定してください。",
+            ),
+            (
+                json!({ "tenantId": "t-1", "cursor": "next" }),
+                "cursor「next」は読み取れません。前のページの nextCursor をそのまま指定してください。",
+            ),
+        ];
+
+        for (arguments, message) in cases {
+            let response = call(&ledger, "list_transactions", arguments).await;
+            assert_eq!(error(&response), (INVALID_PARAMS, message));
+        }
     }
 
     #[tokio::test]

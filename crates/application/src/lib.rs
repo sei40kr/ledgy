@@ -10,10 +10,12 @@ pub mod create_tag;
 pub mod delete_supporting_document;
 #[cfg(any(test, feature = "fakes"))]
 pub mod fakes;
+pub mod get_transaction;
 pub mod list_account_titles;
 pub mod list_fiscal_years;
 pub mod list_partners;
 pub mod list_tags;
+pub mod list_transactions;
 pub mod names;
 pub mod ports;
 pub mod principal;

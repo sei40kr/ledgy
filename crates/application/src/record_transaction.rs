@@ -505,15 +505,15 @@ pub(crate) mod tests {
         ledger: &InMemoryLedger,
         input: ContentInput,
     ) -> Result<NamedTransaction, WriteTransactionError> {
-        record_transaction(
-            ledger,
-            &alice(),
-            &tenant("t-1"),
-            transaction_id(1),
-            input,
-            at(1),
-        )
-        .await
+        record_as(ledger, transaction_id(1), input).await
+    }
+
+    pub(crate) async fn record_as(
+        ledger: &InMemoryLedger,
+        id: TransactionId,
+        input: ContentInput,
+    ) -> Result<NamedTransaction, WriteTransactionError> {
+        record_transaction(ledger, &alice(), &tenant("t-1"), id, input, at(1)).await
     }
 
     pub(crate) async fn stored(ledger: &InMemoryLedger, id: &TransactionId) -> Option<Transaction> {
