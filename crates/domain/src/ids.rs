@@ -53,6 +53,14 @@ string_id!(PartnerId);
 string_id!(TagId);
 string_id!(SupportingDocumentId);
 
+impl AccountTitleIdSuffix {
+    /// A suffix spelled in the code, such as a standard account title's. It
+    /// skips the emptiness check, so pass only a non-empty literal.
+    pub(crate) fn from_static(value: &'static str) -> Self {
+        Self(value.to_owned())
+    }
+}
+
 macro_rules! account_title_id {
     ($name:ident, $prefix:literal) => {
         #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
