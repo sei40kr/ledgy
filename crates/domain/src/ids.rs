@@ -4,9 +4,28 @@ use std::str::FromStr;
 
 use chrono::{Datelike, NaiveDate};
 
-/// A tenant, named the same as the Cognito group that lists its members.
+/// A tenant, named the same as the Cognito group that lists its members. It
+/// is a UUID of any version in canonical form, lowercase and hyphenated, so one
+/// tenant has exactly one spelling.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TenantId(String);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TenantIdFormatError;
+
+impl TenantId {
+    pub fn new(value: impl Into<String>) -> Result<Self, TenantIdFormatError> {
+        let value = value.into();
+        if !is_canonical_uuid(&value) {
+            return Err(TenantIdFormatError);
+        }
+        Ok(Self(value))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
 
 /// A user, the `sub` of their Cognito access token.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -46,7 +65,6 @@ macro_rules! string_id {
     };
 }
 
-string_id!(TenantId);
 string_id!(UserId);
 string_id!(AccountTitleIdSuffix);
 string_id!(PartnerId);
@@ -150,12 +168,7 @@ pub struct TransactionIdFormatError;
 impl TransactionId {
     pub fn new(value: impl Into<String>) -> Result<Self, TransactionIdFormatError> {
         let value = value.into();
-        let canonical = value.len() == 36
-            && value.bytes().enumerate().all(|(index, byte)| match index {
-                8 | 13 | 18 | 23 => byte == b'-',
-                _ => matches!(byte, b'0'..=b'9' | b'a'..=b'f'),
-            });
-        if !canonical {
+        if !is_canonical_uuid(&value) {
             return Err(TransactionIdFormatError);
         }
         Ok(Self(value))
@@ -164,6 +177,16 @@ impl TransactionId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// Whether `value` is a UUID spelled lowercase and hyphenated, with no braces
+/// or `urn:uuid:` prefix.
+fn is_canonical_uuid(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => matches!(byte, b'0'..=b'9' | b'a'..=b'f'),
+        })
 }
 
 /// A fiscal year, identified by its calendar year: a sole proprietor's fiscal
@@ -215,8 +238,29 @@ mod tests {
 
     #[test]
     fn rejects_an_empty_id() {
-        assert_eq!(TenantId::new(""), Err(EmptyIdError));
+        assert_eq!(UserId::new(""), Err(EmptyIdError));
         assert_eq!(UserId::new("u-1").unwrap().as_str(), "u-1");
+    }
+
+    #[test]
+    fn accepts_a_canonical_lowercase_uuid_as_a_tenant_id() {
+        let id = TenantId::new("8a6f2c1e-3b4d-4e5f-9a0b-1c2d3e4f5a6b").unwrap();
+        assert_eq!(id.as_str(), "8a6f2c1e-3b4d-4e5f-9a0b-1c2d3e4f5a6b");
+    }
+
+    #[test]
+    fn rejects_a_tenant_id_that_is_not_a_canonical_uuid() {
+        for value in [
+            "",
+            "t-1",
+            "admins",
+            "8A6F2C1E-3B4D-4E5F-9A0B-1C2D3E4F5A6B",
+            "8a6f2c1e3b4d4e5f9a0b1c2d3e4f5a6b",
+            "{8a6f2c1e-3b4d-4e5f-9a0b-1c2d3e4f5a6b}",
+            "urn:uuid:8a6f2c1e-3b4d-4e5f-9a0b-1c2d3e4f5a6b",
+        ] {
+            assert_eq!(TenantId::new(value), Err(TenantIdFormatError), "{value}");
+        }
     }
 
     fn suffix(value: &str) -> AccountTitleIdSuffix {

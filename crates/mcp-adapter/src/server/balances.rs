@@ -140,23 +140,23 @@ mod tests {
     use domain::fiscal_year::{ConsumptionTaxMethod, OpenFiscalYear};
     use domain::ids::TenantId;
 
-    use crate::testing::{answer, call, refusal};
+    use crate::testing::{TENANT_A, answer, call, refusal};
 
     use super::*;
 
     const ID: &str = "0192f5c4-8a3e-7b21-9c4d-5e6f7a8b9c0d";
 
-    /// A ledger where tenant `t-1` has fiscal year 2026, open, with 1,100 yen
+    /// A ledger where tenant `TENANT_A` has fiscal year 2026, open, with 1,100 yen
     /// of 消耗品費 paid in cash on 2026-01-15.
     async fn ledger() -> InMemoryLedger {
         let ledger = InMemoryLedger::default();
         let year = OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt);
-        ledger.put_fiscal_year(&TenantId::new("t-1").unwrap(), year.into());
+        ledger.put_fiscal_year(&TenantId::new(TENANT_A).unwrap(), year.into());
         let recorded = call(
             &ledger,
             "record_transaction",
             json!({
-                "tenantId": "t-1",
+                "tenantId": TENANT_A,
                 "transactionId": ID,
                 "date": "2026-01-15",
                 "lines": [{
@@ -178,7 +178,7 @@ mod tests {
         let response = call(
             &ledger,
             "get_trial_balance",
-            json!({ "tenantId": "t-1", "year": 2026 }),
+            json!({ "tenantId": TENANT_A, "year": 2026 }),
         )
         .await;
 
@@ -219,7 +219,7 @@ mod tests {
         let response = call(
             &ledger,
             "get_trial_balance",
-            json!({ "tenantId": "t-1", "year": 2025 }),
+            json!({ "tenantId": TENANT_A, "year": 2025 }),
         )
         .await;
 
@@ -233,7 +233,7 @@ mod tests {
         let response = call(
             &ledger,
             "get_general_ledger",
-            json!({ "tenantId": "t-1", "year": 2026, "accountTitleId": "asset_cash" }),
+            json!({ "tenantId": TENANT_A, "year": 2026, "accountTitleId": "asset_cash" }),
         )
         .await;
 
@@ -262,7 +262,7 @@ mod tests {
         let response = call(
             &ledger,
             "get_general_ledger",
-            json!({ "tenantId": "t-1", "year": 2026, "accountTitleId": "asset_nothing" }),
+            json!({ "tenantId": TENANT_A, "year": 2026, "accountTitleId": "asset_nothing" }),
         )
         .await;
 

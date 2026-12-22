@@ -1,5 +1,5 @@
-//! Calling the router's tools as user `u-1`, a member of tenant `t-1`, and
-//! reading the JSON-RPC responses.
+//! Calling the router's tools as user `u-1`, a member of tenant [`TENANT_A`],
+//! and reading the JSON-RPC responses.
 
 use application::fakes::InMemoryLedger;
 use axum::body::Body;
@@ -8,6 +8,10 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use crate::{Config, router};
+
+/// Two tenants, each a UUID as a tenant ID must be.
+pub(crate) const TENANT_A: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+pub(crate) const TENANT_B: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 
 pub(crate) const INVALID_PARAMS: i64 = -32602;
 pub(crate) const INTERNAL_ERROR: i64 = -32603;
@@ -20,7 +24,7 @@ pub(crate) async fn call(ledger: &InMemoryLedger, name: &str, arguments: Value) 
 
 /// Sends a JSON-RPC request for `method` and returns the response.
 pub(crate) async fn request(ledger: &InMemoryLedger, method: &str, params: Value) -> Value {
-    let claims = json!({ "sub": "u-1", "token_use": "access", "cognito:groups": ["t-1"] });
+    let claims = json!({ "sub": "u-1", "token_use": "access", "cognito:groups": [TENANT_A] });
     let token = format!("h.{}.s", URL_SAFE_NO_PAD.encode(claims.to_string()));
     let body = json!({
         "jsonrpc": "2.0",

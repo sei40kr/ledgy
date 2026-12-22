@@ -36,19 +36,19 @@ mod tests {
     use super::*;
     use crate::create_partner::create_partner;
     use crate::fakes::InMemoryLedger;
-    use crate::fixtures::{member_of, tenant};
+    use crate::fixtures::{TENANT_A, TENANT_B, member_of, tenant};
 
     #[tokio::test]
     async fn lists_the_tenants_partners_by_name() {
         let ledger = InMemoryLedger::default();
         for (tenant_id, id, name) in [
-            ("t-1", "p-1", "山田商店"),
-            ("t-1", "p-2", "鈴木工務店"),
-            ("t-2", "p-3", "佐藤商会"),
+            (TENANT_A, "p-1", "山田商店"),
+            (TENANT_A, "p-2", "鈴木工務店"),
+            (TENANT_B, "p-3", "佐藤商会"),
         ] {
             create_partner(
                 &ledger,
-                &member_of(&["t-1", "t-2"]),
+                &member_of(&[TENANT_A, TENANT_B]),
                 &tenant(tenant_id),
                 PartnerId::new(id).unwrap(),
                 Name::new(name).unwrap(),
@@ -57,7 +57,7 @@ mod tests {
             .unwrap();
         }
 
-        let partners = list_partners(&ledger, &member_of(&["t-1"]), &tenant("t-1"))
+        let partners = list_partners(&ledger, &member_of(&[TENANT_A]), &tenant(TENANT_A))
             .await
             .unwrap();
 
@@ -69,12 +69,12 @@ mod tests {
     async fn refuses_a_non_member_without_opening_the_ledger() {
         let ledger = InMemoryLedger::default();
 
-        let result = list_partners(&ledger, &member_of(&["t-1"]), &tenant("t-2")).await;
+        let result = list_partners(&ledger, &member_of(&[TENANT_A]), &tenant(TENANT_B)).await;
 
         assert_eq!(
             result,
             Err(ListPartnersError::NotAMember(NotAMemberError {
-                tenant_id: tenant("t-2")
+                tenant_id: tenant(TENANT_B)
             }))
         );
         assert!(ledger.opened().is_empty());

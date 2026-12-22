@@ -46,7 +46,7 @@ pub async fn create_tag<L: Ledger>(
 mod tests {
     use super::*;
     use crate::fakes::InMemoryLedger;
-    use crate::fixtures::{member_of, tenant};
+    use crate::fixtures::{TENANT_A, TENANT_B, member_of, tenant};
     use crate::list_tags::list_tags;
 
     fn tag(id: &str, name: &str) -> Tag {
@@ -65,7 +65,7 @@ mod tests {
         let tag = tag(id, name);
         create_tag(
             ledger,
-            &member_of(&["t-1", "t-2"]),
+            &member_of(&[TENANT_A, TENANT_B]),
             &tenant(tenant_id),
             tag.id,
             tag.name,
@@ -77,9 +77,9 @@ mod tests {
     async fn creates_tags_whose_names_differ_within_a_tenant() {
         let ledger = InMemoryLedger::default();
 
-        let created = create(&ledger, "t-1", "tg-1", "出張").await;
-        let other_tenant = create(&ledger, "t-2", "tg-2", "出張").await;
-        let taken = create(&ledger, "t-1", "tg-3", "出張").await;
+        let created = create(&ledger, TENANT_A, "tg-1", "出張").await;
+        let other_tenant = create(&ledger, TENANT_B, "tg-2", "出張").await;
+        let taken = create(&ledger, TENANT_A, "tg-3", "出張").await;
 
         assert_eq!(created, Ok(tag("tg-1", "出張")));
         assert_eq!(other_tenant, Ok(tag("tg-2", "出張")));
@@ -89,7 +89,7 @@ mod tests {
                 name: Name::new("出張").unwrap()
             }))
         );
-        let listed = list_tags(&ledger, &member_of(&["t-1"]), &tenant("t-1")).await;
+        let listed = list_tags(&ledger, &member_of(&[TENANT_A]), &tenant(TENANT_A)).await;
         assert_eq!(listed, Ok(vec![tag("tg-1", "出張")]));
     }
 
@@ -99,8 +99,8 @@ mod tests {
 
         let result = create_tag(
             &ledger,
-            &member_of(&["t-1"]),
-            &tenant("t-2"),
+            &member_of(&[TENANT_A]),
+            &tenant(TENANT_B),
             TagId::new("tg-1").unwrap(),
             Name::new("出張").unwrap(),
         )
@@ -109,7 +109,7 @@ mod tests {
         assert_eq!(
             result,
             Err(CreateTagError::NotAMember(NotAMemberError {
-                tenant_id: tenant("t-2")
+                tenant_id: tenant(TENANT_B)
             }))
         );
         assert!(ledger.opened().is_empty());

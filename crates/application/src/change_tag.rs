@@ -106,7 +106,7 @@ mod tests {
     use super::*;
     use crate::create_tag::create_tag;
     use crate::fakes::InMemoryLedger;
-    use crate::fixtures::{member_of, tenant};
+    use crate::fixtures::{TENANT_A, TENANT_B, member_of, tenant};
     use crate::list_tags::list_tags;
 
     fn id(id: &str) -> TagId {
@@ -118,23 +118,31 @@ mod tests {
     }
 
     fn alice() -> Principal {
-        member_of(&["t-1"])
+        member_of(&[TENANT_A])
     }
 
-    /// A ledger where tenant `t-1` has tags `tg-1` named 出張 and
+    /// A ledger where tenant `TENANT_A` has tags `tg-1` named 出張 and
     /// `tg-2` named 接待.
     async fn ledger() -> InMemoryLedger {
         let ledger = InMemoryLedger::default();
         for (tag, tag_name) in [("tg-1", "出張"), ("tg-2", "接待")] {
-            create_tag(&ledger, &alice(), &tenant("t-1"), id(tag), name(tag_name))
-                .await
-                .unwrap();
+            create_tag(
+                &ledger,
+                &alice(),
+                &tenant(TENANT_A),
+                id(tag),
+                name(tag_name),
+            )
+            .await
+            .unwrap();
         }
         ledger
     }
 
     async fn names(ledger: &InMemoryLedger) -> Vec<String> {
-        let tags = list_tags(ledger, &alice(), &tenant("t-1")).await.unwrap();
+        let tags = list_tags(ledger, &alice(), &tenant(TENANT_A))
+            .await
+            .unwrap();
         tags.into_iter()
             .map(|p| p.name.as_str().to_owned())
             .collect()
@@ -144,8 +152,22 @@ mod tests {
     async fn renames_a_tag_and_frees_its_old_name() {
         let ledger = ledger().await;
 
-        let renamed = rename_tag(&ledger, &alice(), &tenant("t-1"), id("tg-1"), name("出店")).await;
-        let reused = create_tag(&ledger, &alice(), &tenant("t-1"), id("tg-3"), name("出張")).await;
+        let renamed = rename_tag(
+            &ledger,
+            &alice(),
+            &tenant(TENANT_A),
+            id("tg-1"),
+            name("出店"),
+        )
+        .await;
+        let reused = create_tag(
+            &ledger,
+            &alice(),
+            &tenant(TENANT_A),
+            id("tg-3"),
+            name("出張"),
+        )
+        .await;
 
         assert_eq!(
             renamed,
@@ -162,7 +184,14 @@ mod tests {
     async fn keeps_a_tag_renamed_to_its_own_name() {
         let ledger = ledger().await;
 
-        let renamed = rename_tag(&ledger, &alice(), &tenant("t-1"), id("tg-1"), name("出張")).await;
+        let renamed = rename_tag(
+            &ledger,
+            &alice(),
+            &tenant(TENANT_A),
+            id("tg-1"),
+            name("出張"),
+        )
+        .await;
 
         assert_eq!(
             renamed,
@@ -177,7 +206,14 @@ mod tests {
     async fn refuses_a_name_another_tag_has() {
         let ledger = ledger().await;
 
-        let renamed = rename_tag(&ledger, &alice(), &tenant("t-1"), id("tg-1"), name("接待")).await;
+        let renamed = rename_tag(
+            &ledger,
+            &alice(),
+            &tenant(TENANT_A),
+            id("tg-1"),
+            name("接待"),
+        )
+        .await;
 
         assert_eq!(
             renamed,
@@ -192,9 +228,16 @@ mod tests {
     async fn deletes_a_tag_and_frees_its_name() {
         let ledger = ledger().await;
 
-        let deleted = delete_tag(&ledger, &alice(), &tenant("t-1"), id("tg-1")).await;
-        let again = delete_tag(&ledger, &alice(), &tenant("t-1"), id("tg-1")).await;
-        let reused = create_tag(&ledger, &alice(), &tenant("t-1"), id("tg-3"), name("出張")).await;
+        let deleted = delete_tag(&ledger, &alice(), &tenant(TENANT_A), id("tg-1")).await;
+        let again = delete_tag(&ledger, &alice(), &tenant(TENANT_A), id("tg-1")).await;
+        let reused = create_tag(
+            &ledger,
+            &alice(),
+            &tenant(TENANT_A),
+            id("tg-3"),
+            name("出張"),
+        )
+        .await;
 
         assert_eq!(
             deleted,
@@ -215,10 +258,17 @@ mod tests {
     #[tokio::test]
     async fn refuses_to_change_a_tag_a_transaction_names() {
         let ledger = ledger().await;
-        ledger.reference_tag(&tenant("t-1"), &id("tg-1"));
+        ledger.reference_tag(&tenant(TENANT_A), &id("tg-1"));
 
-        let renamed = rename_tag(&ledger, &alice(), &tenant("t-1"), id("tg-1"), name("出店")).await;
-        let deleted = delete_tag(&ledger, &alice(), &tenant("t-1"), id("tg-1")).await;
+        let renamed = rename_tag(
+            &ledger,
+            &alice(),
+            &tenant(TENANT_A),
+            id("tg-1"),
+            name("出店"),
+        )
+        .await;
+        let deleted = delete_tag(&ledger, &alice(), &tenant(TENANT_A), id("tg-1")).await;
 
         let in_use = TagInUseError { id: id("tg-1") };
         assert_eq!(renamed, Err(ChangeTagError::InUse(in_use.clone())));
@@ -229,9 +279,9 @@ mod tests {
     #[tokio::test]
     async fn refuses_a_tag_of_another_tenant_as_not_found() {
         let ledger = ledger().await;
-        let bob = member_of(&["t-2"]);
+        let bob = member_of(&[TENANT_B]);
 
-        let renamed = rename_tag(&ledger, &bob, &tenant("t-2"), id("tg-1"), name("出店")).await;
+        let renamed = rename_tag(&ledger, &bob, &tenant(TENANT_B), id("tg-1"), name("出店")).await;
 
         assert_eq!(
             renamed,
@@ -245,12 +295,12 @@ mod tests {
     async fn refuses_a_non_member_without_opening_the_ledger() {
         let ledger = InMemoryLedger::default();
 
-        let deleted = delete_tag(&ledger, &alice(), &tenant("t-2"), id("tg-1")).await;
+        let deleted = delete_tag(&ledger, &alice(), &tenant(TENANT_B), id("tg-1")).await;
 
         assert_eq!(
             deleted,
             Err(ChangeTagError::NotAMember(NotAMemberError {
-                tenant_id: tenant("t-2")
+                tenant_id: tenant(TENANT_B)
             }))
         );
         assert!(ledger.opened().is_empty());

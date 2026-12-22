@@ -225,7 +225,9 @@ mod tests {
     use application::ports::StorageError;
     use chrono::DateTime;
 
-    use crate::testing::{INTERNAL_ERROR, INVALID_PARAMS, answer, call, error, refusal};
+    use crate::testing::{
+        INTERNAL_ERROR, INVALID_PARAMS, TENANT_A, TENANT_B, answer, call, error, refusal,
+    };
 
     use super::*;
 
@@ -238,7 +240,7 @@ mod tests {
     }
 
     fn year_2026() -> Value {
-        json!({ "tenantId": "t-1", "year": 2026 })
+        json!({ "tenantId": TENANT_A, "year": 2026 })
     }
 
     #[tokio::test]
@@ -246,7 +248,7 @@ mod tests {
         let response = call(
             &InMemoryLedger::default(),
             "create_fiscal_year",
-            create("t-1", "twoTenthsSpecial"),
+            create(TENANT_A, "twoTenthsSpecial"),
         )
         .await;
 
@@ -266,22 +268,22 @@ mod tests {
         let response = call(
             &InMemoryLedger::default(),
             "create_fiscal_year",
-            create("t-2", "general"),
+            create(TENANT_B, "general"),
         )
         .await;
 
         assert_eq!(
             refusal(&response),
-            "テナント「t-2」のメンバーではありません。"
+            format!("テナント「{TENANT_B}」のメンバーではありません。")
         );
     }
 
     #[tokio::test]
     async fn refuses_a_year_that_already_exists() {
         let ledger = InMemoryLedger::default();
-        call(&ledger, "create_fiscal_year", create("t-1", "exempt")).await;
+        call(&ledger, "create_fiscal_year", create(TENANT_A, "exempt")).await;
 
-        let response = call(&ledger, "create_fiscal_year", create("t-1", "general")).await;
+        let response = call(&ledger, "create_fiscal_year", create(TENANT_A, "general")).await;
 
         assert_eq!(
             refusal(&response),
@@ -295,8 +297,13 @@ mod tests {
             message: "AccessDeniedException: arn:aws:sts::123456789012".to_owned(),
         });
 
-        let created = call(&ledger, "create_fiscal_year", create("t-1", "general")).await;
-        let listed = call(&ledger, "list_fiscal_years", json!({ "tenantId": "t-1" })).await;
+        let created = call(&ledger, "create_fiscal_year", create(TENANT_A, "general")).await;
+        let listed = call(
+            &ledger,
+            "list_fiscal_years",
+            json!({ "tenantId": TENANT_A }),
+        )
+        .await;
 
         assert_eq!(
             error(&created),
@@ -315,14 +322,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refuses_an_empty_tenant_id_and_an_unknown_consumption_tax_method() {
+    async fn refuses_a_tenant_id_that_is_not_a_uuid_and_an_unknown_consumption_tax_method() {
         let ledger = InMemoryLedger::default();
-        let empty = call(&ledger, "create_fiscal_year", create("", "general")).await;
-        let unknown = call(&ledger, "create_fiscal_year", create("t-1", "exempted")).await;
+        let malformed = call(&ledger, "create_fiscal_year", create("t-1", "general")).await;
+        let unknown = call(&ledger, "create_fiscal_year", create(TENANT_A, "exempted")).await;
 
         assert_eq!(
-            error(&empty),
-            (INVALID_PARAMS, "テナントIDを指定してください。")
+            error(&malformed),
+            (
+                INVALID_PARAMS,
+                "テナントID「t-1」は小文字のUUID（例: 0192f5c4-8a3e-7b21-9c4d-5e6f7a8b9c0d）で指定してください。"
+            )
         );
         assert_eq!(
             error(&unknown),
@@ -336,11 +346,17 @@ mod tests {
     #[tokio::test]
     async fn closes_a_year_and_lists_it_with_the_closing() {
         let ledger = InMemoryLedger::default();
-        call(&ledger, "create_fiscal_year", create("t-1", "exempt")).await;
+        call(&ledger, "create_fiscal_year", create(TENANT_A, "exempt")).await;
 
         let closed = answer(&call(&ledger, "close_fiscal_year", year_2026()).await);
-        let listed =
-            answer(&call(&ledger, "list_fiscal_years", json!({ "tenantId": "t-1" })).await);
+        let listed = answer(
+            &call(
+                &ledger,
+                "list_fiscal_years",
+                json!({ "tenantId": TENANT_A }),
+            )
+            .await,
+        );
 
         let at = closed["closingRecords"][0]["at"].as_str().unwrap();
         assert!(DateTime::parse_from_rfc3339(at).is_ok(), "{at}");
@@ -359,7 +375,7 @@ mod tests {
     #[tokio::test]
     async fn reopens_a_closed_year_and_sets_the_method_of_an_open_one() {
         let ledger = InMemoryLedger::default();
-        call(&ledger, "create_fiscal_year", create("t-1", "exempt")).await;
+        call(&ledger, "create_fiscal_year", create(TENANT_A, "exempt")).await;
         call(&ledger, "close_fiscal_year", year_2026()).await;
 
         let reopened = answer(&call(&ledger, "reopen_fiscal_year", year_2026()).await);
@@ -367,7 +383,7 @@ mod tests {
             &call(
                 &ledger,
                 "set_consumption_tax_method",
-                create("t-1", "simplified"),
+                create(TENANT_A, "simplified"),
             )
             .await,
         );
@@ -380,12 +396,12 @@ mod tests {
     #[tokio::test]
     async fn refuses_an_unknown_year_and_a_change_its_state_forbids() {
         let ledger = InMemoryLedger::default();
-        call(&ledger, "create_fiscal_year", create("t-1", "exempt")).await;
+        call(&ledger, "create_fiscal_year", create(TENANT_A, "exempt")).await;
 
         let unknown = call(
             &ledger,
             "close_fiscal_year",
-            json!({ "tenantId": "t-1", "year": 2025 }),
+            json!({ "tenantId": TENANT_A, "year": 2025 }),
         )
         .await;
         let reopen_open = call(&ledger, "reopen_fiscal_year", year_2026()).await;
@@ -394,7 +410,7 @@ mod tests {
         let set_closed = call(
             &ledger,
             "set_consumption_tax_method",
-            create("t-1", "general"),
+            create(TENANT_A, "general"),
         )
         .await;
 

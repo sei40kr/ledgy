@@ -141,18 +141,18 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::fakes::InMemoryLedger;
-    use crate::fixtures::{account_title, chart, member_of, tenant};
+    use crate::fixtures::{TENANT_A, TENANT_B, account_title, chart, member_of, tenant};
     use crate::record_transaction::tests::{
         alice, day, id_of, input, journal, ledger, record_as, supplies, transaction_id,
     };
 
-    /// Tenant `t-1`'s books over 2025 and 2026: 10,000 yen of 売上高 and
+    /// Tenant `TENANT_A`'s books over 2025 and 2026: 10,000 yen of 売上高 and
     /// 3,000 yen of 消耗品費 in cash in 2025, then 5,000 yen of 売上高 in cash
     /// in 2026.
     pub(crate) async fn two_years() -> InMemoryLedger {
         let ledger = ledger();
         let year = OpenFiscalYear::new(FiscalYearId::new(2025), ConsumptionTaxMethod::Exempt);
-        ledger.put_fiscal_year(&tenant("t-1"), year.into());
+        ledger.put_fiscal_year(&tenant(TENANT_A), year.into());
         let sale =
             |date, amount| input(date, vec![journal(id_of("現金"), id_of("売上高"), amount)]);
         for (n, content) in [
@@ -174,7 +174,7 @@ pub(crate) mod tests {
         year: i32,
     ) -> (Vec<(String, i64, i64, i64, i64)>, SideTotals) {
         let trial_balance =
-            get_trial_balance(ledger, &alice(), &tenant("t-1"), FiscalYearId::new(year))
+            get_trial_balance(ledger, &alice(), &tenant(TENANT_A), FiscalYearId::new(year))
                 .await
                 .unwrap();
         let rows = trial_balance
@@ -243,15 +243,15 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn refuses_a_non_member_before_opening_the_ledger_and_a_year_the_tenant_lacks() {
         let (empty, ledger) = (InMemoryLedger::default(), two_years().await);
-        let (t1, year) = (tenant("t-1"), FiscalYearId::new(2024));
+        let (t1, year) = (tenant(TENANT_A), FiscalYearId::new(2024));
 
-        let outsider = get_trial_balance(&empty, &member_of(&["t-2"]), &t1, year).await;
+        let outsider = get_trial_balance(&empty, &member_of(&[TENANT_B]), &t1, year).await;
         let missing = get_trial_balance(&ledger, &alice(), &t1, year).await;
 
         assert_eq!(
             outsider,
             Err(GetBalancesError::NotAMember(NotAMemberError {
-                tenant_id: tenant("t-1")
+                tenant_id: tenant(TENANT_A)
             }))
         );
         assert!(empty.opened().is_empty());

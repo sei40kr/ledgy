@@ -74,9 +74,13 @@ fn principal(parts: &Parts) -> Result<Principal, ErrorData> {
     })
 }
 
-fn tenant_id(tenant_id: String) -> Result<TenantId, ErrorData> {
-    TenantId::new(tenant_id)
-        .map_err(|_| ErrorData::invalid_params("テナントIDを指定してください。", None))
+fn tenant_id(id: String) -> Result<TenantId, ErrorData> {
+    TenantId::new(id.as_str()).map_err(|_| {
+        ErrorData::invalid_params(
+            format!("テナントID「{id}」は小文字のUUID（例: 0192f5c4-8a3e-7b21-9c4d-5e6f7a8b9c0d）で指定してください。"),
+            None,
+        )
+    })
 }
 
 /// The name the client sent without surrounding whitespace, or the refusal of it.

@@ -323,13 +323,13 @@ mod tests {
     use application::fakes::InMemoryLedger;
     use domain::ids::TenantId;
 
-    use crate::testing::{INVALID_PARAMS, answer, call, error, refusal};
+    use crate::testing::{INVALID_PARAMS, TENANT_A, answer, call, error, refusal};
 
     use super::*;
 
     fn add(name: &str, category: &str, line: &str, default_tax_category: Option<&str>) -> Value {
         json!({
-            "tenantId": "t-1",
+            "tenantId": TENANT_A,
             "name": name,
             "category": category,
             "line": line,
@@ -349,7 +349,12 @@ mod tests {
     }
 
     async fn listed(ledger: &InMemoryLedger) -> Vec<Value> {
-        let response = call(ledger, "list_account_titles", json!({ "tenantId": "t-1" })).await;
+        let response = call(
+            ledger,
+            "list_account_titles",
+            json!({ "tenantId": TENANT_A }),
+        )
+        .await;
         answer(&response)["accountTitles"]
             .as_array()
             .unwrap()
@@ -468,7 +473,7 @@ mod tests {
         let id = call(
             &ledger,
             "delete_account_title",
-            json!({ "tenantId": "t-1", "accountTitleId": "cash" }),
+            json!({ "tenantId": TENANT_A, "accountTitleId": "cash" }),
         )
         .await;
 
@@ -496,13 +501,13 @@ mod tests {
         let renamed = call(
             &ledger,
             "rename_account_title",
-            json!({ "tenantId": "t-1", "accountTitleId": id, "name": "新聞図書費等" }),
+            json!({ "tenantId": TENANT_A, "accountTitleId": id, "name": "新聞図書費等" }),
         )
         .await;
         let deleted = call(
             &ledger,
             "delete_account_title",
-            json!({ "tenantId": "t-1", "accountTitleId": id }),
+            json!({ "tenantId": TENANT_A, "accountTitleId": id }),
         )
         .await;
 
@@ -515,18 +520,18 @@ mod tests {
     async fn refuses_to_change_a_standard_or_used_account_title() {
         let ledger = InMemoryLedger::default();
         let id = add_books(&ledger).await;
-        ledger.reference_account_title(&TenantId::new("t-1").unwrap(), &id.parse().unwrap());
+        ledger.reference_account_title(&TenantId::new(TENANT_A).unwrap(), &id.parse().unwrap());
 
         let standard = call(
             &ledger,
             "rename_account_title",
-            json!({ "tenantId": "t-1", "accountTitleId": "asset_cash", "name": "手元現金" }),
+            json!({ "tenantId": TENANT_A, "accountTitleId": "asset_cash", "name": "手元現金" }),
         )
         .await;
         let used = call(
             &ledger,
             "delete_account_title",
-            json!({ "tenantId": "t-1", "accountTitleId": id }),
+            json!({ "tenantId": TENANT_A, "accountTitleId": id }),
         )
         .await;
 

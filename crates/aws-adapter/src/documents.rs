@@ -260,7 +260,7 @@ mod tests {
     use aws_smithy_mocks::{Rule, mock};
 
     use super::*;
-    use crate::tests::{books, books_and_files, key};
+    use crate::tests::{TENANT_A, books, books_and_files, key};
 
     fn at() -> DateTime<Utc> {
         DateTime::from_timestamp(1_767_225_600, 0).unwrap()
@@ -304,7 +304,7 @@ mod tests {
         let (path, query) = parts(&request.url);
         assert_eq!(
             path,
-            "https://ledgy-dev-documents.s3.ap-northeast-1.amazonaws.com/t-1/d-1"
+            format!("https://ledgy-dev-documents.s3.ap-northeast-1.amazonaws.com/{TENANT_A}/d-1")
         );
         assert_eq!(query["X-Amz-Expires"], "900");
         assert_eq!(query["X-Amz-Date"], "20260101T000000Z");
@@ -317,7 +317,7 @@ mod tests {
             "{}",
             request.url
         );
-        assert_eq!(query["X-Amz-Security-Token"], "t-1-session");
+        assert_eq!(query["X-Amz-Security-Token"], "tenant-a-session");
         assert!(
             !query.keys().any(|name| name.contains("checksum")),
             "{}",
@@ -364,12 +364,12 @@ mod tests {
         let (path, query) = parts(&request.url);
         assert_eq!(
             path,
-            "https://ledgy-dev-documents.s3.ap-northeast-1.amazonaws.com/t-1/d-1"
+            format!("https://ledgy-dev-documents.s3.ap-northeast-1.amazonaws.com/{TENANT_A}/d-1")
         );
         assert_eq!(query["x-id"], "GetObject");
         assert_eq!(query["X-Amz-Expires"], "300");
         assert_eq!(query["X-Amz-SignedHeaders"], "host");
-        assert_eq!(query["X-Amz-Security-Token"], "t-1-session");
+        assert_eq!(query["X-Amz-Security-Token"], "tenant-a-session");
         assert!(request.headers.is_empty(), "{:?}", request.headers);
         assert_eq!(
             request.expires_at,
@@ -383,7 +383,8 @@ mod tests {
         aws_sdk_s3::operation::head_object::HeadObjectError,
     > {
         mock!(aws_sdk_s3::Client::head_object).match_requests(|req| {
-            req.bucket() == Some("ledgy-dev-documents") && req.key() == Some("t-1/d-1")
+            req.bucket() == Some("ledgy-dev-documents")
+                && req.key() == Some(format!("{TENANT_A}/d-1").as_str())
         })
     }
 

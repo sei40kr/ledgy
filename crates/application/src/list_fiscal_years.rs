@@ -38,7 +38,7 @@ mod tests {
 
     use super::*;
     use crate::fakes::InMemoryLedger;
-    use crate::fixtures::{member_of, tenant};
+    use crate::fixtures::{TENANT_A, TENANT_B, member_of, tenant};
 
     fn year(year: i32) -> FiscalYear {
         OpenFiscalYear::new(FiscalYearId::new(year), ConsumptionTaxMethod::Exempt).into()
@@ -48,13 +48,17 @@ mod tests {
     async fn lists_the_tenants_years_oldest_first() {
         let ledger = InMemoryLedger::default();
         for id in [2026, 2024, 2025] {
-            ledger.put_fiscal_year(&tenant("t-1"), year(id));
+            ledger.put_fiscal_year(&tenant(TENANT_A), year(id));
         }
-        ledger.put_fiscal_year(&tenant("t-2"), year(2023));
+        ledger.put_fiscal_year(&tenant(TENANT_B), year(2023));
 
-        let years = list_fiscal_years(&ledger, &member_of(&["t-1", "t-2"]), &tenant("t-1"))
-            .await
-            .unwrap();
+        let years = list_fiscal_years(
+            &ledger,
+            &member_of(&[TENANT_A, TENANT_B]),
+            &tenant(TENANT_A),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(years, [year(2024), year(2025), year(2026)]);
     }
@@ -62,14 +66,14 @@ mod tests {
     #[tokio::test]
     async fn refuses_a_non_member_without_opening_the_ledger() {
         let ledger = InMemoryLedger::default();
-        ledger.put_fiscal_year(&tenant("t-2"), year(2026));
+        ledger.put_fiscal_year(&tenant(TENANT_B), year(2026));
 
-        let result = list_fiscal_years(&ledger, &member_of(&["t-1"]), &tenant("t-2")).await;
+        let result = list_fiscal_years(&ledger, &member_of(&[TENANT_A]), &tenant(TENANT_B)).await;
 
         assert_eq!(
             result,
             Err(ListFiscalYearsError::NotAMember(NotAMemberError {
-                tenant_id: tenant("t-2")
+                tenant_id: tenant(TENANT_B)
             }))
         );
         assert!(ledger.opened().is_empty());

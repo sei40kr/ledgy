@@ -63,22 +63,19 @@ impl Principal {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn tenant(id: &str) -> TenantId {
-        TenantId::new(id).unwrap()
-    }
+    use crate::fixtures::{TENANT_A, TENANT_B, tenant};
 
     #[test]
     fn a_member_passes_and_anyone_else_is_refused() {
-        let principal = Principal::new(UserId::new("u-1").unwrap(), vec![tenant("t-1")]);
+        let principal = Principal::new(UserId::new("u-1").unwrap(), vec![tenant(TENANT_A)]);
 
-        let access = principal.require_member(&tenant("t-1")).unwrap();
-        assert_eq!(access.tenant_id(), &tenant("t-1"));
+        let access = principal.require_member(&tenant(TENANT_A)).unwrap();
+        assert_eq!(access.tenant_id(), &tenant(TENANT_A));
         assert_eq!(access.user_id().as_str(), "u-1");
         assert_eq!(
-            principal.require_member(&tenant("t-2")),
+            principal.require_member(&tenant(TENANT_B)),
             Err(NotAMemberError {
-                tenant_id: tenant("t-2")
+                tenant_id: tenant(TENANT_B)
             })
         );
     }

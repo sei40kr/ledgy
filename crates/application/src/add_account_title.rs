@@ -181,7 +181,7 @@ mod tests {
 
     use super::*;
     use crate::fakes::InMemoryLedger;
-    use crate::fixtures::{member_of, tenant};
+    use crate::fixtures::{TENANT_A, TENANT_B, member_of, tenant};
     use crate::list_account_titles::list_account_titles;
 
     fn id(category: Category, suffix: &str) -> AccountTitleId {
@@ -202,7 +202,7 @@ mod tests {
     ) -> Result<AccountTitle, AddAccountTitleError> {
         add_account_title(
             ledger,
-            &member_of(&["t-1", "t-2"]),
+            &member_of(&[TENANT_A, TENANT_B]),
             &tenant(tenant_id),
             id,
             Name::new(name).unwrap(),
@@ -325,7 +325,7 @@ mod tests {
 
         let added = add(
             &ledger,
-            "t-1",
+            TENANT_A,
             id.clone(),
             "書籍代",
             "otherExpenses",
@@ -335,7 +335,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(added.id(), id);
-        let chart = list_account_titles(&ledger, &member_of(&["t-1"]), &tenant("t-1"))
+        let chart = list_account_titles(&ledger, &member_of(&[TENANT_A]), &tenant(TENANT_A))
             .await
             .unwrap();
         assert_eq!(chart.own, [added]);
@@ -346,7 +346,7 @@ mod tests {
         let ledger = InMemoryLedger::default();
         add(
             &ledger,
-            "t-1",
+            TENANT_A,
             id(Category::Expense, "a"),
             "書籍代",
             "otherExpenses",
@@ -357,7 +357,7 @@ mod tests {
 
         let own = add(
             &ledger,
-            "t-1",
+            TENANT_A,
             id(Category::Asset, "b"),
             "書籍代",
             "balanceSheet",
@@ -366,7 +366,7 @@ mod tests {
         .await;
         let standard = add(
             &ledger,
-            "t-1",
+            TENANT_A,
             id(Category::Asset, "c"),
             "現金",
             "balanceSheet",
@@ -375,7 +375,7 @@ mod tests {
         .await;
         let other_tenant = add(
             &ledger,
-            "t-2",
+            TENANT_B,
             id(Category::Expense, "d"),
             "書籍代",
             "otherExpenses",
@@ -401,8 +401,8 @@ mod tests {
 
         let result = add_account_title(
             &ledger,
-            &member_of(&["t-1"]),
-            &tenant("t-2"),
+            &member_of(&[TENANT_A]),
+            &tenant(TENANT_B),
             id(Category::Asset, "a"),
             name("預け金"),
             "balanceSheet",
@@ -413,7 +413,7 @@ mod tests {
         assert_eq!(
             result,
             Err(AddAccountTitleError::NotAMember(NotAMemberError {
-                tenant_id: tenant("t-2")
+                tenant_id: tenant(TENANT_B)
             }))
         );
         assert!(ledger.opened().is_empty());

@@ -45,7 +45,7 @@ pub async fn download_supporting_document<L: Ledger>(
 mod tests {
     use super::*;
     use crate::fakes::InMemoryLedger;
-    use crate::fixtures::{member_of, tenant};
+    use crate::fixtures::{TENANT_A, TENANT_B, member_of, tenant};
     use crate::record_transaction::tests::at;
     use crate::upload_supporting_document::tests::{add_document, document_id};
 
@@ -53,8 +53,8 @@ mod tests {
     async fn signs_a_read_of_a_registered_document_only() {
         let ledger = InMemoryLedger::default();
         add_document(&ledger, "d-1").await;
-        let alice = member_of(&["t-1", "t-2"]);
-        let (t1, t2) = (tenant("t-1"), tenant("t-2"));
+        let alice = member_of(&[TENANT_A, TENANT_B]);
+        let (t1, t2) = (tenant(TENANT_A), tenant(TENANT_B));
         let download = |tenant_id, id| {
             download_supporting_document(&ledger, &alice, tenant_id, document_id(id), at(5))
         };
@@ -66,7 +66,7 @@ mod tests {
         assert_eq!(
             registered,
             Ok(SignedRequest {
-                url: "https://files.example/t-1/d-1".to_owned(),
+                url: format!("https://files.example/{TENANT_A}/d-1"),
                 headers: Vec::new(),
                 expires_at: at(5),
             })
@@ -88,8 +88,8 @@ mod tests {
 
         let download = download_supporting_document(
             &ledger,
-            &member_of(&["t-1"]),
-            &tenant("t-2"),
+            &member_of(&[TENANT_A]),
+            &tenant(TENANT_B),
             document_id("d-1"),
             at(5),
         )
@@ -99,7 +99,7 @@ mod tests {
             download,
             Err(DownloadSupportingDocumentError::NotAMember(
                 NotAMemberError {
-                    tenant_id: tenant("t-2")
+                    tenant_id: tenant(TENANT_B)
                 }
             ))
         );

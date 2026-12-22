@@ -40,18 +40,19 @@ pub(crate) fn principal(headers: &HeaderMap) -> Result<Principal, TokenError> {
         return Err(TokenError::NotAnAccessToken);
     }
     let user_id = UserId::new(claims.sub).map_err(|_| TokenError::EmptyId)?;
+    // A group whose name is not a tenant ID, such as an admin group, grants no tenant.
     let tenant_ids = claims
         .groups
         .into_iter()
-        .map(TenantId::new)
-        .collect::<Result<_, _>>()
-        .map_err(|_| TokenError::EmptyId)?;
+        .filter_map(|group| TenantId::new(group).ok())
+        .collect();
     Ok(Principal::new(user_id, tenant_ids))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{TENANT_A, TENANT_B};
 
     fn headers_with(claims: &str) -> HeaderMap {
         let token = format!("h.{}.s", URL_SAFE_NO_PAD.encode(claims));
@@ -62,16 +63,35 @@ mod tests {
 
     #[test]
     fn reads_the_user_and_the_groups_of_an_access_token() {
-        let headers =
-            headers_with(r#"{"sub":"u-1","token_use":"access","cognito:groups":["t-1","t-2"]}"#);
+        let claims = serde_json::json!({
+            "sub": "u-1",
+            "token_use": "access",
+            "cognito:groups": [TENANT_A, TENANT_B],
+        });
 
-        let principal = principal(&headers).unwrap();
+        let principal = principal(&headers_with(&claims.to_string())).unwrap();
 
         assert_eq!(principal.user_id().as_str(), "u-1");
         assert_eq!(
             principal.tenant_ids(),
-            [TenantId::new("t-1").unwrap(), TenantId::new("t-2").unwrap()]
+            [
+                TenantId::new(TENANT_A).unwrap(),
+                TenantId::new(TENANT_B).unwrap()
+            ]
         );
+    }
+
+    #[test]
+    fn ignores_a_group_that_is_not_a_tenant_id() {
+        let claims = serde_json::json!({
+            "sub": "u-1",
+            "token_use": "access",
+            "cognito:groups": ["admins", TENANT_A, TENANT_B.to_uppercase()],
+        });
+
+        let principal = principal(&headers_with(&claims.to_string())).unwrap();
+
+        assert_eq!(principal.tenant_ids(), [TenantId::new(TENANT_A).unwrap()]);
     }
 
     #[test]

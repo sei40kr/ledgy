@@ -111,7 +111,7 @@ mod tests {
     use super::*;
     use crate::create_partner::create_partner;
     use crate::fakes::InMemoryLedger;
-    use crate::fixtures::{member_of, tenant};
+    use crate::fixtures::{TENANT_A, TENANT_B, member_of, tenant};
     use crate::list_partners::list_partners;
 
     fn id(id: &str) -> PartnerId {
@@ -123,10 +123,10 @@ mod tests {
     }
 
     fn alice() -> Principal {
-        member_of(&["t-1"])
+        member_of(&[TENANT_A])
     }
 
-    /// A ledger where tenant `t-1` has partners `p-1` named 山田商店 and
+    /// A ledger where tenant `TENANT_A` has partners `p-1` named 山田商店 and
     /// `p-2` named 鈴木工務店.
     async fn ledger() -> InMemoryLedger {
         let ledger = InMemoryLedger::default();
@@ -134,7 +134,7 @@ mod tests {
             create_partner(
                 &ledger,
                 &alice(),
-                &tenant("t-1"),
+                &tenant(TENANT_A),
                 id(partner),
                 name(partner_name),
             )
@@ -145,7 +145,7 @@ mod tests {
     }
 
     async fn names(ledger: &InMemoryLedger) -> Vec<String> {
-        let partners = list_partners(ledger, &alice(), &tenant("t-1"))
+        let partners = list_partners(ledger, &alice(), &tenant(TENANT_A))
             .await
             .unwrap();
         partners
@@ -161,7 +161,7 @@ mod tests {
         let renamed = rename_partner(
             &ledger,
             &alice(),
-            &tenant("t-1"),
+            &tenant(TENANT_A),
             id("p-1"),
             name("山田商事"),
         )
@@ -169,7 +169,7 @@ mod tests {
         let reused = create_partner(
             &ledger,
             &alice(),
-            &tenant("t-1"),
+            &tenant(TENANT_A),
             id("p-3"),
             name("山田商店"),
         )
@@ -193,7 +193,7 @@ mod tests {
         let renamed = rename_partner(
             &ledger,
             &alice(),
-            &tenant("t-1"),
+            &tenant(TENANT_A),
             id("p-1"),
             name("山田商店"),
         )
@@ -215,7 +215,7 @@ mod tests {
         let renamed = rename_partner(
             &ledger,
             &alice(),
-            &tenant("t-1"),
+            &tenant(TENANT_A),
             id("p-1"),
             name("鈴木工務店"),
         )
@@ -234,12 +234,12 @@ mod tests {
     async fn deletes_a_partner_and_frees_its_name() {
         let ledger = ledger().await;
 
-        let deleted = delete_partner(&ledger, &alice(), &tenant("t-1"), id("p-1")).await;
-        let again = delete_partner(&ledger, &alice(), &tenant("t-1"), id("p-1")).await;
+        let deleted = delete_partner(&ledger, &alice(), &tenant(TENANT_A), id("p-1")).await;
+        let again = delete_partner(&ledger, &alice(), &tenant(TENANT_A), id("p-1")).await;
         let reused = create_partner(
             &ledger,
             &alice(),
-            &tenant("t-1"),
+            &tenant(TENANT_A),
             id("p-3"),
             name("山田商店"),
         )
@@ -264,17 +264,17 @@ mod tests {
     #[tokio::test]
     async fn refuses_to_change_a_partner_a_transaction_names() {
         let ledger = ledger().await;
-        ledger.reference_partner(&tenant("t-1"), &id("p-1"));
+        ledger.reference_partner(&tenant(TENANT_A), &id("p-1"));
 
         let renamed = rename_partner(
             &ledger,
             &alice(),
-            &tenant("t-1"),
+            &tenant(TENANT_A),
             id("p-1"),
             name("山田商事"),
         )
         .await;
-        let deleted = delete_partner(&ledger, &alice(), &tenant("t-1"), id("p-1")).await;
+        let deleted = delete_partner(&ledger, &alice(), &tenant(TENANT_A), id("p-1")).await;
 
         let in_use = PartnerInUseError { id: id("p-1") };
         assert_eq!(renamed, Err(ChangePartnerError::InUse(in_use.clone())));
@@ -285,10 +285,16 @@ mod tests {
     #[tokio::test]
     async fn refuses_a_partner_of_another_tenant_as_not_found() {
         let ledger = ledger().await;
-        let bob = member_of(&["t-2"]);
+        let bob = member_of(&[TENANT_B]);
 
-        let renamed =
-            rename_partner(&ledger, &bob, &tenant("t-2"), id("p-1"), name("山田商事")).await;
+        let renamed = rename_partner(
+            &ledger,
+            &bob,
+            &tenant(TENANT_B),
+            id("p-1"),
+            name("山田商事"),
+        )
+        .await;
 
         assert_eq!(
             renamed,
@@ -302,12 +308,12 @@ mod tests {
     async fn refuses_a_non_member_without_opening_the_ledger() {
         let ledger = InMemoryLedger::default();
 
-        let deleted = delete_partner(&ledger, &alice(), &tenant("t-2"), id("p-1")).await;
+        let deleted = delete_partner(&ledger, &alice(), &tenant(TENANT_B), id("p-1")).await;
 
         assert_eq!(
             deleted,
             Err(ChangePartnerError::NotAMember(NotAMemberError {
-                tenant_id: tenant("t-2")
+                tenant_id: tenant(TENANT_B)
             }))
         );
         assert!(ledger.opened().is_empty());

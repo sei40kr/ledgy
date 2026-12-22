@@ -114,7 +114,7 @@ mod tests {
 
     use super::*;
     use crate::fakes::InMemoryLedger;
-    use crate::fixtures::{member_of, tenant};
+    use crate::fixtures::{TENANT_A, TENANT_B, member_of, tenant};
 
     fn at(seconds: i64) -> DateTime<Utc> {
         DateTime::from_timestamp(seconds, 0).unwrap()
@@ -128,15 +128,15 @@ mod tests {
         OpenFiscalYear::new(id(), ConsumptionTaxMethod::Exempt)
     }
 
-    /// A ledger where tenant `t-1` has fiscal year 2026, open and exempt.
+    /// A ledger where tenant `TENANT_A` has fiscal year 2026, open and exempt.
     fn ledger() -> InMemoryLedger {
         let ledger = InMemoryLedger::default();
-        ledger.put_fiscal_year(&tenant("t-1"), open_year().into());
+        ledger.put_fiscal_year(&tenant(TENANT_A), open_year().into());
         ledger
     }
 
     fn alice() -> Principal {
-        member_of(&["t-1"])
+        member_of(&[TENANT_A])
     }
 
     fn record(action: ClosingAction, seconds: i64) -> ClosingRecord {
@@ -155,10 +155,10 @@ mod tests {
     async fn closes_and_reopens_a_year_recording_who_and_when() {
         let ledger = ledger();
 
-        let closed = close_fiscal_year(&ledger, &alice(), &tenant("t-1"), id(), at(1))
+        let closed = close_fiscal_year(&ledger, &alice(), &tenant(TENANT_A), id(), at(1))
             .await
             .unwrap();
-        let reopened = reopen_fiscal_year(&ledger, &alice(), &tenant("t-1"), id(), at(2))
+        let reopened = reopen_fiscal_year(&ledger, &alice(), &tenant(TENANT_A), id(), at(2))
             .await
             .unwrap();
 
@@ -171,18 +171,18 @@ mod tests {
                 record(ClosingAction::Reopen, 2)
             ]
         );
-        assert_eq!(ledger.fiscal_year(&tenant("t-1"), id()), Some(reopened));
+        assert_eq!(ledger.fiscal_year(&tenant(TENANT_A), id()), Some(reopened));
     }
 
     #[tokio::test]
     async fn refuses_to_close_a_closed_year_or_reopen_an_open_one() {
         let ledger = ledger();
 
-        let reopen = reopen_fiscal_year(&ledger, &alice(), &tenant("t-1"), id(), at(1)).await;
-        close_fiscal_year(&ledger, &alice(), &tenant("t-1"), id(), at(2))
+        let reopen = reopen_fiscal_year(&ledger, &alice(), &tenant(TENANT_A), id(), at(1)).await;
+        close_fiscal_year(&ledger, &alice(), &tenant(TENANT_A), id(), at(2))
             .await
             .unwrap();
-        let close = close_fiscal_year(&ledger, &alice(), &tenant("t-1"), id(), at(3)).await;
+        let close = close_fiscal_year(&ledger, &alice(), &tenant(TENANT_A), id(), at(3)).await;
 
         assert_eq!(
             reopen,
@@ -196,7 +196,7 @@ mod tests {
                 id: id()
             }))
         );
-        let stored = ledger.fiscal_year(&tenant("t-1"), id()).unwrap();
+        let stored = ledger.fiscal_year(&tenant(TENANT_A), id()).unwrap();
         assert_eq!(stored.closing_records(), [record(ClosingAction::Close, 2)]);
     }
 
@@ -207,19 +207,19 @@ mod tests {
         let year = set_consumption_tax_method(
             &ledger,
             &alice(),
-            &tenant("t-1"),
+            &tenant(TENANT_A),
             id(),
             ConsumptionTaxMethod::General,
         )
         .await
         .unwrap();
-        close_fiscal_year(&ledger, &alice(), &tenant("t-1"), id(), at(1))
+        close_fiscal_year(&ledger, &alice(), &tenant(TENANT_A), id(), at(1))
             .await
             .unwrap();
         let closed = set_consumption_tax_method(
             &ledger,
             &alice(),
-            &tenant("t-1"),
+            &tenant(TENANT_A),
             id(),
             ConsumptionTaxMethod::Simplified,
         )
@@ -232,7 +232,7 @@ mod tests {
                 id: id()
             }))
         );
-        let stored = ledger.fiscal_year(&tenant("t-1"), id()).unwrap();
+        let stored = ledger.fiscal_year(&tenant(TENANT_A), id()).unwrap();
         assert_eq!(
             stored.consumption_tax_method(),
             ConsumptionTaxMethod::General
@@ -242,12 +242,12 @@ mod tests {
     #[tokio::test]
     async fn refuses_a_year_the_tenant_does_not_have() {
         let ledger = ledger();
-        ledger.put_fiscal_year(&tenant("t-2"), open_year().into());
+        ledger.put_fiscal_year(&tenant(TENANT_B), open_year().into());
 
         let result = close_fiscal_year(
             &ledger,
-            &member_of(&["t-1", "t-2"]),
-            &tenant("t-1"),
+            &member_of(&[TENANT_A, TENANT_B]),
+            &tenant(TENANT_A),
             FiscalYearId::new(2025),
             at(1),
         )
@@ -264,19 +264,19 @@ mod tests {
     #[tokio::test]
     async fn refuses_a_non_member_without_opening_the_ledger() {
         let ledger = InMemoryLedger::default();
-        ledger.put_fiscal_year(&tenant("t-2"), open_year().into());
+        ledger.put_fiscal_year(&tenant(TENANT_B), open_year().into());
 
-        let result = close_fiscal_year(&ledger, &alice(), &tenant("t-2"), id(), at(1)).await;
+        let result = close_fiscal_year(&ledger, &alice(), &tenant(TENANT_B), id(), at(1)).await;
 
         assert_eq!(
             result,
             Err(ChangeFiscalYearError::NotAMember(NotAMemberError {
-                tenant_id: tenant("t-2")
+                tenant_id: tenant(TENANT_B)
             }))
         );
         assert!(ledger.opened().is_empty());
         assert_eq!(
-            ledger.fiscal_year(&tenant("t-2"), id()),
+            ledger.fiscal_year(&tenant(TENANT_B), id()),
             Some(open_year().into())
         );
     }
@@ -286,8 +286,8 @@ mod tests {
         let ledger = ledger();
         let concurrent: FiscalYear = open_year().close(UserId::new("bob").unwrap(), at(1)).into();
 
-        let result = change(&ledger, &alice(), &tenant("t-1"), id(), |stored, _| {
-            ledger.put_fiscal_year(&tenant("t-1"), concurrent.clone());
+        let result = change(&ledger, &alice(), &tenant(TENANT_A), id(), |stored, _| {
+            ledger.put_fiscal_year(&tenant(TENANT_A), concurrent.clone());
             let mut open = stored.into_open()?;
             open.set_consumption_tax_method(ConsumptionTaxMethod::General);
             Ok::<_, FiscalYearClosedError>(open.into())
@@ -295,6 +295,9 @@ mod tests {
         .await;
 
         assert_eq!(result, Err(ChangeFiscalYearError::Conflict(ConflictError)));
-        assert_eq!(ledger.fiscal_year(&tenant("t-1"), id()), Some(concurrent));
+        assert_eq!(
+            ledger.fiscal_year(&tenant(TENANT_A), id()),
+            Some(concurrent)
+        );
     }
 }

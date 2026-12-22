@@ -138,7 +138,7 @@ mod tests {
     use super::*;
     use crate::add_account_title::add_account_title;
     use crate::fakes::InMemoryLedger;
-    use crate::fixtures::{member_of, tenant};
+    use crate::fixtures::{TENANT_A, TENANT_B, member_of, tenant};
     use crate::list_account_titles::list_account_titles;
 
     fn id(suffix: &str) -> AccountTitleId {
@@ -153,10 +153,10 @@ mod tests {
     }
 
     fn alice() -> Principal {
-        member_of(&["t-1"])
+        member_of(&[TENANT_A])
     }
 
-    /// A ledger where tenant `t-1` has its own expense account titles
+    /// A ledger where tenant `TENANT_A` has its own expense account titles
     /// `expense_a` named 書籍代 and `expense_b` named 研修費.
     async fn ledger() -> InMemoryLedger {
         let ledger = InMemoryLedger::default();
@@ -164,7 +164,7 @@ mod tests {
             add_account_title(
                 &ledger,
                 &alice(),
-                &tenant("t-1"),
+                &tenant(TENANT_A),
                 id(suffix),
                 Name::new(name).unwrap(),
                 "otherExpenses",
@@ -177,7 +177,7 @@ mod tests {
     }
 
     async fn own_names(ledger: &InMemoryLedger) -> Vec<String> {
-        let chart = list_account_titles(ledger, &alice(), &tenant("t-1"))
+        let chart = list_account_titles(ledger, &alice(), &tenant(TENANT_A))
             .await
             .unwrap();
         chart.own.iter().map(|t| t.name().to_owned()).collect()
@@ -188,14 +188,14 @@ mod tests {
         id: AccountTitleId,
         new_name: &str,
     ) -> Result<AccountTitle, ChangeAccountTitleError<AccountTitleNameTakenError>> {
-        rename_account_title(ledger, &alice(), &tenant("t-1"), id, name(new_name)).await
+        rename_account_title(ledger, &alice(), &tenant(TENANT_A), id, name(new_name)).await
     }
 
     async fn delete(
         ledger: &InMemoryLedger,
         id: AccountTitleId,
     ) -> Result<AccountTitle, ChangeAccountTitleError<Infallible>> {
-        delete_account_title(ledger, &alice(), &tenant("t-1"), id).await
+        delete_account_title(ledger, &alice(), &tenant(TENANT_A), id).await
     }
 
     fn _is_send<L: Ledger>(ledger: &L, principal: &Principal, tenant_id: &TenantId) -> impl Send {
@@ -287,7 +287,7 @@ mod tests {
     #[tokio::test]
     async fn refuses_to_change_an_account_title_a_live_transaction_uses() {
         let ledger = ledger().await;
-        ledger.reference_account_title(&tenant("t-1"), &id("a"));
+        ledger.reference_account_title(&tenant(TENANT_A), &id("a"));
 
         let renamed = rename(&ledger, id("a"), "新聞図書費等").await;
         let deleted = delete(&ledger, id("a")).await;
@@ -316,12 +316,12 @@ mod tests {
     async fn refuses_a_non_member_without_opening_the_ledger() {
         let ledger = InMemoryLedger::default();
 
-        let result = delete_account_title(&ledger, &alice(), &tenant("t-2"), id("a")).await;
+        let result = delete_account_title(&ledger, &alice(), &tenant(TENANT_B), id("a")).await;
 
         assert_eq!(
             result,
             Err(ChangeAccountTitleError::NotAMember(NotAMemberError {
-                tenant_id: tenant("t-2")
+                tenant_id: tenant(TENANT_B)
             }))
         );
         assert!(ledger.opened().is_empty());

@@ -33,19 +33,19 @@ mod tests {
     use super::*;
     use crate::create_tag::create_tag;
     use crate::fakes::InMemoryLedger;
-    use crate::fixtures::{member_of, tenant};
+    use crate::fixtures::{TENANT_A, TENANT_B, member_of, tenant};
 
     #[tokio::test]
     async fn lists_the_tenants_tags_by_name() {
         let ledger = InMemoryLedger::default();
         for (tenant_id, id, name) in [
-            ("t-1", "tg-1", "出張"),
-            ("t-1", "tg-2", "接待"),
-            ("t-2", "tg-3", "備品"),
+            (TENANT_A, "tg-1", "出張"),
+            (TENANT_A, "tg-2", "接待"),
+            (TENANT_B, "tg-3", "備品"),
         ] {
             create_tag(
                 &ledger,
-                &member_of(&["t-1", "t-2"]),
+                &member_of(&[TENANT_A, TENANT_B]),
                 &tenant(tenant_id),
                 TagId::new(id).unwrap(),
                 Name::new(name).unwrap(),
@@ -54,7 +54,7 @@ mod tests {
             .unwrap();
         }
 
-        let tags = list_tags(&ledger, &member_of(&["t-1"]), &tenant("t-1"))
+        let tags = list_tags(&ledger, &member_of(&[TENANT_A]), &tenant(TENANT_A))
             .await
             .unwrap();
 
@@ -66,12 +66,12 @@ mod tests {
     async fn refuses_a_non_member_without_opening_the_ledger() {
         let ledger = InMemoryLedger::default();
 
-        let result = list_tags(&ledger, &member_of(&["t-1"]), &tenant("t-2")).await;
+        let result = list_tags(&ledger, &member_of(&[TENANT_A]), &tenant(TENANT_B)).await;
 
         assert_eq!(
             result,
             Err(ListTagsError::NotAMember(NotAMemberError {
-                tenant_id: tenant("t-2")
+                tenant_id: tenant(TENANT_B)
             }))
         );
         assert!(ledger.opened().is_empty());

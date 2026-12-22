@@ -79,7 +79,7 @@ mod tests {
     use super::*;
     use crate::change_fiscal_year::FiscalYearNotFoundError;
     use crate::fakes::InMemoryLedger;
-    use crate::fixtures::{member_of, tenant};
+    use crate::fixtures::{TENANT_A, TENANT_B, member_of, tenant};
     use crate::principal::NotAMemberError;
     use crate::record_transaction::tests::{
         alice, day, id_of, ledger, record_as, supplies, transaction_id,
@@ -92,7 +92,7 @@ mod tests {
         account_title_id: AccountTitleId,
     ) -> Result<GeneralLedger, GetBalancesError> {
         let year = FiscalYearId::new(year);
-        get_general_ledger(ledger, &alice(), &tenant("t-1"), year, account_title_id).await
+        get_general_ledger(ledger, &alice(), &tenant(TENANT_A), year, account_title_id).await
     }
 
     /// Each entry as its transaction number, debit, credit, and balance, and
@@ -185,8 +185,8 @@ mod tests {
 
         let outsider = get_general_ledger(
             &empty,
-            &member_of(&["t-2"]),
-            &tenant("t-1"),
+            &member_of(&[TENANT_B]),
+            &tenant(TENANT_A),
             FiscalYearId::new(2026),
             id_of("現金"),
         )
@@ -197,7 +197,7 @@ mod tests {
         assert_eq!(
             outsider,
             Err(GetBalancesError::NotAMember(NotAMemberError {
-                tenant_id: tenant("t-1")
+                tenant_id: tenant(TENANT_A)
             }))
         );
         assert!(empty.opened().is_empty());

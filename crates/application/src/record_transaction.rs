@@ -449,7 +449,7 @@ pub(crate) mod tests {
     use crate::create_partner::create_partner;
     use crate::create_tag::create_tag;
     use crate::fakes::InMemoryLedger;
-    use crate::fixtures::{account_title, chart, member_of, tenant};
+    use crate::fixtures::{TENANT_A, TENANT_B, account_title, chart, member_of, tenant};
     use crate::upload_supporting_document::tests::{add_document, document_id};
     use crate::upload_supporting_document::{FileInput, request_supporting_document_upload};
 
@@ -516,14 +516,14 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn alice() -> Principal {
-        member_of(&["t-1"])
+        member_of(&[TENANT_A])
     }
 
-    /// A ledger where tenant `t-1` has fiscal year 2026, open.
+    /// A ledger where tenant `TENANT_A` has fiscal year 2026, open.
     pub(crate) fn ledger() -> InMemoryLedger {
         let ledger = InMemoryLedger::default();
         let year = OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt);
-        ledger.put_fiscal_year(&tenant("t-1"), year.into());
+        ledger.put_fiscal_year(&tenant(TENANT_A), year.into());
         ledger
     }
 
@@ -539,16 +539,16 @@ pub(crate) mod tests {
         id: TransactionId,
         input: ContentInput,
     ) -> Result<NamedTransaction, WriteTransactionError> {
-        record_transaction(ledger, &alice(), &tenant("t-1"), id, input, at(1)).await
+        record_transaction(ledger, &alice(), &tenant(TENANT_A), id, input, at(1)).await
     }
 
     pub(crate) async fn stored(ledger: &InMemoryLedger, id: &TransactionId) -> Option<Transaction> {
-        let access = alice().require_member(&tenant("t-1")).unwrap();
+        let access = alice().require_member(&tenant(TENANT_A)).unwrap();
         let books = ledger.open(&access).await.unwrap();
         books.transaction(id).await.unwrap()
     }
 
-    /// Adds expense account title 書籍代 to tenant `t-1` and returns its ID.
+    /// Adds expense account title 書籍代 to tenant `TENANT_A` and returns its ID.
     pub(crate) async fn add_books(ledger: &InMemoryLedger) -> AccountTitleId {
         let id = AccountTitleId::new(
             Category::Expense,
@@ -558,7 +558,7 @@ pub(crate) mod tests {
         add_account_title(
             ledger,
             &alice(),
-            &tenant("t-1"),
+            &tenant(TENANT_A),
             id.clone(),
             name,
             "otherExpenses",
@@ -572,7 +572,7 @@ pub(crate) mod tests {
     pub(crate) async fn add_partner(ledger: &InMemoryLedger, id: &str) -> PartnerId {
         let id = PartnerId::new(id).unwrap();
         let name = Name::new(format!("取引先{}", id.as_str())).unwrap();
-        create_partner(ledger, &alice(), &tenant("t-1"), id.clone(), name)
+        create_partner(ledger, &alice(), &tenant(TENANT_A), id.clone(), name)
             .await
             .unwrap();
         id
@@ -581,7 +581,7 @@ pub(crate) mod tests {
     pub(crate) async fn add_tag(ledger: &InMemoryLedger, id: &str) -> TagId {
         let id = TagId::new(id).unwrap();
         let name = Name::new(format!("タグ{}", id.as_str())).unwrap();
-        create_tag(ledger, &alice(), &tenant("t-1"), id.clone(), name)
+        create_tag(ledger, &alice(), &tenant(TENANT_A), id.clone(), name)
             .await
             .unwrap();
         id
@@ -625,7 +625,7 @@ pub(crate) mod tests {
         );
         assert_eq!(stored(&ledger, &transaction_id(1)).await, Some(expected));
         assert_eq!(
-            ledger.monthly_summary(&tenant("t-1"), Month::of(day(2026, 1, 1))),
+            ledger.monthly_summary(&tenant(TENANT_A), Month::of(day(2026, 1, 1))),
             BTreeMap::from([
                 (
                     id_of("消耗品費"),
@@ -738,11 +738,11 @@ pub(crate) mod tests {
     async fn refuses_an_account_title_partner_or_tag_the_tenant_lacks_or_deleted() {
         let ledger = ledger();
         let books = add_books(&ledger).await;
-        delete_account_title(&ledger, &alice(), &tenant("t-1"), books.clone())
+        delete_account_title(&ledger, &alice(), &tenant(TENANT_A), books.clone())
             .await
             .unwrap();
         let tag = add_tag(&ledger, "g-1").await;
-        delete_tag(&ledger, &alice(), &tenant("t-1"), tag.clone())
+        delete_tag(&ledger, &alice(), &tenant(TENANT_A), tag.clone())
             .await
             .unwrap();
         let with = |partners: &[&str], tags: &[TagId]| ContentInput {
@@ -794,7 +794,7 @@ pub(crate) mod tests {
         request_supporting_document_upload(
             &ledger,
             &alice(),
-            &tenant("t-1"),
+            &tenant(TENANT_A),
             pending.clone(),
             FileInput {
                 file_name: "invoice.pdf".to_owned(),
@@ -840,7 +840,7 @@ pub(crate) mod tests {
         let ledger = ledger();
         let closed = OpenFiscalYear::new(FiscalYearId::new(2027), ConsumptionTaxMethod::Exempt)
             .close(UserId::new("alice").unwrap(), at(0));
-        ledger.put_fiscal_year(&tenant("t-1"), closed.into());
+        ledger.put_fiscal_year(&tenant(TENANT_A), closed.into());
 
         let missing = record(&ledger, supplies(day(2025, 12, 31), 1_000)).await;
         let closed = record(&ledger, supplies(day(2027, 1, 1), 1_000)).await;
@@ -862,7 +862,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn returns_the_stored_transaction_when_its_recorder_retries_the_same_content() {
         let ledger = ledger();
-        let bob = Principal::new(UserId::new("bob").unwrap(), vec![tenant("t-1")]);
+        let bob = Principal::new(UserId::new("bob").unwrap(), vec![tenant(TENANT_A)]);
 
         let first = record(&ledger, supplies(day(2026, 1, 15), 1_000))
             .await
@@ -870,7 +870,7 @@ pub(crate) mod tests {
         let retry = record_transaction(
             &ledger,
             &alice(),
-            &tenant("t-1"),
+            &tenant(TENANT_A),
             transaction_id(1),
             supplies(day(2026, 1, 15), 1_000),
             at(2),
@@ -880,7 +880,7 @@ pub(crate) mod tests {
         let other_user = record_transaction(
             &ledger,
             &bob,
-            &tenant("t-1"),
+            &tenant(TENANT_A),
             transaction_id(1),
             supplies(day(2026, 1, 15), 1_000),
             at(2),
@@ -894,7 +894,7 @@ pub(crate) mod tests {
         assert_eq!(other_content, taken);
         assert_eq!(other_user, taken);
         assert_eq!(
-            ledger.monthly_summary(&tenant("t-1"), Month::of(day(2026, 1, 1)))[&id_of("現金")],
+            ledger.monthly_summary(&tenant(TENANT_A), Month::of(day(2026, 1, 1)))[&id_of("現金")],
             SideTotals {
                 debit: 0,
                 credit: 1_000
@@ -907,9 +907,9 @@ pub(crate) mod tests {
         let ledger = ledger();
         let partner = add_partner(&ledger, "p-1").await;
         let document = add_document(&ledger, "d-1").await;
-        let bob = member_of(&["t-2"]);
+        let bob = member_of(&[TENANT_B]);
         let year = OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt);
-        ledger.put_fiscal_year(&tenant("t-2"), year.into());
+        ledger.put_fiscal_year(&tenant(TENANT_B), year.into());
         record(&ledger, supplies(day(2026, 1, 15), 1_000))
             .await
             .unwrap();
@@ -917,7 +917,7 @@ pub(crate) mod tests {
         let own_id = record_transaction(
             &ledger,
             &bob,
-            &tenant("t-2"),
+            &tenant(TENANT_B),
             transaction_id(1),
             supplies(day(2026, 1, 15), 500),
             at(2),
@@ -926,7 +926,7 @@ pub(crate) mod tests {
         let others_partner = record_transaction(
             &ledger,
             &bob,
-            &tenant("t-2"),
+            &tenant(TENANT_B),
             transaction_id(2),
             ContentInput {
                 partners: BTreeSet::from([partner.clone()]),
@@ -939,7 +939,7 @@ pub(crate) mod tests {
         let others_document = record_transaction(
             &ledger,
             &bob,
-            &tenant("t-2"),
+            &tenant(TENANT_B),
             transaction_id(3),
             ContentInput {
                 supporting_documents: BTreeSet::from([document.clone()]),
@@ -962,11 +962,11 @@ pub(crate) mod tests {
         );
         let month = Month::of(day(2026, 1, 1));
         assert_eq!(
-            ledger.monthly_summary(&tenant("t-1"), month)[&id_of("現金")].credit,
+            ledger.monthly_summary(&tenant(TENANT_A), month)[&id_of("現金")].credit,
             1_000
         );
         assert_eq!(
-            ledger.monthly_summary(&tenant("t-2"), month)[&id_of("現金")].credit,
+            ledger.monthly_summary(&tenant(TENANT_B), month)[&id_of("現金")].credit,
             500
         );
     }
@@ -978,7 +978,7 @@ pub(crate) mod tests {
         let recorded = record_transaction(
             &ledger,
             &alice(),
-            &tenant("t-2"),
+            &tenant(TENANT_B),
             transaction_id(1),
             supplies(day(2026, 1, 15), 1),
             at(1),
@@ -988,7 +988,7 @@ pub(crate) mod tests {
         assert_eq!(
             recorded,
             Err(E::NotAMember(NotAMemberError {
-                tenant_id: tenant("t-2")
+                tenant_id: tenant(TENANT_B)
             }))
         );
         assert!(ledger.opened().is_empty());
@@ -1011,7 +1011,8 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
-        let deleted = delete_account_title(&ledger, &alice(), &tenant("t-1"), books.clone()).await;
+        let deleted =
+            delete_account_title(&ledger, &alice(), &tenant(TENANT_A), books.clone()).await;
 
         assert!(
             matches!(deleted, Err(ChangeAccountTitleError::InUse(_))),
@@ -1059,7 +1060,7 @@ pub(crate) mod tests {
             .into(),
             vec![year],
         );
-        let access = alice().require_member(&tenant("t-1")).unwrap();
+        let access = alice().require_member(&tenant(TENANT_A)).unwrap();
         let books = ledger.open(&access).await.unwrap();
 
         let unmoved = refusal(&books, &write, WriteError::Stale).await;
@@ -1080,7 +1081,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn names_the_closed_year_when_a_year_changed_during_the_write_and_else_a_conflict() {
         let ledger = ledger();
-        let access = alice().require_member(&tenant("t-1")).unwrap();
+        let access = alice().require_member(&tenant(TENANT_A)).unwrap();
         let books = ledger.open(&access).await.unwrap();
         let open = OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt);
         let write = change(
@@ -1095,7 +1096,7 @@ pub(crate) mod tests {
 
         let still_open = refusal(&books, &write, changed.clone()).await;
         ledger.put_fiscal_year(
-            &tenant("t-1"),
+            &tenant(TENANT_A),
             FiscalYear::from(open.close(UserId::new("bob").unwrap(), at(5))),
         );
         let now_closed = refusal(&books, &write, changed).await;

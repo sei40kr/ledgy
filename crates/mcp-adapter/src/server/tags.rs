@@ -172,7 +172,7 @@ mod tests {
     use application::fakes::InMemoryLedger;
     use domain::ids::TenantId;
 
-    use crate::testing::{INVALID_PARAMS, answer, call, error, refusal};
+    use crate::testing::{INVALID_PARAMS, TENANT_A, answer, call, error, refusal};
 
     use super::*;
 
@@ -180,14 +180,14 @@ mod tests {
         let response = call(
             ledger,
             "create_tag",
-            json!({ "tenantId": "t-1", "name": name }),
+            json!({ "tenantId": TENANT_A, "name": name }),
         )
         .await;
         answer(&response)
     }
 
     async fn listed(ledger: &InMemoryLedger) -> Value {
-        let response = call(ledger, "list_tags", json!({ "tenantId": "t-1" })).await;
+        let response = call(ledger, "list_tags", json!({ "tenantId": TENANT_A })).await;
         answer(&response)["tags"].clone()
     }
 
@@ -200,14 +200,14 @@ mod tests {
         let renamed = call(
             &ledger,
             "rename_tag",
-            json!({ "tenantId": "t-1", "tagId": id, "name": "出店" }),
+            json!({ "tenantId": TENANT_A, "tagId": id, "name": "出店" }),
         )
         .await;
         let after_rename = listed(&ledger).await;
         let deleted = call(
             &ledger,
             "delete_tag",
-            json!({ "tenantId": "t-1", "tagId": id }),
+            json!({ "tenantId": TENANT_A, "tagId": id }),
         )
         .await;
 
@@ -228,32 +228,32 @@ mod tests {
             .unwrap()
             .to_owned();
         ledger.reference_tag(
-            &TenantId::new("t-1").unwrap(),
+            &TenantId::new(TENANT_A).unwrap(),
             &TagId::new(id.clone()).unwrap(),
         );
 
         let taken = call(
             &ledger,
             "create_tag",
-            json!({ "tenantId": "t-1", "name": "出張" }),
+            json!({ "tenantId": TENANT_A, "name": "出張" }),
         )
         .await;
         let used = call(
             &ledger,
             "delete_tag",
-            json!({ "tenantId": "t-1", "tagId": id }),
+            json!({ "tenantId": TENANT_A, "tagId": id }),
         )
         .await;
         let unknown = call(
             &ledger,
             "delete_tag",
-            json!({ "tenantId": "t-1", "tagId": "nobody" }),
+            json!({ "tenantId": TENANT_A, "tagId": "nobody" }),
         )
         .await;
         let blank = call(
             &ledger,
             "delete_tag",
-            json!({ "tenantId": "t-1", "tagId": "" }),
+            json!({ "tenantId": TENANT_A, "tagId": "" }),
         )
         .await;
 

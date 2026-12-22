@@ -16,6 +16,10 @@ pub fn account_title(name: &str) -> AccountTitle {
         .unwrap()
 }
 
+/// Two tenants, each a UUID as a tenant ID must be.
+pub const TENANT_A: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+pub const TENANT_B: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+
 pub fn tenant(id: &str) -> TenantId {
     TenantId::new(id).unwrap()
 }

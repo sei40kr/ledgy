@@ -177,7 +177,7 @@ mod tests {
     use application::fakes::InMemoryLedger;
     use domain::ids::TenantId;
 
-    use crate::testing::{INVALID_PARAMS, answer, call, error, refusal};
+    use crate::testing::{INVALID_PARAMS, TENANT_A, answer, call, error, refusal};
 
     use super::*;
 
@@ -185,14 +185,14 @@ mod tests {
         let response = call(
             ledger,
             "create_partner",
-            json!({ "tenantId": "t-1", "name": name }),
+            json!({ "tenantId": TENANT_A, "name": name }),
         )
         .await;
         answer(&response)
     }
 
     async fn listed(ledger: &InMemoryLedger) -> Value {
-        let response = call(ledger, "list_partners", json!({ "tenantId": "t-1" })).await;
+        let response = call(ledger, "list_partners", json!({ "tenantId": TENANT_A })).await;
         answer(&response)["partners"].clone()
     }
 
@@ -205,14 +205,14 @@ mod tests {
         let renamed = call(
             &ledger,
             "rename_partner",
-            json!({ "tenantId": "t-1", "partnerId": id, "name": "山田商事" }),
+            json!({ "tenantId": TENANT_A, "partnerId": id, "name": "山田商事" }),
         )
         .await;
         let after_rename = listed(&ledger).await;
         let deleted = call(
             &ledger,
             "delete_partner",
-            json!({ "tenantId": "t-1", "partnerId": id }),
+            json!({ "tenantId": TENANT_A, "partnerId": id }),
         )
         .await;
 
@@ -233,32 +233,32 @@ mod tests {
             .unwrap()
             .to_owned();
         ledger.reference_partner(
-            &TenantId::new("t-1").unwrap(),
+            &TenantId::new(TENANT_A).unwrap(),
             &PartnerId::new(id.clone()).unwrap(),
         );
 
         let taken = call(
             &ledger,
             "create_partner",
-            json!({ "tenantId": "t-1", "name": "山田商店" }),
+            json!({ "tenantId": TENANT_A, "name": "山田商店" }),
         )
         .await;
         let used = call(
             &ledger,
             "delete_partner",
-            json!({ "tenantId": "t-1", "partnerId": id }),
+            json!({ "tenantId": TENANT_A, "partnerId": id }),
         )
         .await;
         let unknown = call(
             &ledger,
             "delete_partner",
-            json!({ "tenantId": "t-1", "partnerId": "nobody" }),
+            json!({ "tenantId": TENANT_A, "partnerId": "nobody" }),
         )
         .await;
         let blank = call(
             &ledger,
             "delete_partner",
-            json!({ "tenantId": "t-1", "partnerId": "" }),
+            json!({ "tenantId": TENANT_A, "partnerId": "" }),
         )
         .await;
 

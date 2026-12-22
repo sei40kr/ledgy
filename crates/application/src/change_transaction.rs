@@ -97,7 +97,7 @@ mod tests {
     use crate::change_account_title::delete_account_title;
     use crate::change_fiscal_year::FiscalYearNotFoundError;
     use crate::fakes::InMemoryLedger;
-    use crate::fixtures::{member_of, tenant};
+    use crate::fixtures::{TENANT_A, TENANT_B, member_of, tenant};
     use crate::principal::NotAMemberError;
     use crate::record_transaction::tests::{
         add_books, alice, at, day, id_of, input, journal, ledger, record, stored, supplies,
@@ -123,7 +123,7 @@ mod tests {
         update_transaction(
             ledger,
             &alice(),
-            &tenant("t-1"),
+            &tenant(TENANT_A),
             id,
             revision(base),
             input,
@@ -134,7 +134,15 @@ mod tests {
 
     async fn delete(ledger: &InMemoryLedger, base: u64) -> Result<NamedTransaction, E> {
         let id = transaction_id(1);
-        delete_transaction(ledger, &alice(), &tenant("t-1"), id, revision(base), at(3)).await
+        delete_transaction(
+            ledger,
+            &alice(),
+            &tenant(TENANT_A),
+            id,
+            revision(base),
+            at(3),
+        )
+        .await
     }
 
     fn month(month: u32) -> Month {
@@ -162,7 +170,7 @@ mod tests {
 
     /// Whether a live transaction references supporting document `id`.
     async fn in_use(ledger: &InMemoryLedger, id: &SupportingDocumentId) -> bool {
-        let access = alice().require_member(&tenant("t-1")).unwrap();
+        let access = alice().require_member(&tenant(TENANT_A)).unwrap();
         let books = ledger.open(&access).await.unwrap();
         books.supporting_document(id).await.unwrap().unwrap().in_use
     }
@@ -206,7 +214,7 @@ mod tests {
     fn close(ledger: &InMemoryLedger, year: i32) {
         let closed = OpenFiscalYear::new(FiscalYearId::new(year), ConsumptionTaxMethod::Exempt)
             .close(UserId::new("bob").unwrap(), at(0));
-        ledger.put_fiscal_year(&tenant("t-1"), closed.into());
+        ledger.put_fiscal_year(&tenant(TENANT_A), closed.into());
     }
 
     #[tokio::test]
@@ -232,9 +240,13 @@ mod tests {
             stored(&ledger, &transaction_id(1)).await,
             Some(updated.transaction)
         );
-        assert!(ledger.monthly_summary(&tenant("t-1"), month(1)).is_empty());
+        assert!(
+            ledger
+                .monthly_summary(&tenant(TENANT_A), month(1))
+                .is_empty()
+        );
         assert_eq!(
-            ledger.monthly_summary(&tenant("t-1"), month(2)),
+            ledger.monthly_summary(&tenant(TENANT_A), month(2)),
             totals(1_200)
         );
     }
@@ -257,7 +269,11 @@ mod tests {
             recorded.transaction.current().content
         );
         assert_eq!(deleted.current.recorded_by, UserId::new("alice").unwrap());
-        assert!(ledger.monthly_summary(&tenant("t-1"), month(1)).is_empty());
+        assert!(
+            ledger
+                .monthly_summary(&tenant(TENANT_A), month(1))
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -281,7 +297,7 @@ mod tests {
         assert_eq!(updated, stale);
         assert_eq!(deleted, stale);
         assert_eq!(
-            ledger.monthly_summary(&tenant("t-1"), month(1)),
+            ledger.monthly_summary(&tenant(TENANT_A), month(1)),
             totals(1_200)
         );
     }
@@ -340,7 +356,7 @@ mod tests {
         assert_eq!(within_closed, closed(2026));
         assert_eq!(deleted, closed(2026));
         assert_eq!(
-            ledger.monthly_summary(&tenant("t-1"), Month::of(day(2026, 12, 1))),
+            ledger.monthly_summary(&tenant(TENANT_A), Month::of(day(2026, 12, 1))),
             totals(1_000)
         );
     }
@@ -360,7 +376,7 @@ mod tests {
         update(&ledger, 2, with_books(1_300)).await.unwrap();
 
         delete(&ledger, 3).await.unwrap();
-        let freed = delete_account_title(&ledger, &alice(), &tenant("t-1"), books).await;
+        let freed = delete_account_title(&ledger, &alice(), &tenant(TENANT_A), books).await;
 
         assert!(freed.is_ok(), "{freed:?}");
     }
@@ -382,7 +398,7 @@ mod tests {
         update(&ledger, 1, supplies(day(2026, 1, 15), 1))
             .await
             .unwrap();
-        let freed = delete_account_title(&ledger, &alice(), &tenant("t-1"), books).await;
+        let freed = delete_account_title(&ledger, &alice(), &tenant(TENANT_A), books).await;
 
         assert!(freed.is_ok(), "{freed:?}");
     }
@@ -393,12 +409,12 @@ mod tests {
         record(&ledger, supplies(day(2026, 1, 15), 1_000))
             .await
             .unwrap();
-        let bob = member_of(&["t-2"]);
+        let bob = member_of(&[TENANT_B]);
 
         let deleted = delete_transaction(
             &ledger,
             &bob,
-            &tenant("t-2"),
+            &tenant(TENANT_B),
             transaction_id(1),
             revision(1),
             at(2),
@@ -421,7 +437,7 @@ mod tests {
         let deleted = delete_transaction(
             &ledger,
             &alice(),
-            &tenant("t-2"),
+            &tenant(TENANT_B),
             transaction_id(1),
             revision(1),
             at(2),
@@ -431,7 +447,7 @@ mod tests {
         assert_eq!(
             deleted,
             Err(E::NotAMember(NotAMemberError {
-                tenant_id: tenant("t-2")
+                tenant_id: tenant(TENANT_B)
             }))
         );
         assert!(ledger.opened().is_empty());

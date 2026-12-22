@@ -51,7 +51,7 @@ pub async fn create_fiscal_year<L: Ledger>(
 mod tests {
     use super::*;
     use crate::fakes::InMemoryLedger;
-    use crate::fixtures::{member_of, tenant};
+    use crate::fixtures::{TENANT_A, TENANT_B, member_of, tenant};
 
     fn stored(ledger: &InMemoryLedger, tenant_id: &str, year: i32) -> Option<OpenFiscalYear> {
         let year = ledger.fiscal_year(&tenant(tenant_id), FiscalYearId::new(year))?;
@@ -93,8 +93,8 @@ mod tests {
 
         let year = create(
             &ledger,
-            &member_of(&["t-1"]),
-            "t-1",
+            &member_of(&[TENANT_A]),
+            TENANT_A,
             2026,
             ConsumptionTaxMethod::Simplified,
         )
@@ -107,7 +107,7 @@ mod tests {
             ConsumptionTaxMethod::Simplified
         );
         assert!(year.closing_records().is_empty());
-        assert_eq!(stored(&ledger, "t-1", 2026), Some(year));
+        assert_eq!(stored(&ledger, TENANT_A, 2026), Some(year));
     }
 
     #[tokio::test]
@@ -116,8 +116,8 @@ mod tests {
 
         let result = create(
             &ledger,
-            &member_of(&["t-1"]),
-            "t-2",
+            &member_of(&[TENANT_A]),
+            TENANT_B,
             2026,
             ConsumptionTaxMethod::Exempt,
         )
@@ -126,21 +126,21 @@ mod tests {
         assert_eq!(
             result,
             Err(CreateFiscalYearError::NotAMember(NotAMemberError {
-                tenant_id: tenant("t-2")
+                tenant_id: tenant(TENANT_B)
             }))
         );
         assert!(ledger.opened().is_empty());
-        assert_eq!(stored(&ledger, "t-2", 2026), None);
+        assert_eq!(stored(&ledger, TENANT_B, 2026), None);
     }
 
     #[tokio::test]
     async fn refuses_a_year_the_tenant_already_has_and_keeps_the_stored_one() {
         let ledger = InMemoryLedger::default();
-        let principal = member_of(&["t-1"]);
+        let principal = member_of(&[TENANT_A]);
         let first = create(
             &ledger,
             &principal,
-            "t-1",
+            TENANT_A,
             2026,
             ConsumptionTaxMethod::Exempt,
         )
@@ -150,7 +150,7 @@ mod tests {
         let second = create(
             &ledger,
             &principal,
-            "t-1",
+            TENANT_A,
             2026,
             ConsumptionTaxMethod::General,
         )
@@ -162,17 +162,17 @@ mod tests {
                 id: FiscalYearId::new(2026)
             }))
         );
-        assert_eq!(stored(&ledger, "t-1", 2026), Some(first));
+        assert_eq!(stored(&ledger, TENANT_A, 2026), Some(first));
     }
 
     #[tokio::test]
     async fn another_tenants_year_with_the_same_id_does_not_block_creation() {
         let ledger = InMemoryLedger::default();
-        let principal = member_of(&["t-1", "t-2"]);
+        let principal = member_of(&[TENANT_A, TENANT_B]);
         create(
             &ledger,
             &principal,
-            "t-2",
+            TENANT_B,
             2026,
             ConsumptionTaxMethod::General,
         )
@@ -182,16 +182,16 @@ mod tests {
         let year = create(
             &ledger,
             &principal,
-            "t-1",
+            TENANT_A,
             2026,
             ConsumptionTaxMethod::Exempt,
         )
         .await
         .unwrap();
 
-        assert_eq!(stored(&ledger, "t-1", 2026), Some(year));
+        assert_eq!(stored(&ledger, TENANT_A, 2026), Some(year));
         assert_eq!(
-            stored(&ledger, "t-2", 2026).map(|y| y.consumption_tax_method()),
+            stored(&ledger, TENANT_B, 2026).map(|y| y.consumption_tax_method()),
             Some(ConsumptionTaxMethod::General)
         );
     }

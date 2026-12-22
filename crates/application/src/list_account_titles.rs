@@ -53,7 +53,7 @@ mod tests {
     use super::*;
     use crate::add_account_title::add_account_title;
     use crate::fakes::InMemoryLedger;
-    use crate::fixtures::{member_of, tenant};
+    use crate::fixtures::{TENANT_A, TENANT_B, member_of, tenant};
 
     async fn add(ledger: &InMemoryLedger, tenant_id: &str, category: Category, name: &str) {
         let suffix = AccountTitleIdSuffix::new(name).unwrap();
@@ -65,7 +65,7 @@ mod tests {
         };
         add_account_title(
             ledger,
-            &member_of(&["t-1", "t-2"]),
+            &member_of(&[TENANT_A, TENANT_B]),
             &tenant(tenant_id),
             AccountTitleId::new(category, suffix),
             Name::new(name).unwrap(),
@@ -79,12 +79,12 @@ mod tests {
     #[tokio::test]
     async fn lists_the_standard_chart_then_the_tenants_own_by_category_and_name() {
         let ledger = InMemoryLedger::default();
-        add(&ledger, "t-1", Category::Expense, "研修費").await;
-        add(&ledger, "t-1", Category::Asset, "預け金").await;
-        add(&ledger, "t-1", Category::Expense, "会費").await;
-        add(&ledger, "t-2", Category::Expense, "諸会費").await;
+        add(&ledger, TENANT_A, Category::Expense, "研修費").await;
+        add(&ledger, TENANT_A, Category::Asset, "預け金").await;
+        add(&ledger, TENANT_A, Category::Expense, "会費").await;
+        add(&ledger, TENANT_B, Category::Expense, "諸会費").await;
 
-        let chart = list_account_titles(&ledger, &member_of(&["t-1"]), &tenant("t-1"))
+        let chart = list_account_titles(&ledger, &member_of(&[TENANT_A]), &tenant(TENANT_A))
             .await
             .unwrap();
 
@@ -97,12 +97,12 @@ mod tests {
     async fn refuses_a_non_member_without_opening_the_ledger() {
         let ledger = InMemoryLedger::default();
 
-        let result = list_account_titles(&ledger, &member_of(&["t-1"]), &tenant("t-2")).await;
+        let result = list_account_titles(&ledger, &member_of(&[TENANT_A]), &tenant(TENANT_B)).await;
 
         assert_eq!(
             result,
             Err(ListAccountTitlesError::NotAMember(NotAMemberError {
-                tenant_id: tenant("t-2")
+                tenant_id: tenant(TENANT_B)
             }))
         );
         assert!(ledger.opened().is_empty());

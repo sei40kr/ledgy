@@ -63,7 +63,7 @@ mod tests {
     use crate::change_transaction::update_transaction;
     use crate::download_supporting_document::download_supporting_document;
     use crate::fakes::InMemoryLedger;
-    use crate::fixtures::{member_of, tenant};
+    use crate::fixtures::{TENANT_A, TENANT_B, member_of, tenant};
     use crate::list_supporting_documents::list_supporting_documents;
     use crate::record_transaction::ContentInput;
     use crate::record_transaction::tests::{
@@ -77,7 +77,7 @@ mod tests {
         ledger: &InMemoryLedger,
         id: &SupportingDocumentId,
     ) -> Result<DeletedSupportingDocument, E> {
-        delete_supporting_document(ledger, &alice(), &tenant("t-1"), id.clone()).await
+        delete_supporting_document(ledger, &alice(), &tenant(TENANT_A), id.clone()).await
     }
 
     fn evidenced(ids: &[&SupportingDocumentId]) -> ContentInput {
@@ -98,7 +98,7 @@ mod tests {
         update_transaction(
             &ledger,
             &alice(),
-            &tenant("t-1"),
+            &tenant(TENANT_A),
             transaction_id(1),
             base,
             evidenced(&[]),
@@ -125,10 +125,10 @@ mod tests {
                 id: id.clone()
             }))
         );
-        let listed = list_supporting_documents(&ledger, &alice(), &tenant("t-1")).await;
+        let listed = list_supporting_documents(&ledger, &alice(), &tenant(TENANT_A)).await;
         assert_eq!(listed, Ok(vec![]));
         let download =
-            download_supporting_document(&ledger, &alice(), &tenant("t-1"), id.clone(), at(3))
+            download_supporting_document(&ledger, &alice(), &tenant(TENANT_A), id.clone(), at(3))
                 .await;
         assert!(download.is_ok(), "{download:?}");
         let named = record(&ledger, evidenced(&[&id])).await;
@@ -139,11 +139,11 @@ mod tests {
     async fn refuses_a_document_the_tenant_lacks_as_not_found() {
         let ledger = ledger();
         add_document(&ledger, "d-1").await;
-        let bob = member_of(&["t-2"]);
+        let bob = member_of(&[TENANT_B]);
 
         let unknown = delete(&ledger, &document_id("d-9")).await;
         let others =
-            delete_supporting_document(&ledger, &bob, &tenant("t-2"), document_id("d-1")).await;
+            delete_supporting_document(&ledger, &bob, &tenant(TENANT_B), document_id("d-1")).await;
 
         assert_eq!(
             unknown,
@@ -157,7 +157,7 @@ mod tests {
                 id: document_id("d-1")
             }))
         );
-        let listed = list_supporting_documents(&ledger, &alice(), &tenant("t-1")).await;
+        let listed = list_supporting_documents(&ledger, &alice(), &tenant(TENANT_A)).await;
         assert_eq!(listed.map(|documents| documents.len()), Ok(1));
     }
 
@@ -166,12 +166,13 @@ mod tests {
         let ledger = InMemoryLedger::default();
 
         let deleted =
-            delete_supporting_document(&ledger, &alice(), &tenant("t-2"), document_id("d-1")).await;
+            delete_supporting_document(&ledger, &alice(), &tenant(TENANT_B), document_id("d-1"))
+                .await;
 
         assert_eq!(
             deleted,
             Err(E::NotAMember(NotAMemberError {
-                tenant_id: tenant("t-2")
+                tenant_id: tenant(TENANT_B)
             }))
         );
         assert!(ledger.opened().is_empty());

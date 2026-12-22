@@ -636,7 +636,9 @@ mod tests {
     use domain::transaction::reference_changes;
 
     use super::*;
-    use crate::tests::{Transactions, books, canceled, committed, expense_u, key, transact};
+    use crate::tests::{
+        TENANT_A, Transactions, books, canceled, committed, expense_u, key, transact,
+    };
 
     fn transaction_id(n: u8) -> TransactionId {
         TransactionId::new(format!("00000000-0000-4000-8000-0000000000{n:02x}")).unwrap()
@@ -1147,7 +1149,7 @@ mod tests {
                         == Some("contains(account_title_ids, :account_title_ids) AND contains(partner_ids, :partner_ids)")
                     && req.expression_attribute_values()
                         == Some(&Item::from([
-                            (":tenant_id".to_owned(), s("t-1")),
+                            (":tenant_id".to_owned(), s(TENANT_A)),
                             (":from".to_owned(), s("2026-01-01")),
                             (":through".to_owned(), s("2026-01-31$")),
                             (":account_title_ids".to_owned(), s("expense_u")),
@@ -1155,7 +1157,7 @@ mod tests {
                         ]))
                     && req.exclusive_start_key()
                         == Some(&Item::from([
-                            ("tenant_id".to_owned(), s("t-1")),
+                            ("tenant_id".to_owned(), s(TENANT_A)),
                             ("sk".to_owned(), s("TX#00000000-0000-4000-8000-000000000001")),
                             (
                                 "live_date_id".to_owned(),
@@ -1268,7 +1270,7 @@ mod tests {
                     == Some("tenant_id = :tenant_id AND begins_with(sk, :prefix)")
                     && req.expression_attribute_values()
                         == Some(&Item::from([
-                            (":tenant_id".to_owned(), s("t-1")),
+                            (":tenant_id".to_owned(), s(TENANT_A)),
                             (":prefix".to_owned(), s("MS#")),
                         ]))
                     && req.consistent_read() == Some(true)

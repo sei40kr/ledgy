@@ -111,6 +111,7 @@ fn closing_record(item: &Item, record: &Item) -> Result<ClosingRecord, StorageEr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::TENANT_A;
 
     fn at(seconds: i64, nanos: u32) -> DateTime<Utc> {
         DateTime::from_timestamp(seconds, nanos).unwrap()
@@ -139,9 +140,9 @@ mod tests {
             .reopen(user("u-2"), at(1_798_761_601, 250_000_000));
 
         assert_eq!(
-            item(&TenantId::new("t-1").unwrap(), &year.into()),
+            item(&TenantId::new(TENANT_A).unwrap(), &year.into()),
             Item::from([
-                ("tenant_id".to_owned(), s("t-1")),
+                ("tenant_id".to_owned(), s(TENANT_A)),
                 ("sk".to_owned(), s("FY#2026")),
                 ("consumption_tax_method".to_owned(), s("general")),
                 (
@@ -157,7 +158,7 @@ mod tests {
 
     #[test]
     fn reads_back_every_year_it_writes() {
-        let tenant_id = TenantId::new("t-1").unwrap();
+        let tenant_id = TenantId::new(TENANT_A).unwrap();
         let open = open(ConsumptionTaxMethod::TwoTenthsSpecial);
         let closed = open.clone().close(user("u-1"), at(1, 123_456_789));
         let reopened = closed.clone().reopen(user("u-1"), at(2, 0));
@@ -170,7 +171,7 @@ mod tests {
     #[test]
     fn refuses_closing_records_that_do_not_alternate() {
         let mut item = item(
-            &TenantId::new("t-1").unwrap(),
+            &TenantId::new(TENANT_A).unwrap(),
             &open(ConsumptionTaxMethod::Exempt).into(),
         );
         item.insert(

@@ -93,7 +93,7 @@ mod tests {
     use super::*;
     use crate::change_transaction::delete_transaction;
     use crate::fakes::InMemoryLedger;
-    use crate::fixtures::{member_of, tenant};
+    use crate::fixtures::{TENANT_A, TENANT_B, member_of, tenant};
     use crate::record_transaction::tests::{
         add_partner, alice, at, day, id_of, ledger, record_as, supplies, transaction_id,
     };
@@ -111,7 +111,7 @@ mod tests {
     }
 
     async fn list(ledger: &InMemoryLedger, filter: TransactionFilter) -> Vec<(NaiveDate, u8)> {
-        let list = list_transactions(ledger, &alice(), &tenant("t-1"), filter)
+        let list = list_transactions(ledger, &alice(), &tenant(TENANT_A), filter)
             .await
             .unwrap();
         list.transactions
@@ -142,7 +142,7 @@ mod tests {
         delete_transaction(
             &ledger,
             &alice(),
-            &tenant("t-1"),
+            &tenant(TENANT_A),
             transaction_id(4),
             base,
             at(2),
@@ -186,7 +186,7 @@ mod tests {
             ..every()
         };
 
-        let first = list_transactions(&ledger, &alice(), &tenant("t-1"), two.clone())
+        let first = list_transactions(&ledger, &alice(), &tenant(TENANT_A), two.clone())
             .await
             .unwrap();
         let second = list(
@@ -249,17 +249,17 @@ mod tests {
     async fn lists_nothing_of_another_tenant_and_refuses_a_non_member() {
         let ledger = books().await;
 
-        let other = list_transactions(&ledger, &member_of(&["t-2"]), &tenant("t-2"), every())
+        let other = list_transactions(&ledger, &member_of(&[TENANT_B]), &tenant(TENANT_B), every())
             .await
             .unwrap();
         let outsider =
-            list_transactions(&ledger, &member_of(&["t-2"]), &tenant("t-1"), every()).await;
+            list_transactions(&ledger, &member_of(&[TENANT_B]), &tenant(TENANT_A), every()).await;
 
         assert!(other.transactions.is_empty());
         assert_eq!(
             outsider,
             Err(ListTransactionsError::NotAMember(NotAMemberError {
-                tenant_id: tenant("t-1")
+                tenant_id: tenant(TENANT_A)
             }))
         );
     }

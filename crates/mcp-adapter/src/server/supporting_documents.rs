@@ -288,13 +288,13 @@ pub(super) mod tests {
     use domain::fiscal_year::{ConsumptionTaxMethod, OpenFiscalYear};
     use domain::ids::{FiscalYearId, TenantId};
 
-    use crate::testing::{answer, call, refusal};
+    use crate::testing::{TENANT_A, TENANT_B, answer, call, refusal};
 
     use super::*;
 
     fn upload(content_type: &str, size: u64) -> Value {
         json!({
-            "tenantId": "t-1",
+            "tenantId": TENANT_A,
             "fileName": " 領収書.pdf ",
             "contentType": content_type,
             "size": size,
@@ -302,7 +302,7 @@ pub(super) mod tests {
     }
 
     fn key(id: &str) -> Value {
-        json!({ "tenantId": "t-1", "supportingDocumentId": id })
+        json!({ "tenantId": TENANT_A, "supportingDocumentId": id })
     }
 
     /// Requests the upload of a 1,000-byte PDF and stores the file as the
@@ -319,7 +319,7 @@ pub(super) mod tests {
             .unwrap()
             .to_owned();
         ledger.store_file(
-            &TenantId::new("t-1").unwrap(),
+            &TenantId::new(TENANT_A).unwrap(),
             &SupportingDocumentId::new(id.as_str()).unwrap(),
             StoredFile {
                 size: 1_000,
@@ -345,7 +345,7 @@ pub(super) mod tests {
         assert!(uuid::Uuid::parse_str(id).is_ok(), "{id}");
         assert_eq!(
             requested["uploadUrl"],
-            json!(format!("https://files.example/t-1/{id}"))
+            json!(format!("https://files.example/{TENANT_A}/{id}"))
         );
         assert_eq!(requested["method"], json!("PUT"));
         assert_eq!(
@@ -393,7 +393,7 @@ pub(super) mod tests {
         let listed = call(
             &ledger,
             "list_supporting_documents",
-            json!({ "tenantId": "t-1" }),
+            json!({ "tenantId": TENANT_A }),
         )
         .await;
 
@@ -446,13 +446,13 @@ pub(super) mod tests {
         let listed = call(
             &ledger,
             "list_supporting_documents",
-            json!({ "tenantId": "t-2" }),
+            json!({ "tenantId": TENANT_B }),
         )
         .await;
 
         assert_eq!(
             refusal(&listed),
-            "テナント「t-2」のメンバーではありません。"
+            format!("テナント「{TENANT_B}」のメンバーではありません。")
         );
     }
 
@@ -467,7 +467,7 @@ pub(super) mod tests {
 
         assert_eq!(
             answer(&registered)["downloadUrl"],
-            json!(format!("https://files.example/t-1/{id}"))
+            json!(format!("https://files.example/{TENANT_A}/{id}"))
         );
         assert_eq!(refusal(&unknown), "証憑「d-9」はありません。");
     }
@@ -476,7 +476,7 @@ pub(super) mod tests {
     async fn refuses_to_delete_a_referenced_document_and_deletes_it_once_unreferenced() {
         let ledger = InMemoryLedger::default();
         ledger.put_fiscal_year(
-            &TenantId::new("t-1").unwrap(),
+            &TenantId::new(TENANT_A).unwrap(),
             OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt).into(),
         );
         let id = uploaded(&ledger).await;
@@ -484,7 +484,7 @@ pub(super) mod tests {
         let transaction = "0192f5c4-8a3e-7b21-9c4d-5e6f7a8b9c0d";
         let content = |documents: Value| {
             json!({
-                "tenantId": "t-1",
+                "tenantId": TENANT_A,
                 "transactionId": transaction,
                 "date": "2026-01-15",
                 "lines": [{

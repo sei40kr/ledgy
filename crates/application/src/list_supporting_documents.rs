@@ -29,18 +29,19 @@ pub async fn list_supporting_documents<L: Ledger>(
 mod tests {
     use super::*;
     use crate::fakes::InMemoryLedger;
-    use crate::fixtures::{member_of, tenant};
+    use crate::fixtures::{TENANT_A, TENANT_B, member_of, tenant};
 
     #[tokio::test]
     async fn refuses_a_non_member_without_opening_the_ledger() {
         let ledger = InMemoryLedger::default();
 
-        let listed = list_supporting_documents(&ledger, &member_of(&["t-1"]), &tenant("t-2")).await;
+        let listed =
+            list_supporting_documents(&ledger, &member_of(&[TENANT_A]), &tenant(TENANT_B)).await;
 
         assert_eq!(
             listed,
             Err(ListSupportingDocumentsError::NotAMember(NotAMemberError {
-                tenant_id: tenant("t-2")
+                tenant_id: tenant(TENANT_B)
             }))
         );
         assert!(ledger.opened().is_empty());

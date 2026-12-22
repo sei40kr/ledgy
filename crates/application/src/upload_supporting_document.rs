@@ -171,7 +171,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::fakes::InMemoryLedger;
-    use crate::fixtures::{member_of, tenant};
+    use crate::fixtures::{TENANT_A, TENANT_B, member_of, tenant};
     use crate::list_supporting_documents::list_supporting_documents;
     use crate::record_transaction::tests::at;
 
@@ -180,7 +180,7 @@ pub(crate) mod tests {
     }
 
     fn alice() -> Principal {
-        member_of(&["t-1"])
+        member_of(&[TENANT_A])
     }
 
     async fn request(
@@ -192,7 +192,7 @@ pub(crate) mod tests {
         request_supporting_document_upload(
             ledger,
             &alice(),
-            &tenant("t-1"),
+            &tenant(TENANT_A),
             document_id(id),
             pdf_file(file_name, size),
             at(1),
@@ -220,14 +220,14 @@ pub(crate) mod tests {
         principal: &Principal,
         id: &str,
     ) -> Result<LiveSupportingDocument, RegisterSupportingDocumentError> {
-        register_supporting_document(ledger, principal, &tenant("t-1"), document_id(id)).await
+        register_supporting_document(ledger, principal, &tenant(TENANT_A), document_id(id)).await
     }
 
     /// Uploads and registers a 1,000-byte PDF as supporting document `id` of
-    /// tenant `t-1`.
+    /// tenant `TENANT_A`.
     pub(crate) async fn add_document(ledger: &InMemoryLedger, id: &str) -> SupportingDocumentId {
         request(ledger, id, "receipt.pdf", 1_000).await.unwrap();
-        ledger.store_file(&tenant("t-1"), &document_id(id), pdf(1_000));
+        ledger.store_file(&tenant(TENANT_A), &document_id(id), pdf(1_000));
         register(ledger, &alice(), id).await.unwrap();
         document_id(id)
     }
@@ -237,7 +237,7 @@ pub(crate) mod tests {
         let ledger = InMemoryLedger::default();
 
         let upload = request(&ledger, "d-1", "receipt.pdf", 1_000).await.unwrap();
-        ledger.store_file(&tenant("t-1"), &document_id("d-1"), pdf(1_000));
+        ledger.store_file(&tenant(TENANT_A), &document_id("d-1"), pdf(1_000));
         let registered = register(&ledger, &alice(), "d-1").await;
 
         let expected = LiveSupportingDocument::new(
@@ -250,9 +250,12 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(upload.document, expected);
-        assert_eq!(upload.request.url, "https://files.example/t-1/d-1");
+        assert_eq!(
+            upload.request.url,
+            format!("https://files.example/{TENANT_A}/d-1")
+        );
         assert_eq!(registered, Ok(expected.clone()));
-        let listed = list_supporting_documents(&ledger, &alice(), &tenant("t-1")).await;
+        let listed = list_supporting_documents(&ledger, &alice(), &tenant(TENANT_A)).await;
         assert_eq!(listed, Ok(vec![expected]));
     }
 
@@ -304,9 +307,9 @@ pub(crate) mod tests {
             size: 1_000,
             media_type: Some("image/png".to_owned()),
         };
-        ledger.store_file(&tenant("t-1"), &document_id("d-1"), png.clone());
+        ledger.store_file(&tenant(TENANT_A), &document_id("d-1"), png.clone());
         let other_type = register(&ledger, &alice(), "d-1").await;
-        ledger.store_file(&tenant("t-1"), &document_id("d-1"), pdf(999));
+        ledger.store_file(&tenant(TENANT_A), &document_id("d-1"), pdf(999));
         let other_size = register(&ledger, &alice(), "d-1").await;
 
         assert_eq!(
@@ -329,14 +332,14 @@ pub(crate) mod tests {
         };
         assert_eq!(other_type, mismatch(png));
         assert_eq!(other_size, mismatch(pdf(999)));
-        let listed = list_supporting_documents(&ledger, &alice(), &tenant("t-1")).await;
+        let listed = list_supporting_documents(&ledger, &alice(), &tenant(TENANT_A)).await;
         assert_eq!(listed, Ok(vec![]));
     }
 
     #[tokio::test]
     async fn returns_the_document_to_its_uploader_retrying_and_refuses_anyone_else() {
         let ledger = InMemoryLedger::default();
-        let bob = Principal::new(UserId::new("bob").unwrap(), vec![tenant("t-1")]);
+        let bob = Principal::new(UserId::new("bob").unwrap(), vec![tenant(TENANT_A)]);
         add_document(&ledger, "d-1").await;
 
         let retry = register(&ledger, &alice(), "d-1").await;
@@ -354,19 +357,20 @@ pub(crate) mod tests {
                 }
             ))
         );
-        let listed = list_supporting_documents(&ledger, &alice(), &tenant("t-1")).await;
+        let listed = list_supporting_documents(&ledger, &alice(), &tenant(TENANT_A)).await;
         assert_eq!(listed.map(|documents| documents.len()), Ok(1));
     }
 
     #[tokio::test]
     async fn keeps_each_tenants_uploads_apart() {
         let ledger = InMemoryLedger::default();
-        let bob = member_of(&["t-2"]);
+        let bob = member_of(&[TENANT_B]);
         request(&ledger, "d-1", "receipt.pdf", 1_000).await.unwrap();
-        ledger.store_file(&tenant("t-1"), &document_id("d-1"), pdf(1_000));
+        ledger.store_file(&tenant(TENANT_A), &document_id("d-1"), pdf(1_000));
 
         let registered =
-            register_supporting_document(&ledger, &bob, &tenant("t-2"), document_id("d-1")).await;
+            register_supporting_document(&ledger, &bob, &tenant(TENANT_B), document_id("d-1"))
+                .await;
 
         assert_eq!(
             registered,
@@ -382,20 +386,20 @@ pub(crate) mod tests {
     async fn refuses_a_non_member_without_opening_the_ledger() {
         let ledger = InMemoryLedger::default();
         let not_a_member = NotAMemberError {
-            tenant_id: tenant("t-2"),
+            tenant_id: tenant(TENANT_B),
         };
 
         let requested = request_supporting_document_upload(
             &ledger,
             &alice(),
-            &tenant("t-2"),
+            &tenant(TENANT_B),
             document_id("d-1"),
             pdf_file("receipt.pdf", 1),
             at(1),
         )
         .await;
         let registered =
-            register_supporting_document(&ledger, &alice(), &tenant("t-2"), document_id("d-1"))
+            register_supporting_document(&ledger, &alice(), &tenant(TENANT_B), document_id("d-1"))
                 .await;
 
         assert_eq!(

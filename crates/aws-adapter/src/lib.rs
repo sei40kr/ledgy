@@ -514,6 +514,10 @@ mod tests {
 
     use super::*;
 
+    /// Two tenants, each a UUID as a tenant ID must be.
+    pub(crate) const TENANT_A: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    pub(crate) const TENANT_B: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+
     const ROLE_ARN: &str = "arn:aws:iam::123456789012:role/ledgy-dev-tenant";
 
     fn year(year: i32, method: ConsumptionTaxMethod) -> OpenFiscalYear {
@@ -640,18 +644,18 @@ mod tests {
     #[tokio::test]
     async fn writes_a_year_once_with_the_tenant_roles_credentials() {
         let tokens = SessionTokens::default();
-        let exists = put_into("t-1").then_error(|| {
+        let exists = put_into(TENANT_A).then_error(|| {
             PutItemError::ConditionalCheckFailedException(
                 ConditionalCheckFailedException::builder().build(),
             )
         });
         let ledger = ledger(
-            &[&assume_tenant_role("t-1", "t-1-session")],
-            &[&put_into("t-1").then_output(written), &exists],
+            &[&assume_tenant_role(TENANT_A, "tenant-a-session")],
+            &[&put_into(TENANT_A).then_output(written), &exists],
             &[],
             &tokens,
         );
-        let books = ledger.open(&access("t-1")).await.unwrap();
+        let books = ledger.open(&access(TENANT_A)).await.unwrap();
         let year = year(2026, ConsumptionTaxMethod::Exempt);
 
         assert_eq!(books.create_fiscal_year(&year).await, Ok(()));
@@ -659,7 +663,10 @@ mod tests {
             books.create_fiscal_year(&year).await,
             Err(CreateError::Exists)
         );
-        assert_eq!(*tokens.0.lock().unwrap(), ["t-1-session", "t-1-session"]);
+        assert_eq!(
+            *tokens.0.lock().unwrap(),
+            ["tenant-a-session", "tenant-a-session"]
+        );
     }
 
     #[tokio::test]
@@ -667,24 +674,27 @@ mod tests {
         let tokens = SessionTokens::default();
         let ledger = ledger(
             &[
-                &assume_tenant_role("t-1", "t-1-session"),
-                &assume_tenant_role("t-2", "t-2-session"),
+                &assume_tenant_role(TENANT_A, "tenant-a-session"),
+                &assume_tenant_role(TENANT_B, "tenant-b-session"),
             ],
             &[
-                &put_into("t-1").then_output(written),
-                &put_into("t-2").then_output(written),
+                &put_into(TENANT_A).then_output(written),
+                &put_into(TENANT_B).then_output(written),
             ],
             &[],
             &tokens,
         );
         let year = year(2026, ConsumptionTaxMethod::Exempt);
 
-        for tenant_id in ["t-1", "t-2"] {
+        for tenant_id in [TENANT_A, TENANT_B] {
             let books = ledger.open(&access(tenant_id)).await.unwrap();
             assert_eq!(books.create_fiscal_year(&year).await, Ok(()));
         }
 
-        assert_eq!(*tokens.0.lock().unwrap(), ["t-1-session", "t-2-session"]);
+        assert_eq!(
+            *tokens.0.lock().unwrap(),
+            ["tenant-a-session", "tenant-b-session"]
+        );
     }
 
     #[tokio::test]
@@ -698,7 +708,7 @@ mod tests {
             )
         });
         let ledger_denied = ledger(&[&denied], &[], &[], &SessionTokens::default());
-        let Err(error) = ledger_denied.open(&access("t-1")).await else {
+        let Err(error) = ledger_denied.open(&access(TENANT_A)).await else {
             panic!("AssumeRole was denied, so opening must fail");
         };
         assert!(
@@ -717,12 +727,12 @@ mod tests {
             )
         });
         let ledger = ledger(
-            &[&assume_tenant_role("t-1", "t-1-session")],
+            &[&assume_tenant_role(TENANT_A, "tenant-a-session")],
             &[&missing],
             &[],
             &SessionTokens::default(),
         );
-        let books = ledger.open(&access("t-1")).await.unwrap();
+        let books = ledger.open(&access(TENANT_A)).await.unwrap();
         match books
             .create_fiscal_year(&year(2026, ConsumptionTaxMethod::Exempt))
             .await
@@ -740,19 +750,19 @@ mod tests {
         books_and_files(dynamodb, &[]).await
     }
 
-    /// Tenant `t-1`'s books, whose S3 calls answer `s3`.
+    /// Tenant `TENANT_A`'s books, whose S3 calls answer `s3`.
     pub(crate) async fn books_and_files(dynamodb: &[&Rule], s3: &[&Rule]) -> DynamoDbBooks {
         let ledger = ledger(
-            &[&assume_tenant_role("t-1", "t-1-session")],
+            &[&assume_tenant_role(TENANT_A, "tenant-a-session")],
             dynamodb,
             s3,
             &SessionTokens::default(),
         );
-        ledger.open(&access("t-1")).await.unwrap()
+        ledger.open(&access(TENANT_A)).await.unwrap()
     }
 
     fn fiscal_year_item(year: &FiscalYear) -> Item {
-        fiscal_years::item(&TenantId::new("t-1").unwrap(), year)
+        fiscal_years::item(&TenantId::new(TENANT_A).unwrap(), year)
     }
 
     #[tokio::test]
@@ -764,7 +774,7 @@ mod tests {
                 req.consistent_read() == Some(true)
                     && req.key()
                         == Some(&Item::from([
-                            ("tenant_id".to_owned(), s("t-1")),
+                            ("tenant_id".to_owned(), s(TENANT_A)),
                             ("sk".to_owned(), s(sk)),
                         ]))
             })
@@ -795,7 +805,7 @@ mod tests {
         let first_page = items[..2].to_vec();
         let last_page = items[2..].to_vec();
         let last_key = Item::from([
-            ("tenant_id".to_owned(), s("t-1")),
+            ("tenant_id".to_owned(), s(TENANT_A)),
             ("sk".to_owned(), s("FY#2025")),
         ]);
         let page_key = last_key.clone();
@@ -805,7 +815,7 @@ mod tests {
                     == Some("tenant_id = :tenant_id AND begins_with(sk, :prefix)")
                     && req.expression_attribute_values()
                         == Some(&Item::from([
-                            (":tenant_id".to_owned(), s("t-1")),
+                            (":tenant_id".to_owned(), s(TENANT_A)),
                             (":prefix".to_owned(), s("FY#")),
                         ]))
                     && req.exclusive_start_key() == start.as_ref()
@@ -921,7 +931,10 @@ mod tests {
     }
 
     pub(crate) fn key(sk: &str) -> Item {
-        Item::from([("tenant_id".to_owned(), s("t-1")), ("sk".to_owned(), s(sk))])
+        Item::from([
+            ("tenant_id".to_owned(), s(TENANT_A)),
+            ("sk".to_owned(), s(sk)),
+        ])
     }
 
     fn values(pairs: &[(&str, AttributeValue)]) -> Item {

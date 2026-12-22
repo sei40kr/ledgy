@@ -49,7 +49,7 @@ pub async fn create_partner<L: Ledger>(
 mod tests {
     use super::*;
     use crate::fakes::InMemoryLedger;
-    use crate::fixtures::{member_of, tenant};
+    use crate::fixtures::{TENANT_A, TENANT_B, member_of, tenant};
     use crate::list_partners::list_partners;
 
     fn partner(id: &str, name: &str) -> Partner {
@@ -68,7 +68,7 @@ mod tests {
         let partner = partner(id, name);
         create_partner(
             ledger,
-            &member_of(&["t-1", "t-2"]),
+            &member_of(&[TENANT_A, TENANT_B]),
             &tenant(tenant_id),
             partner.id,
             partner.name,
@@ -80,9 +80,9 @@ mod tests {
     async fn creates_partners_whose_names_differ_within_a_tenant() {
         let ledger = InMemoryLedger::default();
 
-        let created = create(&ledger, "t-1", "p-1", "山田商店").await;
-        let other_tenant = create(&ledger, "t-2", "p-2", "山田商店").await;
-        let taken = create(&ledger, "t-1", "p-3", "山田商店").await;
+        let created = create(&ledger, TENANT_A, "p-1", "山田商店").await;
+        let other_tenant = create(&ledger, TENANT_B, "p-2", "山田商店").await;
+        let taken = create(&ledger, TENANT_A, "p-3", "山田商店").await;
 
         assert_eq!(created, Ok(partner("p-1", "山田商店")));
         assert_eq!(other_tenant, Ok(partner("p-2", "山田商店")));
@@ -92,7 +92,7 @@ mod tests {
                 name: Name::new("山田商店").unwrap()
             }))
         );
-        let listed = list_partners(&ledger, &member_of(&["t-1"]), &tenant("t-1")).await;
+        let listed = list_partners(&ledger, &member_of(&[TENANT_A]), &tenant(TENANT_A)).await;
         assert_eq!(listed, Ok(vec![partner("p-1", "山田商店")]));
     }
 
@@ -102,8 +102,8 @@ mod tests {
 
         let result = create_partner(
             &ledger,
-            &member_of(&["t-1"]),
-            &tenant("t-2"),
+            &member_of(&[TENANT_A]),
+            &tenant(TENANT_B),
             PartnerId::new("p-1").unwrap(),
             Name::new("山田商店").unwrap(),
         )
@@ -112,7 +112,7 @@ mod tests {
         assert_eq!(
             result,
             Err(CreatePartnerError::NotAMember(NotAMemberError {
-                tenant_id: tenant("t-2")
+                tenant_id: tenant(TENANT_B)
             }))
         );
         assert!(ledger.opened().is_empty());

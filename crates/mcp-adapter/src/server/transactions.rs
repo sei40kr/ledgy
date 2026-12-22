@@ -565,24 +565,24 @@ mod tests {
     use domain::ids::{FiscalYearId, TenantId};
 
     use crate::server::supporting_documents::tests::uploaded;
-    use crate::testing::{INVALID_PARAMS, answer, call, error, refusal};
+    use crate::testing::{INVALID_PARAMS, TENANT_A, TENANT_B, answer, call, error, refusal};
 
     use super::*;
 
     const ID: &str = "0192f5c4-8a3e-7b21-9c4d-5e6f7a8b9c0d";
 
-    /// A ledger where tenant `t-1` has fiscal year 2026, open.
+    /// A ledger where tenant `TENANT_A` has fiscal year 2026, open.
     fn ledger() -> InMemoryLedger {
         let ledger = InMemoryLedger::default();
         let year = OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt);
-        ledger.put_fiscal_year(&TenantId::new("t-1").unwrap(), year.into());
+        ledger.put_fiscal_year(&TenantId::new(TENANT_A).unwrap(), year.into());
         ledger
     }
 
     /// 消耗品費 against 現金, `amount` yen on 2026-01-15.
     fn supplies(amount: i64) -> Value {
         json!({
-            "tenantId": "t-1",
+            "tenantId": TENANT_A,
             "transactionId": ID,
             "date": "2026-01-15",
             "lines": [{
@@ -599,7 +599,7 @@ mod tests {
         let partner = call(
             &ledger,
             "create_partner",
-            json!({ "tenantId": "t-1", "name": "山田商店" }),
+            json!({ "tenantId": TENANT_A, "name": "山田商店" }),
         )
         .await;
         let partner_id = answer(&partner)["id"].as_str().unwrap().to_owned();
@@ -676,7 +676,7 @@ mod tests {
         let deleted = call(
             &ledger,
             "delete_transaction",
-            json!({ "tenantId": "t-1", "transactionId": ID, "baseRevision": 2 }),
+            json!({ "tenantId": TENANT_A, "transactionId": ID, "baseRevision": 2 }),
         )
         .await;
 
@@ -696,7 +696,7 @@ mod tests {
     async fn names_the_supporting_documents_a_transaction_references() {
         let ledger = ledger();
         let document = uploaded(&ledger).await;
-        let key = json!({ "tenantId": "t-1", "supportingDocumentId": document });
+        let key = json!({ "tenantId": TENANT_A, "supportingDocumentId": document });
         call(&ledger, "register_supporting_document", key).await;
         let mut arguments = supplies(1_000);
         arguments["supportingDocumentIds"] = json!([document]);
@@ -722,7 +722,7 @@ mod tests {
         stale["baseRevision"] = json!(1);
         call(&ledger, "update_transaction", stale.clone()).await;
         let delete =
-            |base: u64| json!({ "tenantId": "t-1", "transactionId": ID, "baseRevision": base });
+            |base: u64| json!({ "tenantId": TENANT_A, "transactionId": ID, "baseRevision": base });
 
         let stale = call(&ledger, "update_transaction", stale).await;
         call(&ledger, "delete_transaction", delete(2)).await;
@@ -744,7 +744,7 @@ mod tests {
     async fn gets_a_deleted_transaction_with_what_each_revision_did() {
         let ledger = ledger();
         call(&ledger, "record_transaction", supplies(1_000)).await;
-        let key = json!({ "tenantId": "t-1", "transactionId": ID });
+        let key = json!({ "tenantId": TENANT_A, "transactionId": ID });
         let mut deletion = key.clone();
         deletion["baseRevision"] = json!(1);
         call(&ledger, "delete_transaction", deletion).await;
@@ -777,7 +777,7 @@ mod tests {
         let missing = call(
             &ledger,
             "get_transaction",
-            json!({ "tenantId": "t-1", "transactionId": ID }),
+            json!({ "tenantId": TENANT_A, "transactionId": ID }),
         )
         .await;
 
@@ -796,7 +796,7 @@ mod tests {
             arguments["transactionId"] = json!(id);
             call(&ledger, "record_transaction", arguments).await;
         }
-        let page = |cursor: Value| json!({ "tenantId": "t-1", "from": "2026-01-01", "accountTitleId": "asset_cash", "limit": 1, "cursor": cursor });
+        let page = |cursor: Value| json!({ "tenantId": TENANT_A, "from": "2026-01-01", "accountTitleId": "asset_cash", "limit": 1, "cursor": cursor });
 
         let first = call(&ledger, "list_transactions", page(Value::Null)).await;
         let first = answer(&first);
@@ -822,11 +822,16 @@ mod tests {
     async fn refuses_a_member_of_another_tenant_listing_as_a_tool_error() {
         let ledger = ledger();
 
-        let listed = call(&ledger, "list_transactions", json!({ "tenantId": "t-2" })).await;
+        let listed = call(
+            &ledger,
+            "list_transactions",
+            json!({ "tenantId": TENANT_B }),
+        )
+        .await;
 
         assert_eq!(
             refusal(&listed),
-            "テナント「t-2」のメンバーではありません。"
+            format!("テナント「{TENANT_B}」のメンバーではありません。")
         );
     }
 
@@ -835,11 +840,11 @@ mod tests {
         let ledger = ledger();
         let cases = [
             (
-                json!({ "tenantId": "t-1", "limit": 201 }),
+                json!({ "tenantId": TENANT_A, "limit": 201 }),
                 "limit「201」は1以上200以下で指定してください。",
             ),
             (
-                json!({ "tenantId": "t-1", "cursor": "next" }),
+                json!({ "tenantId": TENANT_A, "cursor": "next" }),
                 "cursor「next」は読み取れません。前のページの nextCursor をそのまま指定してください。",
             ),
         ];
@@ -857,7 +862,7 @@ mod tests {
         let response = call(
             &ledger,
             "delete_transaction",
-            json!({ "tenantId": "t-1", "transactionId": ID, "baseRevision": 0 }),
+            json!({ "tenantId": TENANT_A, "transactionId": ID, "baseRevision": 0 }),
         )
         .await;
 

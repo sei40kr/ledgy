@@ -58,13 +58,13 @@ mod tests {
     use crate::change_account_title::delete_account_title;
     use crate::change_transaction::{delete_transaction, update_transaction};
     use crate::fakes::InMemoryLedger;
-    use crate::fixtures::{member_of, tenant};
+    use crate::fixtures::{TENANT_A, TENANT_B, member_of, tenant};
     use crate::record_transaction::tests::{
         add_books, alice, at, day, id_of, input, journal, ledger, record, supplies, transaction_id,
     };
 
     async fn get(ledger: &InMemoryLedger) -> Result<TransactionHistory, GetTransactionError> {
-        get_transaction(ledger, &alice(), &tenant("t-1"), transaction_id(1)).await
+        get_transaction(ledger, &alice(), &tenant(TENANT_A), transaction_id(1)).await
     }
 
     fn revision(number: u64) -> RevisionNumber {
@@ -74,7 +74,7 @@ mod tests {
     #[tokio::test]
     async fn returns_a_deleted_transaction_with_every_revision_and_what_each_did() {
         let ledger = ledger();
-        let (tenant_id, id) = (tenant("t-1"), transaction_id(1));
+        let (tenant_id, id) = (tenant(TENANT_A), transaction_id(1));
         record(&ledger, supplies(day(2026, 1, 15), 1_000))
             .await
             .unwrap();
@@ -127,7 +127,7 @@ mod tests {
         record(&ledger, input(day(2026, 1, 15), lines))
             .await
             .unwrap();
-        let tenant_id = tenant("t-1");
+        let tenant_id = tenant(TENANT_A);
         delete_transaction(
             &ledger,
             &alice(),
@@ -156,15 +156,15 @@ mod tests {
 
         let other = get_transaction(
             &ledger,
-            &member_of(&["t-2"]),
-            &tenant("t-2"),
+            &member_of(&[TENANT_B]),
+            &tenant(TENANT_B),
             transaction_id(1),
         )
         .await;
         let outsider = get_transaction(
             &ledger,
-            &member_of(&["t-2"]),
-            &tenant("t-1"),
+            &member_of(&[TENANT_B]),
+            &tenant(TENANT_A),
             transaction_id(1),
         )
         .await;
@@ -178,7 +178,7 @@ mod tests {
         assert_eq!(
             outsider,
             Err(GetTransactionError::NotAMember(NotAMemberError {
-                tenant_id: tenant("t-1")
+                tenant_id: tenant(TENANT_A)
             }))
         );
     }
