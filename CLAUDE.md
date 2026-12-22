@@ -39,7 +39,7 @@ Dependencies flow inward: adapters → `application` → `domain`, and nowhere e
 ## Invariants (a violation is always rejected in review)
 
 1. **Amounts are integer yen only.** Money is a monetary-amount value type whose constructor accepts only a safe integer. The workspace denies `clippy::float_arithmetic`.
-2. **Nothing is ever hard-deleted.** Deleting a transaction or a supporting document is a soft delete recorded as data.
+2. **Nothing is ever hard-deleted.** Deleting a transaction, a supporting document, or a tenant's own account title is a soft delete recorded as data.
 3. **A transaction's content lives in its revisions.** Revisions are append-only and each records the full content of one version. The transaction item links to the current revision and carries a copy of its content.
 4. **Every write to a transaction is one `TransactWriteItems` call in `aws-adapter`.** It appends the revision, updates the transaction item, and applies the delta to the monthly summaries. A monthly summary is one item per tenant and month holding every account title's debit and credit totals; a change of date touches the old month and the new month.
 5. **Transaction writes are idempotent.** The client chooses the transaction ID, and creation is a conditional put on `attribute_not_exists`. An update or a delete names the revision it was based on, and it fails if that revision is no longer current.
@@ -51,8 +51,9 @@ Dependencies flow inward: adapters → `application` → `domain`, and nowhere e
 11. **Opening balances are always derived** from the monthly summaries of every earlier fiscal year and never stored. Correcting an earlier fiscal year changes every later year's opening balances.
 12. **Closing a fiscal year freezes its transactions.** Any member may close or reopen a fiscal year, and every closing and reopening is recorded. A fiscal year records its consumption tax method (`exempt`, `general`, `simplified`, `twoTenthsSpecial`); Ledgy does not compute the tax due.
 13. **IAM isolates tenants.** A tenant is a Cognito group named by its tenant ID, and membership is managed in the AWS console. Every member of a tenant has the same rights, and one user may belong to several tenants, so every tool takes a tenant ID. The inbound adapter builds a principal from the access token's `sub` and `cognito:groups` claims. Every usecase takes that principal and refuses a tenant the principal is not a member of; this check is the only thing that keeps a user out of another tenant's books, so it lives in `application`, where no adapter can skip it. `aws-adapter` then calls STS `AssumeRole` with a `tenant_id` session tag, and every DynamoDB access for the request uses those credentials, which `dynamodb:LeadingKeys` limits to that tenant's partition key. Every tenant-owned item therefore has the tenant ID as its partition key.
-14. **The standard account titles live in code, and every tenant shares them.** A tenant's own account titles are stored in its books beside them. The standard list only grows: an entry is never removed, and its ID, category, and line never change.
-15. **Development and tests never reach a real AWS account.**
+14. **The standard account titles live in code, and every tenant shares them.** They are never stored, renamed, or deleted. A tenant's own account titles are stored in its books beside them. The standard list only grows: an entry is never removed, and its ID, category, and line never change.
+15. **A tenant's own account titles have unique names and change only while unused.** The server issues their IDs, `<category>_<UUID v4>`. A name is unique among the tenant's own account titles that are not deleted and differs from every standard one. One is renamed or soft-deleted only while no live transaction's current revision references it, and `aws-adapter` enforces both rules with conditions in the same `TransactWriteItems`, so a concurrent write cannot slip past them.
+16. **Development and tests never reach a real AWS account.**
 
 ## MCP
 

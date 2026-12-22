@@ -1,17 +1,23 @@
+mod account_titles;
 mod fiscal_years;
 mod item;
+mod own;
 
-use application::ports::{Books, CreateError, Ledger, StorageError, UpdateError};
+use application::ports::{
+    AddError, Books, CreateError, Ledger, RenameError, StorageError, Stored, UpdateError,
+};
 use application::principal::TenantAccess;
 use aws_sdk_dynamodb::config::Credentials;
 use aws_sdk_dynamodb::error::{DisplayErrorContext, SdkError};
 use aws_sdk_dynamodb::operation::put_item::PutItemError;
 use aws_sdk_sts::types::Tag;
 use aws_types::SdkConfig;
+use domain::account_title::AccountTitle;
 use domain::fiscal_year::{FiscalYear, OpenFiscalYear};
-use domain::ids::{FiscalYearId, TenantId, UserId};
+use domain::ids::{AccountTitleId, FiscalYearId, TenantId, UserId};
 
 use crate::item::{Item, s};
+use crate::own::ACCOUNT_TITLES;
 
 /// Opens a tenant's books by assuming the tenant role with a `tenant_id`
 /// session tag, so IAM limits every access to that tenant's partition.
@@ -135,6 +141,46 @@ impl Books for DynamoDbBooks {
                 }
             })
     }
+
+    async fn account_titles(&self) -> Result<Vec<AccountTitle>, StorageError> {
+        let items = self.live(&ACCOUNT_TITLES).await?;
+        items.iter().map(account_titles::parse).collect()
+    }
+
+    async fn account_title(
+        &self,
+        id: &AccountTitleId,
+    ) -> Result<Option<Stored<AccountTitle>>, StorageError> {
+        let Some(stored) = self.find(&ACCOUNT_TITLES, &id.to_string()).await? else {
+            return Ok(None);
+        };
+        Ok(Some(Stored {
+            value: account_titles::parse(&stored.value)?,
+            in_use: stored.in_use,
+        }))
+    }
+
+    async fn add_account_title(&self, account_title: &AccountTitle) -> Result<(), AddError> {
+        let id = account_title.id().to_string();
+        let attributes = account_titles::attributes(account_title);
+        self.add(&ACCOUNT_TITLES, &id, account_title.name(), attributes)
+            .await
+    }
+
+    async fn rename_account_title(
+        &self,
+        read: &AccountTitle,
+        renamed: &AccountTitle,
+    ) -> Result<(), RenameError> {
+        let id = read.id().to_string();
+        self.rename(&ACCOUNT_TITLES, &id, read.name(), renamed.name())
+            .await
+    }
+
+    async fn delete_account_title(&self, read: &AccountTitle) -> Result<(), UpdateError> {
+        let id = read.id().to_string();
+        self.delete(&ACCOUNT_TITLES, &id, read.name()).await
+    }
 }
 
 impl DynamoDbBooks {
@@ -223,6 +269,7 @@ fn storage_error(error: impl std::error::Error) -> StorageError {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
     use application::principal::Principal;
@@ -232,10 +279,14 @@ mod tests {
     use aws_sdk_dynamodb::operation::get_item::GetItemOutput;
     use aws_sdk_dynamodb::operation::put_item::{PutItemError, PutItemInput, PutItemOutput};
     use aws_sdk_dynamodb::operation::query::QueryOutput;
-    use aws_sdk_dynamodb::types::AttributeValue;
+    use aws_sdk_dynamodb::operation::transact_write_items::{
+        TransactWriteItemsError, TransactWriteItemsInput, TransactWriteItemsOutput,
+    };
+    use aws_sdk_dynamodb::types::error::TransactionCanceledException;
     use aws_sdk_dynamodb::types::error::{
         ConditionalCheckFailedException, ResourceNotFoundException,
     };
+    use aws_sdk_dynamodb::types::{AttributeValue, CancellationReason, TransactWriteItem, Update};
     use aws_sdk_sts::error::ErrorMetadata;
     use aws_sdk_sts::operation::assume_role::{AssumeRoleError, AssumeRoleOutput};
     use aws_smithy_mocks::{
@@ -243,7 +294,10 @@ mod tests {
         mock_client,
     };
     use chrono::DateTime;
+    use domain::account_title::{Category, TaxCategory};
     use domain::fiscal_year::ConsumptionTaxMethod;
+    use domain::ids::AccountTitleIdSuffix;
+    use domain::name::Name;
 
     use super::*;
 
@@ -586,5 +640,256 @@ mod tests {
             books.update_fiscal_year(&read, &updated).await,
             Err(UpdateError::Conflict)
         );
+    }
+
+    type Transactions = Arc<Mutex<Vec<Vec<TransactWriteItem>>>>;
+
+    /// A TransactWriteItems call, whose actions go to `sent`.
+    fn transact(
+        sent: &Transactions,
+    ) -> RuleBuilder<TransactWriteItemsInput, TransactWriteItemsOutput, TransactWriteItemsError>
+    {
+        let sent = Arc::clone(sent);
+        mock!(aws_sdk_dynamodb::Client::transact_write_items).match_requests(move |req| {
+            sent.lock().unwrap().push(req.transact_items().to_vec());
+            true
+        })
+    }
+
+    /// The transaction was canceled with one reason code per action.
+    fn canceled(codes: &'static [&'static str]) -> impl Fn() -> TransactWriteItemsError {
+        move || {
+            let reasons = codes
+                .iter()
+                .map(|code| CancellationReason::builder().code(*code).build())
+                .collect();
+            TransactWriteItemsError::TransactionCanceledException(
+                TransactionCanceledException::builder()
+                    .set_cancellation_reasons(Some(reasons))
+                    .build(),
+            )
+        }
+    }
+
+    fn committed() -> TransactWriteItemsOutput {
+        TransactWriteItemsOutput::builder().build()
+    }
+
+    /// Expense account title `expense_u` named `name`.
+    fn expense_u(name: &str) -> AccountTitle {
+        let id = AccountTitleId::new(Category::Expense, AccountTitleIdSuffix::new("u").unwrap());
+        application::add_account_title::account_title(
+            id,
+            Name::new(name).unwrap(),
+            "otherExpenses",
+            Some(TaxCategory::Taxable8),
+        )
+        .unwrap()
+    }
+
+    fn key(sk: &str) -> Item {
+        Item::from([("tenant_id".to_owned(), s("t-1")), ("sk".to_owned(), s(sk))])
+    }
+
+    fn values(pairs: &[(&str, AttributeValue)]) -> Item {
+        pairs
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), value.clone()))
+            .collect()
+    }
+
+    fn lock_put(action: &TransactWriteItem, name: &str) {
+        let put = action.put().unwrap();
+        let mut lock = key(&format!("NAME#AT#{name}"));
+        lock.extend([
+            ("holder".to_owned(), s("AT#expense_u")),
+            ("released".to_owned(), AttributeValue::Bool(false)),
+        ]);
+        assert_eq!(put.item(), &lock);
+        assert_eq!(
+            put.condition_expression(),
+            Some("attribute_not_exists(sk) OR released = :true")
+        );
+        assert_eq!(
+            put.expression_attribute_values(),
+            Some(&values(&[(":true", AttributeValue::Bool(true))]))
+        );
+    }
+
+    fn lock_release(action: &TransactWriteItem, name: &str) {
+        let update = action.update().unwrap();
+        assert_eq!(update.key(), &key(&format!("NAME#AT#{name}")));
+        assert_eq!(update.update_expression(), "SET released = :true");
+        assert_eq!(update.condition_expression(), None);
+    }
+
+    /// The update of the account title's item, conditioned on the name read
+    /// and on no use.
+    fn guarded_update<'a>(action: &'a TransactWriteItem, name: &str) -> &'a Update {
+        let update = action.update().unwrap();
+        assert_eq!(update.key(), &key("AT#expense_u"));
+        assert_eq!(
+            update.condition_expression(),
+            Some("#name = :name AND deleted = :false AND refs = :zero")
+        );
+        assert_eq!(
+            update.expression_attribute_names(),
+            Some(&HashMap::from([("#name".to_owned(), "name".to_owned())]))
+        );
+        let values = update.expression_attribute_values().unwrap();
+        assert_eq!(values[":name"], s(name));
+        assert_eq!(values[":false"], AttributeValue::Bool(false));
+        assert_eq!(values[":zero"], AttributeValue::N("0".to_owned()));
+        update
+    }
+
+    #[tokio::test]
+    async fn adds_an_account_title_and_the_lock_of_its_name_in_one_transaction() {
+        let sent = Transactions::default();
+        let books = books(&[
+            &transact(&sent).then_output(committed),
+            &transact(&sent).then_error(canceled(&["None", "ConditionalCheckFailed"])),
+        ])
+        .await;
+        let title = expense_u("書籍代");
+
+        assert_eq!(books.add_account_title(&title).await, Ok(()));
+        assert_eq!(
+            books.add_account_title(&title).await,
+            Err(AddError::NameTaken)
+        );
+
+        let sent = sent.lock().unwrap();
+        let [item, lock] = sent[0].as_slice() else {
+            panic!("{:?}", sent[0]);
+        };
+        let put = item.put().unwrap();
+        let mut expected = key("AT#expense_u");
+        expected.extend([
+            ("name".to_owned(), s("書籍代")),
+            ("line".to_owned(), s("otherExpenses")),
+            ("default_tax_category".to_owned(), s("taxable8")),
+            ("refs".to_owned(), AttributeValue::N("0".to_owned())),
+            ("deleted".to_owned(), AttributeValue::Bool(false)),
+        ]);
+        assert_eq!(put.item(), &expected);
+        assert_eq!(put.condition_expression(), Some("attribute_not_exists(sk)"));
+        lock_put(lock, "書籍代");
+    }
+
+    #[tokio::test]
+    async fn renames_only_an_unchanged_unused_account_title_and_moves_its_lock() {
+        let sent = Transactions::default();
+        let books = books(&[
+            &transact(&sent).then_output(committed),
+            &transact(&sent).then_error(canceled(&["ConditionalCheckFailed", "None", "None"])),
+            &transact(&sent).then_error(canceled(&["None", "ConditionalCheckFailed", "None"])),
+        ])
+        .await;
+        let (read, renamed) = (expense_u("書籍代"), expense_u("新聞図書費等"));
+
+        assert_eq!(books.rename_account_title(&read, &renamed).await, Ok(()));
+        assert_eq!(
+            books.rename_account_title(&read, &renamed).await,
+            Err(RenameError::Conflict)
+        );
+        assert_eq!(
+            books.rename_account_title(&read, &renamed).await,
+            Err(RenameError::NameTaken)
+        );
+
+        let sent = sent.lock().unwrap();
+        let [item, lock, release] = sent[0].as_slice() else {
+            panic!("{:?}", sent[0]);
+        };
+        let update = guarded_update(item, "書籍代");
+        assert_eq!(update.update_expression(), "SET #name = :new");
+        assert_eq!(
+            update.expression_attribute_values().unwrap()[":new"],
+            s("新聞図書費等")
+        );
+        lock_put(lock, "新聞図書費等");
+        lock_release(release, "書籍代");
+    }
+
+    #[tokio::test]
+    async fn deletes_an_account_title_by_marking_it_and_releasing_its_name() {
+        let sent = Transactions::default();
+        let books = books(&[
+            &transact(&sent).then_output(committed),
+            &transact(&sent).then_error(canceled(&["ConditionalCheckFailed", "None"])),
+        ])
+        .await;
+        let read = expense_u("書籍代");
+
+        assert_eq!(books.delete_account_title(&read).await, Ok(()));
+        assert_eq!(
+            books.delete_account_title(&read).await,
+            Err(UpdateError::Conflict)
+        );
+
+        let sent = sent.lock().unwrap();
+        let [item, release] = sent[0].as_slice() else {
+            panic!("{:?}", sent[0]);
+        };
+        let update = guarded_update(item, "書籍代");
+        assert_eq!(update.update_expression(), "SET deleted = :true");
+        assert_eq!(
+            update.expression_attribute_values().unwrap()[":true"],
+            AttributeValue::Bool(true)
+        );
+        lock_release(release, "書籍代");
+    }
+
+    /// The item of `title` as stored, with `refs` and `deleted`.
+    fn account_title_item(title: &AccountTitle, refs: u64, deleted: bool) -> Item {
+        let mut item = key(&format!("AT#{}", title.id()));
+        item.extend(account_titles::attributes(title));
+        item.extend([
+            ("name".to_owned(), s(title.name())),
+            ("refs".to_owned(), AttributeValue::N(refs.to_string())),
+            ("deleted".to_owned(), AttributeValue::Bool(deleted)),
+        ]);
+        item
+    }
+
+    #[tokio::test]
+    async fn reads_only_account_titles_that_are_not_deleted_with_whether_they_are_used() {
+        let used = account_title_item(&expense_u("書籍代"), 2, false);
+        let deleted = account_title_item(&expense_u("研修費"), 0, true);
+        let listed = vec![used.clone(), deleted.clone()];
+        let books = books(&[
+            &mock!(aws_sdk_dynamodb::Client::query)
+                .match_requests(|req| {
+                    req.expression_attribute_values().unwrap()[":prefix"] == s("AT#")
+                })
+                .then_output(move || {
+                    QueryOutput::builder()
+                        .set_items(Some(listed.clone()))
+                        .build()
+                }),
+            &mock!(aws_sdk_dynamodb::Client::get_item).then_output(move || {
+                GetItemOutput::builder()
+                    .set_item(Some(used.clone()))
+                    .build()
+            }),
+            &mock!(aws_sdk_dynamodb::Client::get_item).then_output(move || {
+                GetItemOutput::builder()
+                    .set_item(Some(deleted.clone()))
+                    .build()
+            }),
+        ])
+        .await;
+        let id = expense_u("書籍代").id();
+
+        assert_eq!(books.account_titles().await, Ok(vec![expense_u("書籍代")]));
+        assert_eq!(
+            books.account_title(&id).await,
+            Ok(Some(Stored {
+                value: expense_u("書籍代"),
+                in_use: true
+            }))
+        );
+        assert_eq!(books.account_title(&id).await, Ok(None));
     }
 }

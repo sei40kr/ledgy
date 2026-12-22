@@ -29,7 +29,7 @@ One row of a **Transaction**: a debit side, a credit side, or both, plus one mem
 _Avoid_: Posting, entry, split
 
 **Account Title**:
-A named category a **Line**'s side is booked to. It names the 青色申告決算書 line it is reported on and the tax categories its sides may carry, and every side carries one of them. An asset, revenue, or expense Account Title also names a default tax category for a side the client gives none. A tax category from the client that the Account Title does not allow is refused. A side names its Account Title by an ID that carries the Account Title's category: asset, liability, equity, revenue, or expense.
+A named category a **Line**'s side is booked to. It names the 青色申告決算書 line it is reported on and the tax categories its sides may carry, and every side carries one of them. An asset, revenue, or expense Account Title also names a default tax category for a side the client gives none. A tax category from the client that the Account Title does not allow is refused. A side names its Account Title by an ID that carries the Account Title's category: asset, liability, equity, revenue, or expense. Every **Tenant** shares the standard Account Titles, which never change, and adds its own, each named unlike any other it books to, which it can rename or delete only while no **Transaction** books to it.
 _Avoid_: Account, ledger account, 科目コード
 
 **Balance**:

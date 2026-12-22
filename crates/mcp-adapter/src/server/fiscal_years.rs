@@ -17,16 +17,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    LedgyServer, answer, conflict, not_a_member, one_of, principal, read_failure, refused,
-    tenant_id, write_failure,
+    LedgyServer, TenantParams, answer, conflict, not_a_member, one_of, principal, read_failure,
+    refused, tenant_id, write_failure,
 };
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-struct TenantParams {
-    /// The tenant (set of books).
-    tenant_id: String,
-}
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]

@@ -6,15 +6,120 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::sync::{Arc, Mutex};
 
+use domain::account_title::AccountTitle;
 use domain::fiscal_year::{FiscalYear, OpenFiscalYear};
-use domain::ids::{FiscalYearId, TenantId};
+use domain::ids::{AccountTitleId, FiscalYearId, TenantId};
 
-use crate::ports::{Books, CreateError, Ledger, StorageError, UpdateError};
+use crate::ports::{
+    AddError, Books, CreateError, Ledger, RenameError, StorageError, Stored, UpdateError,
+};
 use crate::principal::TenantAccess;
 
 #[derive(Default)]
 struct State {
     fiscal_years: BTreeMap<(TenantId, FiscalYearId), FiscalYear>,
+    account_titles: Own<AccountTitleId, AccountTitle>,
+}
+
+/// A tenant's own account titles, partners, or tags, each with the number of
+/// live transactions that reference it and whether it is deleted.
+type Own<K, T> = BTreeMap<(TenantId, K), Item<T>>;
+
+struct Item<T> {
+    value: T,
+    refs: u32,
+    deleted: bool,
+}
+
+trait Named {
+    fn name(&self) -> &str;
+}
+
+impl Named for AccountTitle {
+    fn name(&self) -> &str {
+        AccountTitle::name(self)
+    }
+}
+
+fn live<'a, K, T>(own: &'a Own<K, T>, tenant_id: &'a TenantId) -> impl Iterator<Item = &'a T> {
+    own.iter()
+        .filter(move |((tenant, _), item)| tenant == tenant_id && !item.deleted)
+        .map(|(_, item)| &item.value)
+}
+
+fn find<K: Ord + Clone, T: Clone>(
+    own: &Own<K, T>,
+    tenant_id: &TenantId,
+    key: &K,
+) -> Option<Stored<T>> {
+    own.get(&(tenant_id.clone(), key.clone()))
+        .filter(|item| !item.deleted)
+        .map(|item| Stored {
+            value: item.value.clone(),
+            in_use: item.refs > 0,
+        })
+}
+
+fn name_taken<K, T: Named>(own: &Own<K, T>, tenant_id: &TenantId, name: &str) -> bool {
+    live(own, tenant_id).any(|value| value.name() == name)
+}
+
+fn add<K: Ord, T: Named + Clone>(
+    own: &mut Own<K, T>,
+    tenant_id: &TenantId,
+    key: K,
+    value: &T,
+) -> Result<(), AddError> {
+    if name_taken(own, tenant_id, value.name()) {
+        return Err(AddError::NameTaken);
+    }
+    let item = Item {
+        value: value.clone(),
+        refs: 0,
+        deleted: false,
+    };
+    own.insert((tenant_id.clone(), key), item);
+    Ok(())
+}
+
+/// The item `read` came from, if it is unchanged, unused, and not deleted.
+fn unchanged<'a, K: Ord + Clone, T: PartialEq>(
+    own: &'a mut Own<K, T>,
+    tenant_id: &TenantId,
+    key: &K,
+    read: &T,
+) -> Option<&'a mut Item<T>> {
+    own.get_mut(&(tenant_id.clone(), key.clone()))
+        .filter(|item| item.value == *read && item.refs == 0 && !item.deleted)
+}
+
+fn rename<K: Ord + Clone, T: Named + PartialEq + Clone>(
+    own: &mut Own<K, T>,
+    tenant_id: &TenantId,
+    key: &K,
+    read: &T,
+    renamed: &T,
+) -> Result<(), RenameError> {
+    if unchanged(own, tenant_id, key, read).is_none() {
+        return Err(RenameError::Conflict);
+    }
+    if name_taken(own, tenant_id, renamed.name()) {
+        return Err(RenameError::NameTaken);
+    }
+    let item = unchanged(own, tenant_id, key, read).unwrap();
+    item.value = renamed.clone();
+    Ok(())
+}
+
+fn delete<K: Ord + Clone, T: PartialEq>(
+    own: &mut Own<K, T>,
+    tenant_id: &TenantId,
+    key: &K,
+    read: &T,
+) -> Result<(), UpdateError> {
+    let item = unchanged(own, tenant_id, key, read).ok_or(UpdateError::Conflict)?;
+    item.deleted = true;
+    Ok(())
 }
 
 /// Every tenant's books in memory. Clones share them.
@@ -47,6 +152,14 @@ impl InMemoryLedger {
     pub fn fiscal_year(&self, tenant_id: &TenantId, id: FiscalYearId) -> Option<FiscalYear> {
         let state = self.state.lock().unwrap();
         state.fiscal_years.get(&(tenant_id.clone(), id)).cloned()
+    }
+
+    /// Counts one more live transaction referencing the tenant's own account
+    /// title `id`, as a transaction write would.
+    pub fn reference_account_title(&self, tenant_id: &TenantId, id: &AccountTitleId) {
+        let mut state = self.state.lock().unwrap();
+        let key = (tenant_id.clone(), id.clone());
+        state.account_titles.get_mut(&key).unwrap().refs += 1;
     }
 
     /// Stores `year` as another request would, replacing any stored one.
@@ -122,5 +235,52 @@ impl Books for InMemoryBooks {
             }
             _ => Err(UpdateError::Conflict),
         }
+    }
+
+    async fn account_titles(&self) -> Result<Vec<AccountTitle>, StorageError> {
+        let state = self.state.lock().unwrap();
+        Ok(live(&state.account_titles, &self.tenant_id)
+            .cloned()
+            .collect())
+    }
+
+    async fn account_title(
+        &self,
+        id: &AccountTitleId,
+    ) -> Result<Option<Stored<AccountTitle>>, StorageError> {
+        let state = self.state.lock().unwrap();
+        Ok(find(&state.account_titles, &self.tenant_id, id))
+    }
+
+    async fn add_account_title(&self, account_title: &AccountTitle) -> Result<(), AddError> {
+        let mut state = self.state.lock().unwrap();
+        let id = account_title.id();
+        add(
+            &mut state.account_titles,
+            &self.tenant_id,
+            id,
+            account_title,
+        )
+    }
+
+    async fn rename_account_title(
+        &self,
+        read: &AccountTitle,
+        renamed: &AccountTitle,
+    ) -> Result<(), RenameError> {
+        let mut state = self.state.lock().unwrap();
+        let id = read.id();
+        rename(
+            &mut state.account_titles,
+            &self.tenant_id,
+            &id,
+            read,
+            renamed,
+        )
+    }
+
+    async fn delete_account_title(&self, read: &AccountTitle) -> Result<(), UpdateError> {
+        let mut state = self.state.lock().unwrap();
+        delete(&mut state.account_titles, &self.tenant_id, &read.id(), read)
     }
 }

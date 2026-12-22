@@ -1,3 +1,4 @@
+mod account_titles;
 mod fiscal_years;
 
 use std::sync::Arc;
@@ -5,6 +6,7 @@ use std::sync::Arc;
 use application::ports::{Ledger, StorageError};
 use application::principal::{NotAMemberError, Principal};
 use domain::ids::TenantId;
+use domain::name::{MAX_NAME_LENGTH, Name, NameError};
 use http::request::Parts;
 use rmcp::{
     ErrorData, ServerHandler,
@@ -12,6 +14,8 @@ use rmcp::{
     model::{CallToolResult, ContentBlock},
     tool, tool_handler, tool_router,
 };
+use schemars::JsonSchema;
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::token;
@@ -20,8 +24,15 @@ pub(crate) struct LedgyServer<L> {
     pub(crate) ledger: Arc<L>,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct TenantParams {
+    /// The tenant (set of books).
+    tenant_id: String,
+}
+
 // `tool_router(server_handler)` emits `LedgyServer<L><L>`, so the handler is spelled out.
-#[tool_handler(router = (Self::tool_router() + Self::fiscal_year_router()))]
+#[tool_handler(router = (Self::tool_router() + Self::fiscal_year_router() + Self::account_title_router()))]
 impl<L: Ledger + Send + 'static> ServerHandler for LedgyServer<L> {}
 
 #[tool_router]
@@ -52,6 +63,21 @@ fn principal(parts: &Parts) -> Result<Principal, ErrorData> {
 fn tenant_id(tenant_id: String) -> Result<TenantId, ErrorData> {
     TenantId::new(tenant_id)
         .map_err(|_| ErrorData::invalid_params("テナントIDを指定してください。", None))
+}
+
+/// The name the client sent without surrounding whitespace, or the refusal of it.
+fn name(name: &str) -> Result<Name, String> {
+    Name::new(name.trim()).map_err(|error| match error {
+        NameError::Blank => "名前を入力してください。".to_owned(),
+        NameError::TooLong { length } => {
+            format!("名前は{MAX_NAME_LENGTH}文字以内で入力してください（{length}文字あります）。")
+        }
+    })
+}
+
+/// A new ID for an item the server names: a UUID v4, lowercase and hyphenated.
+fn new_id() -> String {
+    uuid::Uuid::new_v4().to_string()
 }
 
 /// `spellings` as a list a message offers the client to choose from.
@@ -121,21 +147,35 @@ mod tests {
         assert_eq!(
             names,
             [
+                "add_account_title",
                 "close_fiscal_year",
                 "create_fiscal_year",
+                "delete_account_title",
+                "list_account_titles",
                 "list_fiscal_years",
                 "list_tenants",
+                "rename_account_title",
                 "reopen_fiscal_year",
                 "set_consumption_tax_method",
             ]
         );
-        let set = tools
-            .iter()
-            .find(|tool| tool["name"] == "set_consumption_tax_method")
-            .unwrap();
+        let properties = |name: &str| {
+            let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+            tool["inputSchema"]["properties"].clone()
+        };
         assert_eq!(
-            set["inputSchema"]["properties"]["consumptionTaxMethod"]["enum"],
+            properties("set_consumption_tax_method")["consumptionTaxMethod"]["enum"],
             json!(["exempt", "general", "simplified", "twoTenthsSpecial"])
+        );
+        let add = properties("add_account_title");
+        assert_eq!(
+            add["category"]["enum"],
+            json!(["asset", "liability", "equity", "revenue", "expense"])
+        );
+        let line = add["line"]["description"].as_str().unwrap();
+        assert!(
+            line.contains("asset takes depreciation, balanceSheet, ownerDrawings; liability"),
+            "{line}"
         );
     }
 }

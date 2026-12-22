@@ -15,6 +15,7 @@ use crate::ids::{
     AccountTitleIdSuffix, AssetAccountTitleId, EquityAccountTitleId, ExpenseAccountTitleId,
     LiabilityAccountTitleId, RevenueAccountTitleId,
 };
+use crate::name::Name;
 
 /// The standard chart of accounts, every account title active.
 pub fn standard_account_titles() -> Vec<AccountTitle> {
@@ -233,40 +234,40 @@ pub fn standard_account_titles() -> Vec<AccountTitle> {
 
 fn asset(
     suffix: &'static str,
-    name: &str,
+    name: &'static str,
     line: AssetLine,
     default_tax_category: PurchaseTaxCategory,
 ) -> AccountTitle {
     let id = AssetAccountTitleId::new(AccountTitleIdSuffix::from_static(suffix));
     AccountTitle::Asset(Asset::new(
         id,
-        name.to_owned(),
+        Name::from_static(name),
         true,
         line,
         default_tax_category,
     ))
 }
 
-fn liability(suffix: &'static str, name: &str, line: LiabilityLine) -> AccountTitle {
+fn liability(suffix: &'static str, name: &'static str, line: LiabilityLine) -> AccountTitle {
     let id = LiabilityAccountTitleId::new(AccountTitleIdSuffix::from_static(suffix));
-    AccountTitle::Liability(Liability::new(id, name.to_owned(), true, line))
+    AccountTitle::Liability(Liability::new(id, Name::from_static(name), true, line))
 }
 
-fn equity(suffix: &'static str, name: &str) -> AccountTitle {
+fn equity(suffix: &'static str, name: &'static str) -> AccountTitle {
     let id = EquityAccountTitleId::new(AccountTitleIdSuffix::from_static(suffix));
-    AccountTitle::Equity(Equity::new(id, name.to_owned(), true))
+    AccountTitle::Equity(Equity::new(id, Name::from_static(name), true))
 }
 
 fn revenue(
     suffix: &'static str,
-    name: &str,
+    name: &'static str,
     line: RevenueLine,
     default_tax_category: SalesTaxCategory,
 ) -> AccountTitle {
     let id = RevenueAccountTitleId::new(AccountTitleIdSuffix::from_static(suffix));
     AccountTitle::Revenue(Revenue::new(
         id,
-        name.to_owned(),
+        Name::from_static(name),
         true,
         line,
         default_tax_category,
@@ -275,14 +276,14 @@ fn revenue(
 
 fn expense(
     suffix: &'static str,
-    name: &str,
+    name: &'static str,
     line: ExpenseLine,
     default_tax_category: PurchaseTaxCategory,
 ) -> AccountTitle {
     let id = ExpenseAccountTitleId::new(AccountTitleIdSuffix::from_static(suffix));
     AccountTitle::Expense(Expense::new(
         id,
-        name.to_owned(),
+        Name::from_static(name),
         true,
         line,
         default_tax_category,

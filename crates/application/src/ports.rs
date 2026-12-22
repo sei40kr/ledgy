@@ -1,7 +1,8 @@
 use std::future::Future;
 
+use domain::account_title::AccountTitle;
 use domain::fiscal_year::{FiscalYear, OpenFiscalYear};
-use domain::ids::FiscalYearId;
+use domain::ids::{AccountTitleId, FiscalYearId};
 
 use crate::principal::TenantAccess;
 
@@ -40,11 +41,71 @@ pub trait Books: Send {
         read: &FiscalYear,
         updated: &FiscalYear,
     ) -> impl Future<Output = Result<(), UpdateError>> + Send;
+
+    /// The tenant's own account titles that are not deleted, in no particular
+    /// order. The standard ones are not stored.
+    fn account_titles(
+        &self,
+    ) -> impl Future<Output = Result<Vec<AccountTitle>, StorageError>> + Send;
+
+    /// The tenant's own account title with this ID, unless it is deleted.
+    fn account_title(
+        &self,
+        id: &AccountTitleId,
+    ) -> impl Future<Output = Result<Option<Stored<AccountTitle>>, StorageError>> + Send;
+
+    /// Adds one of the tenant's own account titles, only if no other one that
+    /// is not deleted has its name.
+    fn add_account_title(
+        &self,
+        account_title: &AccountTitle,
+    ) -> impl Future<Output = Result<(), AddError>> + Send;
+
+    /// Replaces `read` with `renamed`, the same account title under another
+    /// name, only if it is unchanged and unused since it was read and no other
+    /// one that is not deleted has the new name.
+    fn rename_account_title(
+        &self,
+        read: &AccountTitle,
+        renamed: &AccountTitle,
+    ) -> impl Future<Output = Result<(), RenameError>> + Send;
+
+    /// Soft-deletes `read`, only if it is unchanged and unused since it was
+    /// read, and frees its name.
+    fn delete_account_title(
+        &self,
+        read: &AccountTitle,
+    ) -> impl Future<Output = Result<(), UpdateError>> + Send;
+}
+
+/// One of the tenant's own account titles, partners, or tags that is not
+/// deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stored<T> {
+    pub value: T,
+    /// Whether the current revision of a live transaction references it.
+    pub in_use: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CreateError {
     Exists,
+    Storage(StorageError),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AddError {
+    /// Another item of the same kind that is not deleted has the name.
+    NameTaken,
+    Storage(StorageError),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenameError {
+    /// Another item of the same kind that is not deleted has the new name.
+    NameTaken,
+    /// Another write changed the item after it was read.
+    Conflict,
     Storage(StorageError),
 }
 
