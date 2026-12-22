@@ -11,3 +11,5 @@ domain.workspace = true
 application.workspace = true
 aws-adapter.workspace = true
 mcp-adapter.workspace = true
+lambda_http = "1.3"
+tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread"] }

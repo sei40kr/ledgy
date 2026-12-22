@@ -8,6 +8,7 @@ pkgs.mkShell {
     rustc
     clippy
     rustfmt
+    cargo-lambda
     terraform
   ];
 
