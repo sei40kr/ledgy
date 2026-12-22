@@ -1,0 +1,53 @@
+# Ledgy
+
+Double-entry bookkeeping for Japanese sole proprietors.
+
+## Language
+
+**Tenant**:
+One set of books: the fiscal years, account titles, and transactions of a single business, shared by its **Members**.
+_Avoid_: Office, workspace, organization, company
+
+**Member**:
+A user who may read and write a **Tenant**'s books. Every Member of a Tenant has the same rights, and one user may be a Member of several Tenants.
+_Avoid_: Owner, admin, editor, collaborator
+
+**Fiscal Year**:
+The period a **Tenant** closes its books over. Its opening balances are always derived from every earlier Fiscal Year, so correcting an earlier year changes them.
+_Avoid_: Accounting period, term
+
+**Closing**:
+Marking a **Fiscal Year** so its **Transactions** can no longer change. Any **Member** may reopen a closed Fiscal Year, and every closing and reopening is recorded.
+_Avoid_: Locking, finalizing
+
+**Transaction**:
+One business event in a **Tenant**'s books, written as **Lines** whose debits and credits balance.
+_Avoid_: Journal entry, voucher, draft
+
+**Line**:
+One row of a **Transaction**: a debit side, a credit side, or both, plus one memo. A side names an account title and a positive amount.
+_Avoid_: Posting, entry, split
+
+**Account Title**:
+A named category a **Line**'s side is booked to. It names the 青色申告決算書 line it is reported on and the tax categories its sides may carry, and every side carries one of them. An asset, revenue, or expense Account Title also names a default tax category for a side the client gives none. A tax category from the client that the Account Title does not allow is refused. A side names its Account Title by an ID that carries the Account Title's category: asset, liability, equity, revenue, or expense.
+_Avoid_: Account, ledger account, 科目コード
+
+**Balance**:
+An **Account Title**'s debits minus its credits up to a point in time, negative when its credits are larger. A side of a **Line** carries an amount, never a Balance.
+_Avoid_: Amount, total, net
+
+**Partner**:
+A business or person a **Tenant** trades with. A **Transaction** names any number of Partners, including none, and a Partner appears on any number of Transactions.
+_Avoid_: Customer, vendor, counterparty, client
+
+**Tag**:
+A label a **Member** defines to group **Transactions** across **Account Titles**.
+_Avoid_: Category, label, department
+
+**Revision**:
+The full content of a **Transaction** at one point in its history. A Revision never changes once recorded, and editing or deleting a Transaction adds a new one.
+_Avoid_: Version, history entry, audit log
+
+**Supporting Document**:
+One file, such as a receipt or an invoice, that evidences one or more **Transactions**. Its content never changes once stored.
+_Avoid_: Attachment, receipt, evidence, voucher
