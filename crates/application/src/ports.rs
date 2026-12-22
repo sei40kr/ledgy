@@ -1,12 +1,16 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 
-use chrono::NaiveDate;
+use chrono::{DateTime, NaiveDate, Utc};
 use domain::account_title::AccountTitle;
 use domain::fiscal_year::{FiscalYear, OpenFiscalYear};
-use domain::ids::{AccountTitleId, FiscalYearId, PartnerId, RevisionNumber, TagId, TransactionId};
+use domain::ids::{
+    AccountTitleId, FiscalYearId, PartnerId, RevisionNumber, SupportingDocumentId, TagId,
+    TransactionId,
+};
 use domain::monthly_summary::{AccountTitleTotals, Month, MonthlySummary};
 use domain::partner::Partner;
+use domain::supporting_document::{LiveSupportingDocument, SupportingDocument};
 use domain::tag::Tag;
 use domain::transaction::{LiveTransaction, ReferenceChanges, Revision, Transaction};
 
@@ -161,10 +165,84 @@ pub trait Books: Send + Sync {
         &self,
         write: &TransactionWrite,
     ) -> impl Future<Output = Result<(), WriteError>> + Send;
+
+    /// Records the upload of the file `document` is to hold, only if the
+    /// tenant has no upload with its ID. It never changes.
+    fn add_upload(
+        &self,
+        document: &LiveSupportingDocument,
+    ) -> impl Future<Output = Result<(), CreateError>> + Send;
+
+    /// The upload with this ID, registered or not.
+    fn upload(
+        &self,
+        id: &SupportingDocumentId,
+    ) -> impl Future<Output = Result<Option<LiveSupportingDocument>, StorageError>> + Send;
+
+    /// A request, valid for a short while from `at`, that stores the file of
+    /// `document`: only a file of its size and content type, and only if none
+    /// is stored for its ID yet.
+    fn upload_request(
+        &self,
+        document: &LiveSupportingDocument,
+        at: DateTime<Utc>,
+    ) -> impl Future<Output = Result<SignedRequest, StorageError>> + Send;
+
+    /// The file stored for supporting document `id`, if any.
+    fn stored_file(
+        &self,
+        id: &SupportingDocumentId,
+    ) -> impl Future<Output = Result<Option<StoredFile>, StorageError>> + Send;
+
+    /// Registers `document`, only if the tenant has no supporting document
+    /// with its ID.
+    fn add_supporting_document(
+        &self,
+        document: &LiveSupportingDocument,
+    ) -> impl Future<Output = Result<(), CreateError>> + Send;
+
+    /// The tenant's supporting documents that are not deleted, in no
+    /// particular order.
+    fn supporting_documents(
+        &self,
+    ) -> impl Future<Output = Result<Vec<LiveSupportingDocument>, StorageError>> + Send;
+
+    /// The registered supporting document with this ID, deleted or not.
+    fn supporting_document(
+        &self,
+        id: &SupportingDocumentId,
+    ) -> impl Future<Output = Result<Option<Stored<SupportingDocument>>, StorageError>> + Send;
+
+    /// A request, valid for a short while from `at`, that reads the file of
+    /// supporting document `id`.
+    fn download_request(
+        &self,
+        id: &SupportingDocumentId,
+        at: DateTime<Utc>,
+    ) -> impl Future<Output = Result<SignedRequest, StorageError>> + Send;
+}
+
+/// An HTTP request signed for the client to send as is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedRequest {
+    pub url: String,
+    /// The headers the client must send, with exactly these values.
+    pub headers: Vec<(String, String)>,
+    /// When the request stops working.
+    pub expires_at: DateTime<Utc>,
+}
+
+/// A stored file, as the storage describes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredFile {
+    /// The size in bytes.
+    pub size: u64,
+    /// The media type it was stored with, if any.
+    pub media_type: Option<String>,
 }
 
 /// One of the tenant's own account titles, partners, or tags that is not
-/// deleted.
+/// deleted, or one of its supporting documents.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stored<T> {
     pub value: T,

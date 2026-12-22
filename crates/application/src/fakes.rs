@@ -6,17 +6,22 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::sync::{Arc, Mutex};
 
+use chrono::{DateTime, Utc};
 use domain::account_title::AccountTitle;
 use domain::fiscal_year::{FiscalYear, OpenFiscalYear};
-use domain::ids::{AccountTitleId, FiscalYearId, PartnerId, TagId, TenantId, TransactionId};
+use domain::ids::{
+    AccountTitleId, FiscalYearId, PartnerId, SupportingDocumentId, TagId, TenantId, TransactionId,
+};
 use domain::monthly_summary::{AccountTitleTotals, Month, MonthlySummary, SideTotals};
 use domain::partner::Partner;
+use domain::supporting_document::{LiveSupportingDocument, SupportingDocument};
 use domain::tag::Tag;
 use domain::transaction::{LiveTransaction, OwnReferences, Revision, Transaction};
 
 use crate::ports::{
-    AddError, Books, CreateError, Ledger, OwnItem, OwnItems, Position, RenameError, StorageError,
-    Stored, TransactionPage, TransactionQuery, TransactionWrite, UpdateError, WriteError,
+    AddError, Books, CreateError, Ledger, OwnItem, OwnItems, Position, RenameError, SignedRequest,
+    StorageError, Stored, StoredFile, TransactionPage, TransactionQuery, TransactionWrite,
+    UpdateError, WriteError,
 };
 use crate::principal::TenantAccess;
 
@@ -34,6 +39,10 @@ struct State {
     /// Whether each stored transaction is deleted.
     deleted: BTreeMap<(TenantId, TransactionId), bool>,
     summaries: BTreeMap<(TenantId, Month), AccountTitleTotals>,
+    uploads: BTreeMap<(TenantId, SupportingDocumentId), LiveSupportingDocument>,
+    supporting_documents: Own<SupportingDocumentId, LiveSupportingDocument>,
+    /// The files clients uploaded, as the bucket holds them.
+    files: BTreeMap<(TenantId, SupportingDocumentId), StoredFile>,
 }
 
 /// A tenant's own account titles, partners, or tags, each with the number of
@@ -157,6 +166,14 @@ fn every<K, T: Clone>(own: &Own<K, T>, tenant_id: &TenantId) -> Vec<OwnItem<T>> 
             deleted: item.deleted,
         })
         .collect()
+}
+
+fn document(item: &Item<LiveSupportingDocument>) -> SupportingDocument {
+    if item.deleted {
+        SupportingDocument::Deleted(item.value.clone().delete())
+    } else {
+        SupportingDocument::Live(item.value.clone())
+    }
 }
 
 /// The first of `ids` that has no item that is not deleted.
@@ -305,6 +322,13 @@ impl InMemoryLedger {
             .unwrap_or_default();
         totals.retain(|_, side_totals| side_totals.debit != 0 || side_totals.credit != 0);
         totals
+    }
+
+    /// Stores `file` for supporting document `id`, as a client's upload
+    /// would.
+    pub fn store_file(&self, tenant_id: &TenantId, id: &SupportingDocumentId, file: StoredFile) {
+        let mut state = self.state.lock().unwrap();
+        state.files.insert((tenant_id.clone(), id.clone()), file);
     }
 
     /// Stores `year` as another request would, replacing any stored one.
@@ -611,5 +635,110 @@ impl Books for InMemoryBooks {
             .or_default()
             .push(write.transaction.current().clone());
         Ok(())
+    }
+
+    async fn add_upload(&self, document: &LiveSupportingDocument) -> Result<(), CreateError> {
+        let mut state = self.state.lock().unwrap();
+        match state.uploads.entry(self.key(document.id())) {
+            Entry::Occupied(_) => Err(CreateError::Exists),
+            Entry::Vacant(entry) => {
+                entry.insert(document.clone());
+                Ok(())
+            }
+        }
+    }
+
+    async fn upload(
+        &self,
+        id: &SupportingDocumentId,
+    ) -> Result<Option<LiveSupportingDocument>, StorageError> {
+        let state = self.state.lock().unwrap();
+        Ok(state.uploads.get(&self.key(id)).cloned())
+    }
+
+    async fn upload_request(
+        &self,
+        document: &LiveSupportingDocument,
+        at: DateTime<Utc>,
+    ) -> Result<SignedRequest, StorageError> {
+        let media_type = document.content_type().media_type().to_owned();
+        Ok(SignedRequest {
+            url: self.file_url(document.id()),
+            headers: vec![("content-type".to_owned(), media_type)],
+            expires_at: at,
+        })
+    }
+
+    async fn stored_file(
+        &self,
+        id: &SupportingDocumentId,
+    ) -> Result<Option<StoredFile>, StorageError> {
+        let state = self.state.lock().unwrap();
+        Ok(state.files.get(&self.key(id)).cloned())
+    }
+
+    async fn add_supporting_document(
+        &self,
+        document: &LiveSupportingDocument,
+    ) -> Result<(), CreateError> {
+        let mut state = self.state.lock().unwrap();
+        match state.supporting_documents.entry(self.key(document.id())) {
+            Entry::Occupied(_) => Err(CreateError::Exists),
+            Entry::Vacant(entry) => {
+                entry.insert(Item {
+                    value: document.clone(),
+                    refs: 0,
+                    deleted: false,
+                });
+                Ok(())
+            }
+        }
+    }
+
+    async fn supporting_documents(&self) -> Result<Vec<LiveSupportingDocument>, StorageError> {
+        let state = self.state.lock().unwrap();
+        Ok(live(&state.supporting_documents, &self.tenant_id)
+            .cloned()
+            .collect())
+    }
+
+    async fn supporting_document(
+        &self,
+        id: &SupportingDocumentId,
+    ) -> Result<Option<Stored<SupportingDocument>>, StorageError> {
+        let state = self.state.lock().unwrap();
+        Ok(state
+            .supporting_documents
+            .get(&self.key(id))
+            .map(|item| Stored {
+                value: document(item),
+                in_use: item.refs > 0,
+            }))
+    }
+
+    async fn download_request(
+        &self,
+        id: &SupportingDocumentId,
+        at: DateTime<Utc>,
+    ) -> Result<SignedRequest, StorageError> {
+        Ok(SignedRequest {
+            url: self.file_url(id),
+            headers: Vec::new(),
+            expires_at: at,
+        })
+    }
+}
+
+impl InMemoryBooks {
+    fn key(&self, id: &SupportingDocumentId) -> (TenantId, SupportingDocumentId) {
+        (self.tenant_id.clone(), id.clone())
+    }
+
+    fn file_url(&self, id: &SupportingDocumentId) -> String {
+        format!(
+            "https://files.example/{}/{}",
+            self.tenant_id.as_str(),
+            id.as_str()
+        )
     }
 }

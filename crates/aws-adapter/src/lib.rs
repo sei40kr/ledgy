@@ -1,12 +1,14 @@
 mod account_titles;
+mod documents;
 mod fiscal_years;
 mod item;
 mod own;
 mod transactions;
 
 use application::ports::{
-    AddError, Books, CreateError, Ledger, OwnItems, RenameError, StorageError, Stored,
-    TransactionPage, TransactionQuery, TransactionWrite, UpdateError, WriteError,
+    AddError, Books, CreateError, Ledger, OwnItems, RenameError, SignedRequest, StorageError,
+    Stored, StoredFile, TransactionPage, TransactionQuery, TransactionWrite, UpdateError,
+    WriteError,
 };
 use application::principal::TenantAccess;
 use aws_sdk_dynamodb::config::Credentials;
@@ -14,43 +16,58 @@ use aws_sdk_dynamodb::error::{DisplayErrorContext, SdkError};
 use aws_sdk_dynamodb::operation::put_item::PutItemError;
 use aws_sdk_sts::types::Tag as SessionTag;
 use aws_types::SdkConfig;
+use chrono::{DateTime, Utc};
 use domain::account_title::AccountTitle;
 use domain::fiscal_year::{FiscalYear, OpenFiscalYear};
 use domain::ids::{
-    AccountTitleId, FiscalYearId, PartnerId, TagId, TenantId, TransactionId, UserId,
+    AccountTitleId, FiscalYearId, PartnerId, SupportingDocumentId, TagId, TenantId, TransactionId,
+    UserId,
 };
 use domain::monthly_summary::MonthlySummary;
 use domain::partner::Partner;
+use domain::supporting_document::{LiveSupportingDocument, SupportingDocument};
 use domain::tag::Tag;
 use domain::transaction::{Revision, Transaction};
 
-use crate::item::{Item, s};
+use crate::item::{Item, number, s};
 use crate::own::{ACCOUNT_TITLES, PARTNERS, TAGS};
 
 /// Opens a tenant's books by assuming the tenant role with a `tenant_id`
-/// session tag, so IAM limits every access to that tenant's partition.
+/// session tag, so IAM limits every access to that tenant's partition and to
+/// its prefix of the documents bucket.
 pub struct DynamoDbLedger {
     sts: aws_sdk_sts::Client,
     dynamodb: aws_sdk_dynamodb::Config,
+    s3: aws_sdk_s3::Config,
     tenant_role_arn: String,
     table_name: String,
+    documents_bucket: String,
 }
 
 /// One tenant's books, read and written only with the tenant role's
 /// credentials.
 pub struct DynamoDbBooks {
     dynamodb: aws_sdk_dynamodb::Client,
+    s3: aws_sdk_s3::Client,
     table_name: String,
+    documents_bucket: String,
     tenant_id: TenantId,
 }
 
 impl DynamoDbLedger {
-    pub fn new(config: &SdkConfig, tenant_role_arn: String, table_name: String) -> Self {
+    pub fn new(
+        config: &SdkConfig,
+        tenant_role_arn: String,
+        table_name: String,
+        documents_bucket: String,
+    ) -> Self {
         Self {
             sts: aws_sdk_sts::Client::new(config),
             dynamodb: aws_sdk_dynamodb::Config::new(config),
+            s3: aws_sdk_s3::Config::new(config),
             tenant_role_arn,
             table_name,
+            documents_bucket,
         }
     }
 }
@@ -76,20 +93,28 @@ impl Ledger for DynamoDbLedger {
         let credentials = output.credentials().ok_or_else(|| StorageError {
             message: "AssumeRole returned no credentials".to_owned(),
         })?;
-        let config = self
+        let credentials = Credentials::new(
+            credentials.access_key_id(),
+            credentials.secret_access_key(),
+            Some(credentials.session_token().to_owned()),
+            None,
+            "tenant-role",
+        );
+        let dynamodb = self
             .dynamodb
             .to_builder()
-            .credentials_provider(Credentials::new(
-                credentials.access_key_id(),
-                credentials.secret_access_key(),
-                Some(credentials.session_token().to_owned()),
-                None,
-                "tenant-role",
-            ))
+            .credentials_provider(credentials.clone())
+            .build();
+        let s3 = self
+            .s3
+            .to_builder()
+            .credentials_provider(credentials)
             .build();
         Ok(DynamoDbBooks {
-            dynamodb: aws_sdk_dynamodb::Client::from_conf(config),
+            dynamodb: aws_sdk_dynamodb::Client::from_conf(dynamodb),
+            s3: aws_sdk_s3::Client::from_conf(s3),
             table_name: self.table_name.clone(),
+            documents_bucket: self.documents_bucket.clone(),
             tenant_id: access.tenant_id().clone(),
         })
     }
@@ -97,24 +122,8 @@ impl Ledger for DynamoDbLedger {
 
 impl Books for DynamoDbBooks {
     async fn create_fiscal_year(&self, year: &OpenFiscalYear) -> Result<(), CreateError> {
-        self.dynamodb
-            .put_item()
-            .table_name(&self.table_name)
-            .set_item(Some(fiscal_years::item(
-                &self.tenant_id,
-                &year.clone().into(),
-            )))
-            .condition_expression("attribute_not_exists(sk)")
-            .send()
+        self.put_new(fiscal_years::item(&self.tenant_id, &year.clone().into()))
             .await
-            .map(|_| ())
-            .map_err(|error| {
-                if put_condition_failed(&error) {
-                    CreateError::Exists
-                } else {
-                    CreateError::Storage(storage_error(error))
-                }
-            })
     }
 
     async fn fiscal_years(&self) -> Result<Vec<FiscalYear>, StorageError> {
@@ -263,6 +272,71 @@ impl Books for DynamoDbBooks {
     async fn write_transaction(&self, write: &TransactionWrite) -> Result<(), WriteError> {
         self.write(write).await
     }
+
+    async fn add_upload(&self, document: &LiveSupportingDocument) -> Result<(), CreateError> {
+        self.put_new(self.upload_item(document)).await
+    }
+
+    async fn upload(
+        &self,
+        id: &SupportingDocumentId,
+    ) -> Result<Option<LiveSupportingDocument>, StorageError> {
+        let item = self.get(documents::upload_sk(id)).await?;
+        item.as_ref().map(documents::live).transpose()
+    }
+
+    async fn upload_request(
+        &self,
+        document: &LiveSupportingDocument,
+        at: DateTime<Utc>,
+    ) -> Result<SignedRequest, StorageError> {
+        self.presign_upload(document, at).await
+    }
+
+    async fn stored_file(
+        &self,
+        id: &SupportingDocumentId,
+    ) -> Result<Option<StoredFile>, StorageError> {
+        self.head(id).await
+    }
+
+    async fn add_supporting_document(
+        &self,
+        document: &LiveSupportingDocument,
+    ) -> Result<(), CreateError> {
+        self.put_new(self.document_item(document)).await
+    }
+
+    async fn supporting_documents(&self) -> Result<Vec<LiveSupportingDocument>, StorageError> {
+        let mut live = Vec::new();
+        for item in self.query(documents::PREFIX).await? {
+            if let SupportingDocument::Live(document) = documents::document(&item)? {
+                live.push(document);
+            }
+        }
+        Ok(live)
+    }
+
+    async fn supporting_document(
+        &self,
+        id: &SupportingDocumentId,
+    ) -> Result<Option<Stored<SupportingDocument>>, StorageError> {
+        let Some(item) = self.get(documents::sk(id)).await? else {
+            return Ok(None);
+        };
+        Ok(Some(Stored {
+            value: documents::document(&item)?,
+            in_use: number::<u64>(&item, "refs")? > 0,
+        }))
+    }
+
+    async fn download_request(
+        &self,
+        id: &SupportingDocumentId,
+        at: DateTime<Utc>,
+    ) -> Result<SignedRequest, StorageError> {
+        self.presign_download(id, at).await
+    }
 }
 
 impl DynamoDbBooks {
@@ -271,6 +345,25 @@ impl DynamoDbBooks {
             ("tenant_id".to_owned(), s(self.tenant_id.as_str())),
             ("sk".to_owned(), s(sk)),
         ])
+    }
+
+    /// Puts `item` only if the tenant has no item with its sort key.
+    async fn put_new(&self, item: Item) -> Result<(), CreateError> {
+        self.dynamodb
+            .put_item()
+            .table_name(&self.table_name)
+            .set_item(Some(item))
+            .condition_expression("attribute_not_exists(sk)")
+            .send()
+            .await
+            .map(|_| ())
+            .map_err(|error| {
+                if put_condition_failed(&error) {
+                    CreateError::Exists
+                } else {
+                    CreateError::Storage(storage_error(error))
+                }
+            })
     }
 
     /// The item with sort key `sk`, read strongly consistent so a request
@@ -427,27 +520,38 @@ mod tests {
         }
     }
 
-    /// A ledger whose STS calls answer `assume_roles` and whose DynamoDB calls
-    /// answer `dynamodb`, both in order.
+    /// A ledger whose STS calls answer `assume_roles`, whose DynamoDB calls
+    /// answer `dynamodb`, and whose S3 calls answer `s3`, each in order.
     fn ledger(
         assume_roles: &[&Rule],
         dynamodb: &[&Rule],
+        s3: &[&Rule],
         tokens: &SessionTokens,
     ) -> DynamoDbLedger {
-        let mut mocks = MockResponseInterceptor::new().rule_mode(RuleMode::Sequential);
-        for rule in dynamodb {
-            mocks = mocks.with_rule(rule);
-        }
+        let sequence = |rules: &[&Rule]| {
+            let mocks = MockResponseInterceptor::new().rule_mode(RuleMode::Sequential);
+            rules
+                .iter()
+                .fold(mocks, |mocks, rule| mocks.with_rule(rule))
+        };
         DynamoDbLedger {
             sts: mock_client!(aws_sdk_sts, assume_roles),
             dynamodb: aws_sdk_dynamodb::Config::builder()
                 .with_test_defaults_v2()
                 .http_client(create_mock_http_client())
-                .interceptor(mocks)
+                .interceptor(sequence(dynamodb))
                 .interceptor(tokens.clone())
+                .build(),
+            s3: aws_sdk_s3::Config::builder()
+                .with_test_defaults_v2()
+                .region(aws_sdk_s3::config::Region::new("ap-northeast-1"))
+                .http_client(create_mock_http_client())
+                // Presigning sends nothing, so it matches no rule.
+                .interceptor(sequence(s3).allow_passthrough())
                 .build(),
             tenant_role_arn: ROLE_ARN.to_owned(),
             table_name: "ledgy-dev".to_owned(),
+            documents_bucket: "ledgy-dev-documents".to_owned(),
         }
     }
 
@@ -508,6 +612,7 @@ mod tests {
         let ledger = ledger(
             &[&assume_tenant_role("t-1", "t-1-session")],
             &[&put_into("t-1").then_output(written), &exists],
+            &[],
             &tokens,
         );
         let books = ledger.open(&access("t-1")).await.unwrap();
@@ -533,6 +638,7 @@ mod tests {
                 &put_into("t-1").then_output(written),
                 &put_into("t-2").then_output(written),
             ],
+            &[],
             &tokens,
         );
         let year = year(2026, ConsumptionTaxMethod::Exempt);
@@ -555,7 +661,7 @@ mod tests {
                     .build(),
             )
         });
-        let ledger_denied = ledger(&[&denied], &[], &SessionTokens::default());
+        let ledger_denied = ledger(&[&denied], &[], &[], &SessionTokens::default());
         let Err(error) = ledger_denied.open(&access("t-1")).await else {
             panic!("AssumeRole was denied, so opening must fail");
         };
@@ -577,6 +683,7 @@ mod tests {
         let ledger = ledger(
             &[&assume_tenant_role("t-1", "t-1-session")],
             &[&missing],
+            &[],
             &SessionTokens::default(),
         );
         let books = ledger.open(&access("t-1")).await.unwrap();
@@ -594,9 +701,15 @@ mod tests {
     }
 
     pub(crate) async fn books(dynamodb: &[&Rule]) -> DynamoDbBooks {
+        books_and_files(dynamodb, &[]).await
+    }
+
+    /// Tenant `t-1`'s books, whose S3 calls answer `s3`.
+    pub(crate) async fn books_and_files(dynamodb: &[&Rule], s3: &[&Rule]) -> DynamoDbBooks {
         let ledger = ledger(
             &[&assume_tenant_role("t-1", "t-1-session")],
             dynamodb,
+            s3,
             &SessionTokens::default(),
         );
         ledger.open(&access("t-1")).await.unwrap()

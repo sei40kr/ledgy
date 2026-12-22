@@ -11,11 +11,13 @@ domain.workspace = true
 application.workspace = true
 aws-sdk-sts = "1.134.0"
 aws-sdk-dynamodb = "1.144.0"
+aws-sdk-s3 = "1.166.0"
 aws-types = "1.8.0"
-chrono = { version = "0.4.46", default-features = false, features = ["alloc"] }
+chrono = { version = "0.4.46", default-features = false, features = ["alloc", "std"] }
 
 [dev-dependencies]
 aws-sdk-dynamodb = { version = "1.144.0", features = ["test-util"] }
+aws-sdk-s3 = { version = "1.166.0", features = ["test-util"] }
 aws-sdk-sts = { version = "1.134.0", features = ["test-util"] }
 aws-smithy-mocks = "0.3.0"
 tokio = { version = "1.55.0", features = ["macros", "rt"] }

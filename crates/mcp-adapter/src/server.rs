@@ -2,6 +2,7 @@ mod account_titles;
 mod balances;
 mod fiscal_years;
 mod partners;
+mod supporting_documents;
 mod tags;
 mod transactions;
 
@@ -43,7 +44,8 @@ struct TenantParams {
         + Self::partner_router()
         + Self::tag_router()
         + Self::transaction_router()
-        + Self::balance_router())
+        + Self::balance_router()
+        + Self::supporting_document_router())
 )]
 impl<L: Ledger + Send + 'static> ServerHandler for LedgyServer<L> {}
 
@@ -169,19 +171,23 @@ mod tests {
                 "delete_tag",
                 "delete_transaction",
                 "get_general_ledger",
+                "get_supporting_document_download_url",
                 "get_transaction",
                 "get_trial_balance",
                 "list_account_titles",
                 "list_fiscal_years",
                 "list_partners",
+                "list_supporting_documents",
                 "list_tags",
                 "list_tenants",
                 "list_transactions",
                 "record_transaction",
+                "register_supporting_document",
                 "rename_account_title",
                 "rename_partner",
                 "rename_tag",
                 "reopen_fiscal_year",
+                "request_supporting_document_upload",
                 "set_consumption_tax_method",
                 "update_transaction",
             ]

@@ -16,6 +16,7 @@ pub fn delete_supporting_document(
 
 #[cfg(test)]
 mod tests {
+    use chrono::DateTime;
     use domain::ids::{SupportingDocumentId, UserId};
     use domain::supporting_document::ContentType;
 
@@ -28,6 +29,7 @@ mod tests {
             ContentType::Pdf,
             1,
             UserId::new("alice").unwrap(),
+            DateTime::from_timestamp(1, 0).unwrap(),
         )
         .unwrap()
     }

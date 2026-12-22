@@ -1,6 +1,8 @@
 //! Supporting documents: one file each, such as a receipt or an invoice,
 //! evidencing any number of transactions.
 
+use chrono::{DateTime, Utc};
+
 use crate::ids::{SupportingDocumentId, UserId};
 
 /// The largest supporting document file accepted, in bytes.
@@ -20,16 +22,15 @@ pub struct UnsupportedContentTypeError {
 }
 
 impl ContentType {
+    pub const ALL: [Self; 4] = [Self::Pdf, Self::Jpeg, Self::Png, Self::Webp];
+
     pub fn from_media_type(media_type: &str) -> Result<Self, UnsupportedContentTypeError> {
-        match media_type {
-            "application/pdf" => Ok(Self::Pdf),
-            "image/jpeg" => Ok(Self::Jpeg),
-            "image/png" => Ok(Self::Png),
-            "image/webp" => Ok(Self::Webp),
-            _ => Err(UnsupportedContentTypeError {
+        Self::ALL
+            .into_iter()
+            .find(|content_type| content_type.media_type() == media_type)
+            .ok_or_else(|| UnsupportedContentTypeError {
                 media_type: media_type.to_owned(),
-            }),
-        }
+            })
     }
 
     pub fn media_type(self) -> &'static str {
@@ -61,6 +62,7 @@ pub struct LiveSupportingDocument {
     content_type: ContentType,
     size: u64,
     uploaded_by: UserId,
+    uploaded_at: DateTime<Utc>,
 }
 
 /// A soft-deleted supporting document. Its file stays stored.
@@ -71,6 +73,30 @@ pub struct DeletedSupportingDocument {
     content_type: ContentType,
     size: u64,
     uploaded_by: UserId,
+    uploaded_at: DateTime<Utc>,
+}
+
+/// A stored supporting document, live or deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SupportingDocument {
+    Live(LiveSupportingDocument),
+    Deleted(DeletedSupportingDocument),
+}
+
+impl SupportingDocument {
+    pub fn id(&self) -> &SupportingDocumentId {
+        match self {
+            Self::Live(live) => live.id(),
+            Self::Deleted(deleted) => deleted.id(),
+        }
+    }
+
+    pub fn file_name(&self) -> &str {
+        match self {
+            Self::Live(live) => live.file_name(),
+            Self::Deleted(deleted) => deleted.file_name(),
+        }
+    }
 }
 
 impl LiveSupportingDocument {
@@ -82,6 +108,7 @@ impl LiveSupportingDocument {
         content_type: ContentType,
         size: u64,
         uploaded_by: UserId,
+        uploaded_at: DateTime<Utc>,
     ) -> Result<Self, SupportingDocumentError> {
         if file_name.trim().is_empty() {
             return Err(SupportingDocumentError::FileNameBlank);
@@ -98,6 +125,7 @@ impl LiveSupportingDocument {
             content_type,
             size,
             uploaded_by,
+            uploaded_at,
         })
     }
 
@@ -122,6 +150,12 @@ impl LiveSupportingDocument {
         &self.uploaded_by
     }
 
+    /// When the member asked to upload the file, which they did within
+    /// minutes after.
+    pub fn uploaded_at(&self) -> DateTime<Utc> {
+        self.uploaded_at
+    }
+
     /// Soft-deletes the record. Whether a live transaction still references it
     /// is for the caller to check first.
     pub fn delete(self) -> DeletedSupportingDocument {
@@ -131,6 +165,7 @@ impl LiveSupportingDocument {
             content_type: self.content_type,
             size: self.size,
             uploaded_by: self.uploaded_by,
+            uploaded_at: self.uploaded_at,
         }
     }
 }
@@ -156,12 +191,18 @@ impl DeletedSupportingDocument {
     pub fn uploaded_by(&self) -> &UserId {
         &self.uploaded_by
     }
+
+    /// When the member asked to upload the file, which they did within
+    /// minutes after.
+    pub fn uploaded_at(&self) -> DateTime<Utc> {
+        self.uploaded_at
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixtures::user;
+    use crate::fixtures::{at, user};
 
     fn document(
         file_name: &str,
@@ -173,6 +214,7 @@ mod tests {
             ContentType::Pdf,
             size,
             user("alice"),
+            at(1),
         )
     }
 
@@ -218,5 +260,6 @@ mod tests {
         assert_eq!(deleted.content_type(), ContentType::Pdf);
         assert_eq!(deleted.size(), 1);
         assert_eq!(deleted.uploaded_by(), &user("alice"));
+        assert_eq!(deleted.uploaded_at(), at(1));
     }
 }
