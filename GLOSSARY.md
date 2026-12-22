@@ -49,5 +49,5 @@ The full content of a **Transaction** at one point in its history. A Revision ne
 _Avoid_: Version, history entry, audit log
 
 **Supporting Document**:
-One file, such as a receipt or an invoice, that evidences any number of **Transactions**. A **Member** uploads the file and then registers it, and its content never changes once stored.
+One file, such as a receipt or an invoice, that evidences any number of **Transactions**. A **Member** uploads the file and then registers it, and its content never changes once stored. It can be deleted only while no Transaction references it, and its file stays readable afterwards.
 _Avoid_: Attachment, receipt, evidence, voucher

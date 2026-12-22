@@ -18,7 +18,9 @@
 //! It is put on `attribute_not_exists(sk)` and never changes. Registering the
 //! upload puts the supporting document's item at `SD#<supporting document
 //! ID>` on `attribute_not_exists(sk)`, with the same attributes and `refs` and
-//! `deleted` as the tenant's own items have ([`crate::own`]).
+//! `deleted` as the tenant's own items have ([`crate::own`]). Deleting it sets
+//! `deleted` on condition `deleted = :false AND refs = :zero`, so it and a
+//! transaction write that starts referencing it cannot both succeed.
 
 use std::time::Duration;
 
@@ -248,10 +250,11 @@ fn signed_headers<'a>(
 mod tests {
     use std::collections::HashMap;
 
-    use application::ports::{Books, CreateError, Stored};
+    use application::ports::{Books, CreateError, Stored, UpdateError};
     use aws_sdk_dynamodb::operation::get_item::GetItemOutput;
     use aws_sdk_dynamodb::operation::put_item::{PutItemError, PutItemOutput};
     use aws_sdk_dynamodb::operation::query::QueryOutput;
+    use aws_sdk_dynamodb::operation::update_item::{UpdateItemError, UpdateItemOutput};
     use aws_sdk_dynamodb::types::error::ConditionalCheckFailedException;
     use aws_sdk_s3::operation::head_object::HeadObjectOutput;
     use aws_smithy_mocks::{Rule, mock};
@@ -466,6 +469,36 @@ mod tests {
         assert_eq!(
             books.add_supporting_document(&receipt()).await,
             Err(CreateError::Exists)
+        );
+    }
+
+    #[tokio::test]
+    async fn deletes_a_document_by_marking_it_only_while_it_is_live_and_unreferenced() {
+        let update = || {
+            mock!(aws_sdk_dynamodb::Client::update_item).match_requests(|req| {
+                let values = req.expression_attribute_values().unwrap();
+                req.key() == Some(&key("SD#d-1"))
+                    && req.update_expression() == Some("SET deleted = :true")
+                    && req.condition_expression() == Some("deleted = :false AND refs = :zero")
+                    && values[":true"] == AttributeValue::Bool(true)
+                    && values[":false"] == AttributeValue::Bool(false)
+                    && values[":zero"] == AttributeValue::N("0".to_owned())
+            })
+        };
+        let books = books(&[
+            &update().then_output(|| UpdateItemOutput::builder().build()),
+            &update().then_error(|| {
+                UpdateItemError::ConditionalCheckFailedException(
+                    ConditionalCheckFailedException::builder().build(),
+                )
+            }),
+        ])
+        .await;
+
+        assert_eq!(books.delete_supporting_document(&receipt()).await, Ok(()));
+        assert_eq!(
+            books.delete_supporting_document(&receipt()).await,
+            Err(UpdateError::Conflict)
         );
     }
 

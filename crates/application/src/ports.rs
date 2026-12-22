@@ -213,6 +213,13 @@ pub trait Books: Send + Sync {
         id: &SupportingDocumentId,
     ) -> impl Future<Output = Result<Option<Stored<SupportingDocument>>, StorageError>> + Send;
 
+    /// Soft-deletes `read`, only if it is still not deleted and no live
+    /// transaction references it. Its file stays stored.
+    fn delete_supporting_document(
+        &self,
+        read: &LiveSupportingDocument,
+    ) -> impl Future<Output = Result<(), UpdateError>> + Send;
+
     /// A request, valid for a short while from `at`, that reads the file of
     /// supporting document `id`.
     fn download_request(

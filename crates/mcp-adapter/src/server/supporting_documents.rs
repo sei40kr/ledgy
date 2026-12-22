@@ -1,3 +1,4 @@
+use application::delete_supporting_document::{self, DeleteSupportingDocumentError};
 use application::download_supporting_document::{self, DownloadSupportingDocumentError};
 use application::list_supporting_documents::{self, ListSupportingDocumentsError};
 use application::ports::{Ledger, SignedRequest};
@@ -213,6 +214,38 @@ impl<L: Ledger + Send + 'static> LedgyServer<L> {
             }
         }
     }
+
+    #[tool(
+        description = "Delete a supporting document. One a transaction references cannot be deleted. Its file is kept and stays downloadable."
+    )]
+    async fn delete_supporting_document(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(params): Parameters<SupportingDocumentParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        use DeleteSupportingDocumentError as E;
+        let principal = principal(&parts)?;
+        let tenant_id = tenant_id(params.tenant_id)?;
+        let id = supporting_document_id(params.supporting_document_id)?;
+        let result = delete_supporting_document::delete_supporting_document(
+            &*self.ledger,
+            &principal,
+            &tenant_id,
+            id,
+        )
+        .await;
+        match result {
+            Ok(deleted) => answer(json!({ "id": deleted.id().as_str(), "deleted": true })),
+            Err(E::NotAMember(error)) => not_a_member(error),
+            Err(E::NotFound(error)) => refused(not_found(&error.id)),
+            Err(E::Referenced(error)) => refused(format!(
+                "証憑「{}」は取引から参照されているため、削除できません。",
+                error.id.as_str()
+            )),
+            Err(E::Conflict(_)) => conflict(),
+            Err(E::Storage(error)) => write_failure("delete_supporting_document", error),
+        }
+    }
 }
 
 pub(super) fn supporting_document_id(id: String) -> Result<SupportingDocumentId, ErrorData> {
@@ -252,7 +285,8 @@ fn document(document: &LiveSupportingDocument) -> Value {
 pub(super) mod tests {
     use application::fakes::InMemoryLedger;
     use application::ports::StoredFile;
-    use domain::ids::TenantId;
+    use domain::fiscal_year::{ConsumptionTaxMethod, OpenFiscalYear};
+    use domain::ids::{FiscalYearId, TenantId};
 
     use crate::testing::{answer, call, refusal};
 
@@ -436,5 +470,44 @@ pub(super) mod tests {
             json!(format!("https://files.example/t-1/{id}"))
         );
         assert_eq!(refusal(&unknown), "証憑「d-9」はありません。");
+    }
+
+    #[tokio::test]
+    async fn refuses_to_delete_a_referenced_document_and_deletes_it_once_unreferenced() {
+        let ledger = InMemoryLedger::default();
+        ledger.put_fiscal_year(
+            &TenantId::new("t-1").unwrap(),
+            OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt).into(),
+        );
+        let id = uploaded(&ledger).await;
+        call(&ledger, "register_supporting_document", key(&id)).await;
+        let transaction = "0192f5c4-8a3e-7b21-9c4d-5e6f7a8b9c0d";
+        let content = |documents: Value| {
+            json!({
+                "tenantId": "t-1",
+                "transactionId": transaction,
+                "date": "2026-01-15",
+                "lines": [{
+                    "debit": { "accountTitleId": "expense_supplies", "amount": 1_000 },
+                    "credit": { "accountTitleId": "asset_cash", "amount": 1_000 },
+                }],
+                "supportingDocumentIds": documents,
+            })
+        };
+        call(&ledger, "record_transaction", content(json!([id]))).await;
+
+        let referenced = call(&ledger, "delete_supporting_document", key(&id)).await;
+        let mut dropped = content(json!([]));
+        dropped["baseRevision"] = json!(1);
+        call(&ledger, "update_transaction", dropped).await;
+        let deleted = call(&ledger, "delete_supporting_document", key(&id)).await;
+        let download = call(&ledger, "get_supporting_document_download_url", key(&id)).await;
+
+        assert_eq!(
+            refusal(&referenced),
+            format!("証憑「{id}」は取引から参照されているため、削除できません。")
+        );
+        assert_eq!(answer(&deleted), json!({ "id": id, "deleted": true }));
+        assert!(answer(&download)["downloadUrl"].is_string());
     }
 }

@@ -14,6 +14,8 @@ use application::principal::TenantAccess;
 use aws_sdk_dynamodb::config::Credentials;
 use aws_sdk_dynamodb::error::{DisplayErrorContext, SdkError};
 use aws_sdk_dynamodb::operation::put_item::PutItemError;
+use aws_sdk_dynamodb::operation::update_item::UpdateItemError;
+use aws_sdk_dynamodb::types::AttributeValue;
 use aws_sdk_sts::types::Tag as SessionTag;
 use aws_types::SdkConfig;
 use chrono::{DateTime, Utc};
@@ -334,6 +336,34 @@ impl Books for DynamoDbBooks {
             value: documents::document(&item)?,
             in_use: number::<u64>(&item, "refs")? > 0,
         }))
+    }
+
+    async fn delete_supporting_document(
+        &self,
+        read: &LiveSupportingDocument,
+    ) -> Result<(), UpdateError> {
+        self.dynamodb
+            .update_item()
+            .table_name(&self.table_name)
+            .set_key(Some(self.key(documents::sk(read.id()))))
+            .update_expression("SET deleted = :true")
+            .condition_expression("deleted = :false AND refs = :zero")
+            .expression_attribute_values(":true", AttributeValue::Bool(true))
+            .expression_attribute_values(":false", AttributeValue::Bool(false))
+            .expression_attribute_values(":zero", AttributeValue::N("0".to_owned()))
+            .send()
+            .await
+            .map(|_| ())
+            .map_err(|error| {
+                let failed = error
+                    .as_service_error()
+                    .is_some_and(UpdateItemError::is_conditional_check_failed_exception);
+                if failed {
+                    UpdateError::Conflict
+                } else {
+                    UpdateError::Storage(storage_error(error))
+                }
+            })
     }
 
     async fn download_request(

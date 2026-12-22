@@ -734,6 +734,19 @@ impl Books for InMemoryBooks {
             }))
     }
 
+    async fn delete_supporting_document(
+        &self,
+        read: &LiveSupportingDocument,
+    ) -> Result<(), UpdateError> {
+        let mut state = self.state.lock().unwrap();
+        delete(
+            &mut state.supporting_documents,
+            &self.tenant_id,
+            read.id(),
+            read,
+        )
+    }
+
     async fn download_request(
         &self,
         id: &SupportingDocumentId,

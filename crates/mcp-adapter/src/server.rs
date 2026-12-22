@@ -168,6 +168,7 @@ mod tests {
                 "create_tag",
                 "delete_account_title",
                 "delete_partner",
+                "delete_supporting_document",
                 "delete_tag",
                 "delete_transaction",
                 "get_general_ledger",
