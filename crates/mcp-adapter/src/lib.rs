@@ -109,6 +109,12 @@ mod tests {
         })
     }
 
+    /// The text of a refusal, which is a tool result flagged `isError`.
+    fn refusal(response: &Value) -> &str {
+        assert_eq!(response["result"]["isError"], json!(true), "{response}");
+        response["result"]["content"][0]["text"].as_str().unwrap()
+    }
+
     /// The JSON-RPC error's code and message.
     fn error(response: &Value) -> (i64, &str) {
         let error = &response["error"];
@@ -138,8 +144,8 @@ mod tests {
         let response = create_fiscal_year(FakeLedger(Ok(())), arguments("t-2", "general")).await;
 
         assert_eq!(
-            error(&response),
-            (INVALID_PARAMS, "テナント「t-2」のメンバーではありません。")
+            refusal(&response),
+            "テナント「t-2」のメンバーではありません。"
         );
     }
 
@@ -152,8 +158,8 @@ mod tests {
         .await;
 
         assert_eq!(
-            error(&response),
-            (INVALID_PARAMS, "2026年の会計年度はすでに作成されています。")
+            refusal(&response),
+            "2026年の会計年度はすでに作成されています。"
         );
     }
 

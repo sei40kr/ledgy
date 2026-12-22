@@ -81,43 +81,45 @@ impl<L: Ledger + Send + 'static> LedgyServer<L> {
                     None,
                 )
             })?;
-        let year = create_fiscal_year::create_fiscal_year(
+        let result = create_fiscal_year::create_fiscal_year(
             &*self.ledger,
             &principal,
             &tenant_id,
             FiscalYearId::new(params.year),
             method,
         )
-        .await
-        .map_err(|error| match error {
-            CreateFiscalYearError::NotAMember(error) => ErrorData::invalid_params(
-                format!(
-                    "テナント「{}」のメンバーではありません。",
-                    error.tenant_id.as_str()
-                ),
-                None,
-            ),
-            CreateFiscalYearError::Exists(error) => ErrorData::invalid_params(
-                format!("{}年の会計年度はすでに作成されています。", error.id.year()),
-                None,
-            ),
-            CreateFiscalYearError::Storage(error) => {
+        .await;
+        match result {
+            Ok(year) => Ok(CallToolResult::success(vec![ContentBlock::text(
+                json!({
+                    "fiscalYear": year.id().year(),
+                    "consumptionTaxMethod": method_name(year.consumption_tax_method()),
+                    "closed": false,
+                })
+                .to_string(),
+            )])),
+            Err(CreateFiscalYearError::NotAMember(error)) => refused(format!(
+                "テナント「{}」のメンバーではありません。",
+                error.tenant_id.as_str()
+            )),
+            Err(CreateFiscalYearError::Exists(error)) => refused(format!(
+                "{}年の会計年度はすでに作成されています。",
+                error.id.year()
+            )),
+            Err(CreateFiscalYearError::Storage(error)) => {
                 eprintln!("create_fiscal_year: {}", error.message);
-                ErrorData::internal_error(
+                Err(ErrorData::internal_error(
                     "帳簿に書き込めませんでした。しばらくしてからもう一度お試しください。",
                     None,
-                )
+                ))
             }
-        })?;
-        Ok(CallToolResult::success(vec![ContentBlock::text(
-            json!({
-                "fiscalYear": year.id().year(),
-                "consumptionTaxMethod": method_name(year.consumption_tax_method()),
-                "closed": false,
-            })
-            .to_string(),
-        )]))
+        }
     }
+}
+
+/// A business refusal, returned as a tool result the model reads rather than a protocol error.
+fn refused(text: String) -> Result<CallToolResult, ErrorData> {
+    Ok(CallToolResult::error(vec![ContentBlock::text(text)]))
 }
 
 fn principal(parts: &Parts) -> Result<Principal, ErrorData> {
