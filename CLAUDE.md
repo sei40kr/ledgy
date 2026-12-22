@@ -1,0 +1,68 @@
+# Ledgy development conventions
+
+A double-entry bookkeeping service for Japanese sole proprietors.
+Ledgy is headless. It is a Rust Cargo workspace that serves its usecases as MCP tools from a Lambda function behind API Gateway, with DynamoDB for the books, S3 for supporting document files, and a Cognito User Pool as the OAuth authorization server. A screen is planned as another inbound adapter over the same usecases.
+
+`GLOSSARY.md` defines the domain terms; use them, and add a term there when one is settled. `docs/adr/` records the decisions behind the architecture.
+
+## Commands
+
+Run every command inside `nix develop`, which provides the Rust toolchain.
+
+| Command | What it does |
+|---|---|
+| `cargo build --workspace` | Builds every crate |
+| `cargo test --workspace` | Runs every test |
+| `cargo clippy --workspace --all-targets -- -D warnings` | Lints every crate, including the ban on floating-point arithmetic |
+| `cargo fmt --all` | Formats the Rust code; `nix fmt` formats Rust and Nix together |
+
+## Architecture (Clean Architecture)
+
+Dependencies flow inward: adapters → `application` → `domain`, and nowhere else. Each layer is its own crate under `crates/`, and a crate can only use what its `Cargo.toml` declares, so an import against the flow fails to compile. Never add a dependency that points outward.
+
+| Crate | Layer | May depend on |
+|---|---|---|
+| `domain` | Models and pure calculations over them | Nothing in the workspace |
+| `application` | Usecases and the port traits they use | `domain` |
+| `aws-adapter` | Outbound: the ports on DynamoDB, and supporting document files and presigned upload URLs on S3 | `application`, `domain` |
+| `mcp-adapter` | Inbound: the controller that serves the usecases as MCP tools | `application`, `domain` |
+| `mcp-app-aws-lambda` | Composition root: builds the adapters, wires them together, and starts the Lambda runtime. It handles no request itself. | Every crate |
+
+- `domain` does no I/O, has no async code, and depends on no AWS, MCP, or runtime crate. Domain services are pure calculations over models. If a function needs a repository it is a usecase, otherwise it belongs in the domain. Every ID is a newtype; construct it once where a value enters the system.
+- `application` holds one module per usecase and the port traits. A usecase orchestrates repositories through ports and never names an AWS type.
+- An inbound adapter is a controller. It only parses its input, builds the caller's principal from the authenticated token, calls usecases, and renders their results and errors. **Never put business logic, such as balance arithmetic, aggregation, or validation, in an adapter.** Normalizing what the client sent, such as trimming search words, is adapter work.
+- An outbound adapter implements ports and confines transaction control and DynamoDB item layout.
+
+## Invariants (a violation is always rejected in review)
+
+1. **Amounts are integer yen only.** Money is a monetary-amount value type whose constructor accepts only a safe integer. The workspace denies `clippy::float_arithmetic`.
+2. **Nothing is ever hard-deleted.** Deleting a transaction or a supporting document is a soft delete recorded as data.
+3. **A transaction's content lives in its revisions.** Revisions are append-only and each records the full content of one version. The transaction item links to the current revision and carries a copy of its content.
+4. **Every write to a transaction is one `TransactWriteItems` call in `aws-adapter`.** It appends the revision, updates the transaction item, and applies the delta to the monthly summaries. A monthly summary is one item per tenant and month holding every account title's debit and credit totals; a change of date touches the old month and the new month.
+5. **Transaction writes are idempotent.** The client chooses the transaction ID, and creation is a conditional put on `attribute_not_exists`. An update or a delete names the revision it was based on, and it fails if that revision is no longer current.
+6. **A transaction is lines whose debits and credits balance.** A line is a debit side, a credit side, or both, plus one memo; a side names an account title and a positive amount. A transaction whose debits and credits differ is refused, never saved. There are no drafts: every saved transaction counts toward the summaries, the ledgers, and the trial balance at once.
+7. **Partners and tags belong to the transaction, not to a line.** A transaction names any number of partners and tags, including none.
+8. **A supporting document is one file that evidences any number of transactions.** Which supporting documents a transaction references is revision content. The S3 object is written once and never overwritten or deleted. A supporting document cannot be soft-deleted while a live transaction references it. Files arrive through a presigned upload URL.
+9. **A tax category holds only its nature and rate** (`taxable10`, `taxable8`, `nonTaxable`, `taxExempt`, `outOfScope`). Whether it is a sale or a purchase follows from the account title's category. Each category limits the tax categories it may carry: 免税 on revenue only, and nothing but 対象外 on liabilities and equity. Every side carries a tax category, and every asset, revenue, and expense account title has a default one; 対象外 means none. A side names its account title by an ID that carries the category, so the types make a forbidden pair of category and tax category unrepresentable. The only refusal is the parse of the raw tax category a client sends, and a side the client gives none takes its account title's default.
+10. **Every account title names the 青色申告決算書 (一般用) line it is reported on**, always one its category allows.
+11. **Opening balances are always derived** from the monthly summaries of every earlier fiscal year and never stored. Correcting an earlier fiscal year changes every later year's opening balances.
+12. **Closing a fiscal year freezes its transactions.** Any member may close or reopen a fiscal year, and every closing and reopening is recorded. A fiscal year records its consumption tax method (`exempt`, `general`, `simplified`, `twoTenthsSpecial`); Ledgy does not compute the tax due.
+13. **IAM isolates tenants.** A tenant is a Cognito group named by its tenant ID, and membership is managed in the AWS console. Every member of a tenant has the same rights, and one user may belong to several tenants, so every tool takes a tenant ID. The inbound adapter builds a principal from the access token's `sub` and `cognito:groups` claims. Every usecase takes that principal and refuses a tenant the principal is not a member of; this check is the only thing that keeps a user out of another tenant's books, so it lives in `application`, where no adapter can skip it. `aws-adapter` then calls STS `AssumeRole` with a `tenant_id` session tag, and every DynamoDB access for the request uses those credentials, which `dynamodb:LeadingKeys` limits to that tenant's partition key. Every tenant-owned item therefore has the tenant ID as its partition key.
+14. **Creating a tenant's first fiscal year initializes its books**, adding the standard account titles if none exist. Running it again changes nothing.
+15. **Development and tests never reach a real AWS account.**
+
+## MCP
+
+- The MCP server speaks stateless Streamable HTTP and answers each request with JSON. It keeps no session and sends no server-initiated messages.
+- Claude.ai and Claude Desktop connect through one pre-registered Cognito app client with OAuth.
+
+## Testing conventions
+
+- `domain` and `application` are covered by unit tests, with in-memory fakes for the ports.
+- Cover the invariants that guard the books most: a request cannot touch another tenant, history cannot be rewritten, nothing can be hard-deleted, and an unbalanced transaction cannot be saved.
+
+## Miscellaneous
+
+- **Code comments, doc comments, test names, and documentation are written in English. Everything a user reads is Japanese**, including error messages and the standard chart of accounts.
+- **Display text never lives in `domain` or `application`.** Every refusal is its own error type, declared beside the rule or usecase it belongs to and carrying only the facts of the violation. Each inbound adapter words those errors in Japanese.
+- Commit one feature at a time: implement, get the tests green, then commit.
