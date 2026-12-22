@@ -5,3 +5,6 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+chrono = { version = "0.4.46", default-features = false }

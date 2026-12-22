@@ -290,6 +290,9 @@ dependencies = [
 [[package]]
 name = "domain"
 version = "0.0.0"
+dependencies = [
+ "chrono",
+]
 
 [[package]]
 name = "dyn-clone"
