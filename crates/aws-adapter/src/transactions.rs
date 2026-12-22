@@ -13,6 +13,8 @@
 //! - `partner_ids`, `tag_ids`, and `supporting_document_ids` (string sets),
 //!   each absent when empty, as DynamoDB has no empty set.
 //! - `recorded_by` (string, the user ID) and `recorded_at` (string, RFC 3339).
+//! - `origin` (string), the spelling of the transaction's origin, absent on a
+//!   manual transaction, so items written before origins read as manual.
 //!
 //! A transaction's item, at sort key `TX#<transaction ID>`, holds a copy of
 //! its current revision's attributes and adds:
@@ -42,7 +44,7 @@
 //! 2. A put of the new revision's item, conditioned on
 //!    `attribute_not_exists(sk)`.
 //! 3. A condition check of each fiscal year the transaction's dates fall in
-//!    before and after, on [`fiscal_years::UNCHANGED`] as read open.
+//!    before and after, on [`crate::fiscal_years::UNCHANGED`] as read open.
 //! 4. `ADD refs :one` on each own account title, partner, tag, and supporting
 //!    document the write starts referencing, and then `ADD refs :minus_one` on
 //!    each it stops referencing, both conditioned on `deleted = :false`
@@ -59,7 +61,7 @@ use application::ports::{
 use application::record_transaction::side;
 use aws_sdk_dynamodb::error::{BuildError, SdkError};
 use aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError;
-use aws_sdk_dynamodb::types::{AttributeValue, ConditionCheck, Put, TransactWriteItem, Update};
+use aws_sdk_dynamodb::types::{AttributeValue, Put, TransactWriteItem, Update};
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use domain::account_title::TaxCategory;
 use domain::ids::{
@@ -69,12 +71,12 @@ use domain::money::{MonetaryAmount, PositiveMonetaryAmount};
 use domain::monthly_summary::{AccountTitleTotals, Month, MonthlySummary, SideTotals};
 use domain::transaction::{
     DeletedTransaction, Line, LineSides, LiveTransaction, Revision, Side, Transaction,
-    TransactionContent,
+    TransactionContent, TransactionOrigin,
 };
 
 use crate::item::{Item, list, malformed, number, s, string};
 use crate::own::{ACCOUNT_TITLES, PARTNERS, TAGS};
-use crate::{DynamoDbBooks, documents, fiscal_years, storage_error};
+use crate::{DynamoDbBooks, documents, storage_error};
 
 pub(crate) const LIVE_BY_DATE: &str = "live_by_date";
 
@@ -139,8 +141,10 @@ fn line_item(line: &Line) -> AttributeValue {
     AttributeValue::M(item)
 }
 
-/// The attributes of a revision, which the transaction's item copies.
-fn revision_attributes(revision: &Revision) -> Item {
+/// The attributes of the current revision of `transaction`, which the
+/// transaction's item copies.
+fn revision_attributes(transaction: &Transaction) -> Item {
+    let revision = transaction.current();
     let content = &revision.content;
     let mut item = Item::from([
         ("revision".to_owned(), n(revision.number.get())),
@@ -176,20 +180,25 @@ fn revision_attributes(revision: &Revision) -> Item {
             item.insert(name.to_owned(), set);
         }
     }
+    if transaction.origin() != TransactionOrigin::Manual {
+        item.insert("origin".to_owned(), s(transaction.origin().spelling()));
+    }
     item
 }
 
 impl DynamoDbBooks {
-    fn revision_item(&self, id: &TransactionId, revision: &Revision) -> Item {
-        let mut item = self.key(revision_sk(id, revision.number));
-        item.extend(revision_attributes(revision));
+    /// The item of the current revision of `transaction`.
+    fn revision_item(&self, transaction: &Transaction) -> Item {
+        let number = transaction.current().number;
+        let mut item = self.key(revision_sk(transaction.id(), number));
+        item.extend(revision_attributes(transaction));
         item
     }
 
     fn transaction_item(&self, transaction: &Transaction) -> Item {
         let (id, current) = (transaction.id(), transaction.current());
         let mut item = self.key(sk(id));
-        item.extend(revision_attributes(current));
+        item.extend(revision_attributes(transaction));
         let account_title_ids: Vec<String> = current
             .content
             .account_title_ids()
@@ -257,9 +266,7 @@ impl DynamoDbBooks {
             .build()?;
         let revision = Put::builder()
             .table_name(&self.table_name)
-            .set_item(Some(
-                self.revision_item(transaction.id(), transaction.current()),
-            ))
+            .set_item(Some(self.revision_item(transaction)))
             .condition_expression("attribute_not_exists(sk)")
             .build()?;
         let mut actions = vec![
@@ -273,14 +280,8 @@ impl DynamoDbBooks {
             ),
         ];
         for year in &write.years {
-            let check = ConditionCheck::builder()
-                .table_name(&self.table_name)
-                .set_key(Some(self.key(fiscal_years::sk(year.id()))))
-                .condition_expression(fiscal_years::UNCHANGED)
-                .set_expression_attribute_values(Some(fiscal_years::values(&year.clone().into())))
-                .build()?;
             actions.push((
-                TransactWriteItem::builder().condition_check(check).build(),
+                self.year_unchanged(year)?,
                 Some(WriteError::FiscalYearChanged(year.id().clone())),
             ));
         }
@@ -501,10 +502,25 @@ pub(crate) fn transaction(item: &Item) -> Result<Transaction, StorageError> {
         .get("deleted")
         .and_then(|deleted| deleted.as_bool().ok())
         .ok_or_else(|| malformed(item, "no boolean attribute deleted"))?;
+    let origin = match item.get("origin") {
+        None => TransactionOrigin::Manual,
+        Some(_) => TransactionOrigin::from_spelling(string(item, "origin")?)
+            .ok_or_else(|| malformed(item, "unknown origin"))?,
+    };
     Ok(if *deleted {
-        DeletedTransaction { id, current }.into()
+        DeletedTransaction {
+            id,
+            origin,
+            current,
+        }
+        .into()
     } else {
-        LiveTransaction { id, current }.into()
+        LiveTransaction {
+            id,
+            origin,
+            current,
+        }
+        .into()
     })
 }
 
@@ -877,6 +893,37 @@ mod tests {
                 ("debit#expense_u".to_owned(), n(-1_000)),
                 ("credit#asset_cash".to_owned(), n(-1_000)),
             ])
+        );
+    }
+
+    #[tokio::test]
+    async fn marks_both_items_of_a_transfer_with_its_origin_and_reads_it_back() {
+        let sent = Transactions::default();
+        let books = books(&[&transact(&sent).then_output(committed)]).await;
+        let mut write = creation();
+        let Transaction::Live(live) = write.transaction else {
+            unreachable!()
+        };
+        write.transaction = LiveTransaction {
+            origin: TransactionOrigin::HouseholdApportionment,
+            ..live
+        }
+        .into();
+
+        books.write_transaction(&write).await.unwrap();
+
+        let sent = sent.lock().unwrap();
+        let item = sent[0][0].put().unwrap().item();
+        let revision = sent[0][1].put().unwrap().item();
+        for item in [item, revision] {
+            assert_eq!(item["origin"], s("householdApportionment"));
+        }
+        assert_eq!(transaction(item), Ok(write.transaction.clone()));
+        let mut written_before_origins = item.clone();
+        written_before_origins.remove("origin");
+        assert_eq!(
+            transaction(&written_before_origins).map(|read| read.origin()),
+            Ok(TransactionOrigin::Manual)
         );
     }
 

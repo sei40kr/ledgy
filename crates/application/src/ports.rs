@@ -4,9 +4,10 @@ use std::future::Future;
 use chrono::{DateTime, NaiveDate, Utc};
 use domain::account_title::AccountTitle;
 use domain::fiscal_year::{FiscalYear, OpenFiscalYear};
+use domain::household_apportionment::{BusinessShare, BusinessShares};
 use domain::ids::{
-    AccountTitleId, FiscalYearId, PartnerId, RevisionNumber, SupportingDocumentId, TagId, TenantId,
-    TransactionId,
+    AccountTitleId, ExpenseAccountTitleId, FiscalYearId, PartnerId, RevisionNumber,
+    SupportingDocumentId, TagId, TenantId, TransactionId,
 };
 use domain::monthly_summary::{AccountTitleTotals, Month, MonthlySummary};
 use domain::partner::Partner;
@@ -62,6 +63,21 @@ pub trait Books: Send + Sync {
         &self,
         read: &FiscalYear,
         updated: &FiscalYear,
+    ) -> impl Future<Output = Result<(), UpdateError>> + Send;
+
+    /// The business shares fiscal year `year` sets.
+    fn business_shares(
+        &self,
+        year: &FiscalYearId,
+    ) -> impl Future<Output = Result<BusinessShares, StorageError>> + Send;
+
+    /// Sets the business share of `account_title_id` in `year`, replacing any
+    /// it had, only if `year` is unchanged since it was read open.
+    fn set_business_share(
+        &self,
+        year: &OpenFiscalYear,
+        account_title_id: &ExpenseAccountTitleId,
+        share: BusinessShare,
     ) -> impl Future<Output = Result<(), UpdateError>> + Send;
 
     /// The tenant's own account titles that are not deleted, in no particular

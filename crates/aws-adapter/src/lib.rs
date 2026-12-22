@@ -1,4 +1,5 @@
 mod account_titles;
+mod business_shares;
 mod documents;
 mod fiscal_years;
 mod item;
@@ -24,9 +25,10 @@ use aws_types::SdkConfig;
 use chrono::{DateTime, Utc};
 use domain::account_title::AccountTitle;
 use domain::fiscal_year::{FiscalYear, OpenFiscalYear};
+use domain::household_apportionment::{BusinessShare, BusinessShares};
 use domain::ids::{
-    AccountTitleId, FiscalYearId, PartnerId, SupportingDocumentId, TagId, TenantId, TransactionId,
-    UserId,
+    AccountTitleId, ExpenseAccountTitleId, FiscalYearId, PartnerId, SupportingDocumentId, TagId,
+    TenantId, TransactionId, UserId,
 };
 use domain::monthly_summary::MonthlySummary;
 use domain::partner::Partner;
@@ -169,6 +171,19 @@ impl Books for DynamoDbBooks {
                     UpdateError::Storage(storage_error(error))
                 }
             })
+    }
+
+    async fn business_shares(&self, year: &FiscalYearId) -> Result<BusinessShares, StorageError> {
+        self.shares(year).await
+    }
+
+    async fn set_business_share(
+        &self,
+        year: &OpenFiscalYear,
+        account_title_id: &ExpenseAccountTitleId,
+        share: BusinessShare,
+    ) -> Result<(), UpdateError> {
+        self.put_share(year, account_title_id, share).await
     }
 
     async fn account_titles(&self) -> Result<Vec<AccountTitle>, StorageError> {

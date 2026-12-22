@@ -13,6 +13,7 @@ use domain::ids::{RevisionNumber, TransactionId};
 use domain::money::{MAX_SAFE_YEN, MonetaryAmount, PositiveMonetaryAmount};
 use domain::transaction::{
     Line, LineSides, MAX_LINES, Side, Transaction, TransactionContent, TransactionContentError,
+    TransactionOrigin,
 };
 use http::request::Parts;
 use rmcp::{
@@ -26,6 +27,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::account_titles::{account_title_id, tax_category};
+use super::fiscal_years;
 use super::partners::partner_id;
 use super::supporting_documents::{self, supporting_document_id};
 use super::tags::tag_id;
@@ -419,11 +421,18 @@ fn written(
     tool: &str,
     result: Result<NamedTransaction, WriteTransactionError>,
 ) -> Result<CallToolResult, ErrorData> {
+    match result {
+        Ok(written) => answer(transaction(&written.transaction, &written.names)),
+        Err(error) => write_refusal(tool, error),
+    }
+}
+
+/// The refusal of a write to a transaction.
+pub(super) fn write_refusal(
+    tool: &str,
+    error: WriteTransactionError,
+) -> Result<CallToolResult, ErrorData> {
     use WriteTransactionError as E;
-    let error = match result {
-        Ok(written) => return answer(transaction(&written.transaction, &written.names)),
-        Err(error) => error,
-    };
     refused(match error {
         E::NotAMember(error) => return not_a_member(error),
         E::Conflict(_) => return conflict(),
@@ -442,6 +451,18 @@ fn written(
             error.id.as_str(),
             error.base.get(),
             error.current.get()
+        ),
+        E::NotManual(error) => match error.origin {
+            TransactionOrigin::Manual => format!("取引「{}」は変更できません。", error.id.as_str()),
+            TransactionOrigin::HouseholdApportionment => format!(
+                "取引「{}」は家事按分の振替のため、変更も削除もできません。事業割合を見直して apportion_household_share を実行し直してください。",
+                error.id.as_str()
+            ),
+        },
+        E::FiscalYearNotFound(error) => fiscal_years::not_found(&error.id),
+        E::AmountOutOfRange(error) => format!(
+            "家事分の金額（{}円）が大きすぎるため、振替を記録できません。",
+            error.value
         ),
         E::AccountTitleNotFound(error) => format!("勘定科目「{}」はありません。", error.id),
         E::TaxCategoryNotAllowed(error) => format!(
@@ -479,12 +500,13 @@ fn written(
     })
 }
 
-fn transaction(transaction: &Transaction, names: &Names) -> Value {
+pub(super) fn transaction(transaction: &Transaction, names: &Names) -> Value {
     let current = transaction.current();
     let mut value = content_value(&current.content, names);
     value["id"] = json!(transaction.id().as_str());
     value["revision"] = json!(current.number.get());
     value["deleted"] = json!(matches!(transaction, Transaction::Deleted(_)));
+    value["origin"] = json!(transaction.origin().spelling());
     value
 }
 
@@ -603,6 +625,7 @@ mod tests {
             "id": ID,
             "revision": 1,
             "deleted": false,
+            "origin": "manual",
             "date": "2026-01-15",
             "lines": [{
                 "debit": {

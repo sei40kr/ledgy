@@ -1,6 +1,7 @@
 mod account_titles;
 mod balances;
 mod fiscal_years;
+mod household_apportionment;
 mod partners;
 mod supporting_documents;
 mod tags;
@@ -47,7 +48,8 @@ struct TenantParams {
         + Self::tag_router()
         + Self::transaction_router()
         + Self::balance_router()
-        + Self::supporting_document_router())
+        + Self::supporting_document_router()
+        + Self::household_apportionment_router())
 )]
 impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> ServerHandler
     for LedgyServer<L, D>
@@ -193,6 +195,7 @@ mod tests {
             names,
             [
                 "add_account_title",
+                "apportion_household_share",
                 "close_fiscal_year",
                 "create_fiscal_year",
                 "create_partner",
@@ -209,6 +212,7 @@ mod tests {
                 "get_transaction",
                 "get_trial_balance",
                 "list_account_titles",
+                "list_business_shares",
                 "list_fiscal_years",
                 "list_partners",
                 "list_supporting_documents",
@@ -222,6 +226,7 @@ mod tests {
                 "rename_tag",
                 "reopen_fiscal_year",
                 "request_supporting_document_upload",
+                "set_business_share",
                 "set_consumption_tax_method",
                 "update_transaction",
             ]

@@ -56,6 +56,22 @@ _Avoid_: Customer, vendor, counterparty, client
 A label a **Member** defines to group **Transactions** across **Account Titles**. Each Tag of a **Tenant** has its own name, and it can be renamed or deleted only while no Transaction names it.
 _Avoid_: Category, label, department
 
+**Origin**:
+What writes a **Transaction**: a **Member** recording it by hand, or the **Household Apportionment** writing a **Household Transfer**. It never changes, and only a manual Transaction can be updated or deleted by a Member.
+_Avoid_: Source, kind, type
+
+**Household Apportionment**:
+Splitting expenses a business pays partly for the household (家事按分): the household part of each expense **Account Title**'s **Balance** for a **Fiscal Year** moves to 事業主貸 by that year's **Household Transfer**, and recorded **Transactions** never change for it.
+_Avoid_: Allocation, proration, split
+
+**Business Share**:
+The whole percent of an expense **Account Title**'s **Balance** a **Fiscal Year** counts as business. An expense Account Title with none is wholly business, and the household part is what remains after the business part is rounded down.
+_Avoid_: Ratio, rate, business percentage
+
+**Household Transfer**:
+The **Transaction** that books a **Fiscal Year**'s **Household Apportionment**, dated its last day. A Fiscal Year has at most one live Household Transfer.
+_Avoid_: Adjustment entry, apportionment entry
+
 **Revision**:
 The full content of a **Transaction** at one point in its history. A Revision never changes once recorded, and editing or deleting a Transaction adds a new one.
 _Avoid_: Version, history entry, audit log

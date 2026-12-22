@@ -8,3 +8,4 @@ workspace = true
 
 [dependencies]
 chrono = { version = "0.4.46", default-features = false }
+uuid = { version = "1.29.3", features = ["v5"] }

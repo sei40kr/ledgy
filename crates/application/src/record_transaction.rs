@@ -10,16 +10,17 @@ use domain::fiscal_year::{FiscalYearClosedError, OpenFiscalYear};
 use domain::ids::{
     AccountTitleId, PartnerId, RevisionNumber, SupportingDocumentId, TagId, TenantId, TransactionId,
 };
-use domain::money::PositiveMonetaryAmount;
+use domain::money::{MonetaryAmountOutOfRangeError, PositiveMonetaryAmount};
 use domain::monthly_summary::summary_deltas;
 use domain::standard_account_titles::standard_account_titles;
 use domain::supporting_document::SupportingDocument;
 use domain::transaction::{
     Line, LiveTransaction, Side, Transaction, TransactionContent, TransactionContentError,
-    reference_changes,
+    TransactionOrigin, reference_changes,
 };
 
 use crate::change_account_title::AccountTitleNotFoundError;
+use crate::change_fiscal_year::FiscalYearNotFoundError;
 use crate::change_partner::PartnerNotFoundError;
 use crate::change_tag::TagNotFoundError;
 use crate::download_supporting_document::SupportingDocumentNotFoundError;
@@ -92,10 +93,19 @@ pub struct DateOutsideFiscalYearsError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TooManyChangesError;
 
-/// Why a write to a transaction was refused. Only recording refuses with
-/// `IdTaken`, and only updating and deleting with `NotFound`, `Deleted`, and
-/// `StaleRevision`. Deleting parses no content, so it refuses with none of
-/// `AccountTitleNotFound` to `Invalid`.
+/// The transaction is not one a member recorded, so only what wrote it may
+/// change it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransactionNotManualError {
+    pub id: TransactionId,
+    pub origin: TransactionOrigin,
+}
+
+/// Why a write to a transaction was refused. Only recording and apportioning
+/// refuse with `IdTaken`, only updating and deleting with `NotFound`,
+/// `Deleted`, `StaleRevision`, and `NotManual`, and only apportioning with
+/// `FiscalYearNotFound` and `AmountOutOfRange`. Deleting parses no content, so
+/// it refuses with none of `AccountTitleNotFound` to `Invalid`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteTransactionError {
     NotAMember(NotAMemberError),
@@ -103,6 +113,9 @@ pub enum WriteTransactionError {
     NotFound(TransactionNotFoundError),
     Deleted(TransactionDeletedError),
     StaleRevision(StaleRevisionError),
+    NotManual(TransactionNotManualError),
+    FiscalYearNotFound(FiscalYearNotFoundError),
+    AmountOutOfRange(MonetaryAmountOutOfRangeError),
     AccountTitleNotFound(AccountTitleNotFoundError),
     TaxCategoryNotAllowed(TaxCategoryNotAllowedError),
     PartnerNotFound(PartnerNotFoundError),
@@ -153,8 +166,8 @@ pub async fn record_transaction<L: Ledger>(
     }
 }
 
-/// The stored transaction `recorded` retries: one whose first revision has
-/// the same content and was recorded by the same user.
+/// The stored transaction `recorded` retries: a manual one whose first
+/// revision has the same content and was recorded by the same user.
 async fn retried<B: Books>(books: &B, recorded: &Transaction) -> Result<Transaction, E> {
     let id = recorded.id();
     let taken = || E::IdTaken(TransactionIdTakenError { id: id.clone() });
@@ -168,6 +181,7 @@ async fn retried<B: Books>(books: &B, recorded: &Transaction) -> Result<Transact
         .transaction(id)
         .await
         .map_err(E::Storage)?
+        .filter(|stored| stored.origin() == TransactionOrigin::Manual)
         .ok_or_else(taken)
 }
 
@@ -613,6 +627,7 @@ pub(crate) mod tests {
         let side = |name: &str| parse_side(&account_title(name), yen(1_000), None).unwrap();
         let expected = Transaction::Live(LiveTransaction {
             id: transaction_id(1),
+            origin: TransactionOrigin::Manual,
             current: Revision {
                 number: RevisionNumber::FIRST,
                 content: TransactionContent::new(
