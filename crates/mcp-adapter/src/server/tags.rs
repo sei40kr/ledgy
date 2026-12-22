@@ -1,7 +1,7 @@
 use application::change_tag::{self, ChangeTagError};
 use application::create_tag::{self, CreateTagError};
 use application::list_tags::{self, ListTagsError};
-use application::ports::Ledger;
+use application::ports::{Ledger, TenantDirectory};
 use domain::ids::TagId;
 use domain::tag::Tag;
 use http::request::Parts;
@@ -50,7 +50,7 @@ struct TagParams {
 }
 
 #[tool_router(router = tag_router, vis = "pub(super)")]
-impl<L: Ledger + Send + 'static> LedgyServer<L> {
+impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServer<L, D> {
     #[tool(
         description = "Create a tag, a label that groups the tenant's transactions. The server issues its ID."
     )]

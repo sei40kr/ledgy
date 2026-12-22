@@ -62,6 +62,16 @@ resource "aws_iam_role_policy_attachment" "mcp_logs" {
   policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
 }
 
+# list_tenants names each tenant by its group's description.
+resource "aws_iam_role_policy" "mcp_get_group" {
+  name = "get-tenant-group"
+  role = aws_iam_role.mcp.id
+  policy = jsonencode({
+    Version   = "2012-10-17"
+    Statement = [{ Effect = "Allow", Action = "cognito-idp:GetGroup", Resource = aws_cognito_user_pool.ledgy.arn }]
+  })
+}
+
 resource "aws_cloudwatch_log_group" "mcp" {
   name              = "/aws/lambda/ledgy-${var.environment}-mcp"
   retention_in_days = 14
@@ -84,6 +94,7 @@ resource "aws_lambda_function" "mcp" {
       LEDGY_TABLE_NAME       = aws_dynamodb_table.ledgy.name
       LEDGY_TENANT_ROLE_ARN  = aws_iam_role.tenant.arn
       LEDGY_DOCUMENTS_BUCKET = aws_s3_bucket.supporting_documents.bucket
+      LEDGY_USER_POOL_ID     = aws_cognito_user_pool.ledgy.id
     }
   }
 

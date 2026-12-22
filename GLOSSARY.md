@@ -5,7 +5,7 @@ Double-entry bookkeeping for Japanese sole proprietors.
 ## Language
 
 **Tenant**:
-One set of books: the fiscal years, account titles, and transactions of a single business, shared by its **Members**.
+One set of books: the fiscal years, account titles, and transactions of a single business, shared by its **Members**. A Tenant may have a name, such as the business's trade name, that tells it apart from a Member's other Tenants.
 _Avoid_: Office, workspace, organization, company
 
 **Member**:

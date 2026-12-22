@@ -10,5 +10,7 @@ async fn main() -> Result<(), lambda_http::Error> {
         std::env::var("LEDGY_TABLE_NAME")?,
         std::env::var("LEDGY_DOCUMENTS_BUCKET")?,
     );
-    lambda_http::run(mcp_adapter::router(config, ledger)).await
+    let directory =
+        aws_adapter::CognitoTenantDirectory::new(&aws, std::env::var("LEDGY_USER_POOL_ID")?);
+    lambda_http::run(mcp_adapter::router(config, ledger, directory)).await
 }

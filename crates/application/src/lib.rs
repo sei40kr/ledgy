@@ -18,6 +18,7 @@ pub mod list_fiscal_years;
 pub mod list_partners;
 pub mod list_supporting_documents;
 pub mod list_tags;
+pub mod list_tenants;
 pub mod list_transactions;
 pub mod names;
 pub mod ports;

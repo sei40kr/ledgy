@@ -1,5 +1,5 @@
 use application::general_ledger::{self, GeneralLedger};
-use application::ports::Ledger;
+use application::ports::{Ledger, TenantDirectory};
 use application::trial_balance::{self, GetBalancesError, TrialBalance};
 use domain::ids::FiscalYearId;
 use http::request::Parts;
@@ -29,7 +29,7 @@ struct GeneralLedgerParams {
 }
 
 #[tool_router(router = balance_router, vis = "pub(super)")]
-impl<L: Ledger + Send + 'static> LedgyServer<L> {
+impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServer<L, D> {
     #[tool(
         description = "Get the trial balance of a fiscal year: each account title with an opening balance or bookings in the year, with its opening balance, the year's debit and credit totals, and its closing balance, all in yen, then the debit and credit totals of every row. A balance is debits minus credits, negative when credits are larger. Opening balances are derived from every earlier fiscal year: balance sheet account titles carry over, and the rest start at zero, folded into 元入金."
     )]

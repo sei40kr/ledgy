@@ -8,7 +8,8 @@ mod transactions;
 
 use std::sync::Arc;
 
-use application::ports::{Ledger, StorageError};
+use application::list_tenants;
+use application::ports::{Ledger, StorageError, TenantDirectory};
 use application::principal::{NotAMemberError, Principal};
 use domain::ids::TenantId;
 use domain::name::{MAX_NAME_LENGTH, Name, NameError};
@@ -25,8 +26,9 @@ use serde_json::{Value, json};
 
 use crate::token;
 
-pub(crate) struct LedgyServer<L> {
+pub(crate) struct LedgyServer<L, D> {
     pub(crate) ledger: Arc<L>,
+    pub(crate) directory: Arc<D>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -36,7 +38,7 @@ struct TenantParams {
     tenant_id: String,
 }
 
-// `tool_router(server_handler)` emits `LedgyServer<L><L>`, so the handler is spelled out.
+// `tool_router(server_handler)` emits `LedgyServer<L, D><L, D>`, so the handler is spelled out.
 #[tool_handler(
     router = (Self::tool_router()
         + Self::fiscal_year_router()
@@ -47,24 +49,31 @@ struct TenantParams {
         + Self::balance_router()
         + Self::supporting_document_router())
 )]
-impl<L: Ledger + Send + 'static> ServerHandler for LedgyServer<L> {}
+impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> ServerHandler
+    for LedgyServer<L, D>
+{
+}
 
 #[tool_router]
-impl<L: Ledger + Send + 'static> LedgyServer<L> {
+impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServer<L, D> {
     #[tool(
-        description = "List the IDs of the tenants (sets of books) the signed-in user is a member of."
+        description = "List the tenants (sets of books) the signed-in user is a member of, each with its tenantId and its name (null when it has none)."
     )]
     async fn list_tenants(
         &self,
         Extension(parts): Extension<Parts>,
     ) -> Result<CallToolResult, ErrorData> {
         let principal = principal(&parts)?;
-        let ids: Vec<&str> = principal
-            .tenant_ids()
-            .iter()
-            .map(|id| id.as_str())
-            .collect();
-        answer(json!({ "tenantIds": ids }))
+        match list_tenants::list_tenants(&*self.directory, &principal).await {
+            Ok(tenants) => {
+                let tenants: Vec<Value> = tenants
+                    .iter()
+                    .map(|tenant| json!({ "tenantId": tenant.id.as_str(), "name": tenant.name }))
+                    .collect();
+                answer(json!({ "tenants": tenants }))
+            }
+            Err(error) => read_failure("list_tenants", error),
+        }
     }
 }
 
@@ -148,9 +157,27 @@ fn write_failure(tool: &str, error: StorageError) -> Result<CallToolResult, Erro
 #[cfg(test)]
 mod tests {
     use application::fakes::InMemoryLedger;
+    use domain::ids::TenantId;
     use serde_json::json;
 
-    use crate::testing::request;
+    use crate::testing::{TENANT_A, answer, call, request};
+
+    #[tokio::test]
+    async fn lists_the_users_tenants_with_their_names() {
+        let ledger = InMemoryLedger::default();
+        let unnamed = answer(&call(&ledger, "list_tenants", json!({})).await);
+        ledger.name_tenant(&TenantId::new(TENANT_A).unwrap(), "山田商店");
+        let named = answer(&call(&ledger, "list_tenants", json!({})).await);
+
+        assert_eq!(
+            unnamed,
+            json!({ "tenants": [{ "tenantId": TENANT_A, "name": null }] })
+        );
+        assert_eq!(
+            named,
+            json!({ "tenants": [{ "tenantId": TENANT_A, "name": "山田商店" }] })
+        );
+    }
 
     #[tokio::test]
     async fn lists_every_tool_with_the_choices_its_arguments_take() {

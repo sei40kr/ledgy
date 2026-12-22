@@ -4,7 +4,7 @@ use application::change_transaction;
 use application::get_transaction::{self, GetTransactionError, TransactionHistory};
 use application::list_transactions::{self, Limit, ListTransactionsError, TransactionFilter};
 use application::names::Names;
-use application::ports::{Ledger, Position};
+use application::ports::{Ledger, Position, TenantDirectory};
 use application::record_transaction::{
     self, ContentInput, NamedTransaction, SideInput, WriteTransactionError,
 };
@@ -149,7 +149,7 @@ struct ListTransactionsParams {
 }
 
 #[tool_router(router = transaction_router, vis = "pub(super)")]
-impl<L: Ledger + Send + 'static> LedgyServer<L> {
+impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServer<L, D> {
     #[tool(
         description = "Record a transaction: lines whose debit and credit totals are equal, dated in an open fiscal year, optionally naming partners, tags, and the supporting documents that evidence it. A side without a tax category takes its account title's default. Returns the transaction at revision 1."
     )]

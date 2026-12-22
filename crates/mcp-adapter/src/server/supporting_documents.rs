@@ -1,7 +1,7 @@
 use application::delete_supporting_document::{self, DeleteSupportingDocumentError};
 use application::download_supporting_document::{self, DownloadSupportingDocumentError};
 use application::list_supporting_documents::{self, ListSupportingDocumentsError};
-use application::ports::{Ledger, SignedRequest};
+use application::ports::{Ledger, SignedRequest, TenantDirectory};
 use application::upload_supporting_document::{
     self, FileInput, RegisterSupportingDocumentError, RequestUploadError,
 };
@@ -50,7 +50,7 @@ struct SupportingDocumentParams {
 }
 
 #[tool_router(router = supporting_document_router, vis = "pub(super)")]
-impl<L: Ledger + Send + 'static> LedgyServer<L> {
+impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServer<L, D> {
     #[tool(
         description = "Start uploading a supporting document, a file such as a receipt or an invoice: a PDF, JPEG, PNG, or WebP of at most 20 MiB. Returns the new supportingDocumentId and a signed uploadUrl. Send the file's bytes to uploadUrl with the returned method and exactly the returned headers before expiresAt, then call register_supporting_document. The URL stores only a file of this size and content type, and only once."
     )]

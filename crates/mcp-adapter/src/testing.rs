@@ -1,5 +1,5 @@
 //! Calling the router's tools as user `u-1`, a member of tenant [`TENANT_A`],
-//! and reading the JSON-RPC responses.
+//! and reading the JSON-RPC responses. The ledger is the tenant directory too.
 
 use application::fakes::InMemoryLedger;
 use axum::body::Body;
@@ -43,7 +43,7 @@ pub(crate) async fn request(ledger: &InMemoryLedger, method: &str, params: Value
         oauth_issuer: "https://issuer.example".to_owned(),
     };
 
-    let response = router(config, ledger.clone())
+    let response = router(config, ledger.clone(), ledger.clone())
         .oneshot(request)
         .await
         .unwrap();

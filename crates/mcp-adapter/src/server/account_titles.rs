@@ -1,7 +1,7 @@
 use application::add_account_title::{self, AccountTitleError, AddAccountTitleError};
 use application::change_account_title::{self, ChangeAccountTitleError};
 use application::list_account_titles::{self, ListAccountTitlesError};
-use application::ports::Ledger;
+use application::ports::{Ledger, TenantDirectory};
 use domain::account_title::{
     AccountTitle, AssetLine, Category, EquityLine, ExpenseLine, LiabilityLine, RevenueLine,
     TaxCategory,
@@ -64,7 +64,7 @@ struct AccountTitleParams {
 }
 
 #[tool_router(router = account_title_router, vis = "pub(super)")]
-impl<L: Ledger + Send + 'static> LedgyServer<L> {
+impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServer<L, D> {
     #[tool(
         description = "List the account titles a tenant books to: the standard ones every tenant shares, in chart order, then the tenant's own."
     )]

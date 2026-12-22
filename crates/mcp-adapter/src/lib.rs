@@ -6,7 +6,7 @@ mod token;
 
 use std::sync::Arc;
 
-use application::ports::Ledger;
+use application::ports::{Ledger, TenantDirectory};
 use axum::{Router, routing::get};
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::never::NeverSessionManager,
@@ -18,14 +18,20 @@ pub struct Config {
     pub oauth_issuer: String,
 }
 
-/// `/mcp`, whose tools reach the books through `ledger`, and the OAuth Protected Resource Metadata (RFC 9728) that
-/// points MCP clients at the authorization server.
-pub fn router<L: Ledger + Send + 'static>(config: Config, ledger: L) -> Router {
+/// `/mcp`, whose tools reach the books through `ledger` and name tenants through `directory`, and the OAuth Protected
+/// Resource Metadata (RFC 9728) that points MCP clients at the authorization server.
+pub fn router<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static>(
+    config: Config,
+    ledger: L,
+    directory: D,
+) -> Router {
     let ledger = Arc::new(ledger);
+    let directory = Arc::new(directory);
     let mcp = StreamableHttpService::new(
         move || {
             Ok(server::LedgyServer {
                 ledger: Arc::clone(&ledger),
+                directory: Arc::clone(&directory),
             })
         },
         Arc::new(NeverSessionManager::default()),

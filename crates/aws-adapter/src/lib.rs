@@ -3,7 +3,10 @@ mod documents;
 mod fiscal_years;
 mod item;
 mod own;
+mod tenants;
 mod transactions;
+
+pub use tenants::CognitoTenantDirectory;
 
 use application::ports::{
     AddError, Books, CreateError, Ledger, OwnItems, RenameError, SignedRequest, StorageError,

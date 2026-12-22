@@ -1,7 +1,7 @@
 use application::change_fiscal_year::{self, ChangeFiscalYearError};
 use application::create_fiscal_year::{self, CreateFiscalYearError};
 use application::list_fiscal_years::{self, ListFiscalYearsError};
-use application::ports::Ledger;
+use application::ports::{Ledger, TenantDirectory};
 use chrono::{SecondsFormat, Utc};
 use domain::fiscal_year::{ConsumptionTaxMethod, FiscalYear};
 use domain::ids::FiscalYearId;
@@ -43,7 +43,7 @@ struct ConsumptionTaxMethodParams {
 }
 
 #[tool_router(router = fiscal_year_router, vis = "pub(super)")]
-impl<L: Ledger + Send + 'static> LedgyServer<L> {
+impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServer<L, D> {
     #[tool(
         description = "Create a fiscal year in a tenant's books, open and with the given consumption tax method."
     )]

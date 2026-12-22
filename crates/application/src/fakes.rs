@@ -20,8 +20,8 @@ use domain::transaction::{LiveTransaction, OwnReferences, Revision, Transaction}
 
 use crate::ports::{
     AddError, Books, CreateError, Ledger, OwnItem, OwnItems, Position, RenameError, SignedRequest,
-    StorageError, Stored, StoredFile, TransactionPage, TransactionQuery, TransactionWrite,
-    UpdateError, WriteError,
+    StorageError, Stored, StoredFile, TenantDirectory, TransactionPage, TransactionQuery,
+    TransactionWrite, UpdateError, WriteError,
 };
 use crate::principal::TenantAccess;
 
@@ -43,6 +43,8 @@ struct State {
     supporting_documents: Own<SupportingDocumentId, LiveSupportingDocument>,
     /// The files clients uploaded, as the bucket holds them.
     files: BTreeMap<(TenantId, SupportingDocumentId), StoredFile>,
+    /// The tenants' names, as the directory holds them.
+    tenant_names: BTreeMap<TenantId, String>,
 }
 
 /// A tenant's own account titles, partners, tags, or supporting documents,
@@ -285,6 +287,12 @@ impl InMemoryLedger {
         }
     }
 
+    /// Names tenant `id` in the directory.
+    pub fn name_tenant(&self, id: &TenantId, name: &str) {
+        let mut state = self.state.lock().unwrap();
+        state.tenant_names.insert(id.clone(), name.to_owned());
+    }
+
     /// The tenants whose books were opened, in order.
     pub fn opened(&self) -> Vec<TenantId> {
         self.opened.lock().unwrap().clone()
@@ -358,6 +366,16 @@ impl Ledger for InMemoryLedger {
             tenant_id: access.tenant_id().clone(),
             state: Arc::clone(&self.state),
         })
+    }
+}
+
+/// The tenant directory too, failing as the books do.
+impl TenantDirectory for InMemoryLedger {
+    async fn tenant_name(&self, id: &TenantId) -> Result<Option<String>, StorageError> {
+        if let Some(error) = &self.failure {
+            return Err(error.clone());
+        }
+        Ok(self.state.lock().unwrap().tenant_names.get(id).cloned())
     }
 }
 

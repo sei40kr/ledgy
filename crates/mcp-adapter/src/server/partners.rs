@@ -1,7 +1,7 @@
 use application::change_partner::{self, ChangePartnerError};
 use application::create_partner::{self, CreatePartnerError};
 use application::list_partners::{self, ListPartnersError};
-use application::ports::Ledger;
+use application::ports::{Ledger, TenantDirectory};
 use domain::ids::PartnerId;
 use domain::partner::Partner;
 use http::request::Parts;
@@ -50,7 +50,7 @@ struct PartnerParams {
 }
 
 #[tool_router(router = partner_router, vis = "pub(super)")]
-impl<L: Ledger + Send + 'static> LedgyServer<L> {
+impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServer<L, D> {
     #[tool(
         description = "Create a partner, a business or person the tenant trades with. The server issues its ID."
     )]

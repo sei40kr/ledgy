@@ -13,9 +13,11 @@ aws-sdk-sts = "1.134.0"
 aws-sdk-dynamodb = "1.144.0"
 aws-sdk-s3 = "1.166.0"
 aws-types = "1.8.0"
+aws-sdk-cognitoidentityprovider = "1.156.0"
 chrono = { version = "0.4.46", default-features = false, features = ["alloc", "std"] }
 
 [dev-dependencies]
+aws-sdk-cognitoidentityprovider = { version = "1.156.0", features = ["test-util"] }
 aws-sdk-dynamodb = { version = "1.144.0", features = ["test-util"] }
 aws-sdk-s3 = { version = "1.166.0", features = ["test-util"] }
 aws-sdk-sts = { version = "1.134.0", features = ["test-util"] }

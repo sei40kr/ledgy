@@ -5,7 +5,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use domain::account_title::AccountTitle;
 use domain::fiscal_year::{FiscalYear, OpenFiscalYear};
 use domain::ids::{
-    AccountTitleId, FiscalYearId, PartnerId, RevisionNumber, SupportingDocumentId, TagId,
+    AccountTitleId, FiscalYearId, PartnerId, RevisionNumber, SupportingDocumentId, TagId, TenantId,
     TransactionId,
 };
 use domain::monthly_summary::{AccountTitleTotals, Month, MonthlySummary};
@@ -26,6 +26,17 @@ pub trait Ledger: Sync {
         &self,
         access: &TenantAccess,
     ) -> impl Future<Output = Result<Self::Books, StorageError>> + Send;
+}
+
+/// Names tenants. It reads none of their books, so the AWS adapter asks
+/// Cognito with the function's own credentials rather than the tenant role.
+pub trait TenantDirectory: Sync {
+    /// The name of tenant `id`, or `None` when it has none or the directory
+    /// does not know the tenant.
+    fn tenant_name(
+        &self,
+        id: &TenantId,
+    ) -> impl Future<Output = Result<Option<String>, StorageError>> + Send;
 }
 
 /// One tenant's books.
