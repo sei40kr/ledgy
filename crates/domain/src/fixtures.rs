@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use chrono::{DateTime, NaiveDate, Utc};
 
 use crate::account_title::AccountTitle;
-use crate::ids::{AccountTitleIdSuffix, TransactionId, UserId};
+use crate::ids::{AccountTitleId, AccountTitleIdSuffix, TransactionId, UserId};
 use crate::money::{MonetaryAmount, PositiveMonetaryAmount};
 use crate::standard_account_titles::standard_account_titles;
 use crate::transaction::{Line, LineSides, Side, TransactionContent};
@@ -22,6 +22,11 @@ pub fn user(name: &str) -> UserId {
 
 pub fn transaction_id(n: u8) -> TransactionId {
     TransactionId::new(format!("00000000-0000-4000-8000-0000000000{n:02x}")).unwrap()
+}
+
+/// The ID of the standard account title `name`, whose suffix is its name.
+pub fn account_title_id(name: &str) -> AccountTitleId {
+    standard(name).id()
 }
 
 fn standard(name: &str) -> AccountTitle {

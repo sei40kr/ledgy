@@ -9,6 +9,7 @@ use crate::ids::{
     SupportingDocumentId, TagId, TransactionId, UserId,
 };
 use crate::money::{MAX_SAFE_YEN, PositiveMonetaryAmount};
+use crate::monthly_summary::Month;
 
 pub const MAX_LINES: usize = 50;
 
@@ -181,6 +182,12 @@ impl TransactionContent {
 
     pub fn date(&self) -> NaiveDate {
         self.date
+    }
+
+    /// The month the date falls in, which decides the monthly summary the
+    /// content counts toward.
+    pub fn month(&self) -> Month {
+        Month::of(self.date)
     }
 
     pub fn lines(&self) -> &[Line] {

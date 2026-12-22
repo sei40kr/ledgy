@@ -1,6 +1,7 @@
 pub mod account_title;
 pub mod ids;
 pub mod money;
+pub mod monthly_summary;
 pub mod standard_account_titles;
 pub mod transaction;
 
