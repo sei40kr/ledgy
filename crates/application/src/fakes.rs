@@ -45,8 +45,9 @@ struct State {
     files: BTreeMap<(TenantId, SupportingDocumentId), StoredFile>,
 }
 
-/// A tenant's own account titles, partners, or tags, each with the number of
-/// live transactions that reference it and whether it is deleted.
+/// A tenant's own account titles, partners, tags, or supporting documents,
+/// each with the number of live transactions that reference it and whether it
+/// is deleted.
 type Own<K, T> = BTreeMap<(TenantId, K), Item<T>>;
 
 struct Item<T> {
@@ -226,6 +227,7 @@ impl State {
             account_titles,
             partners,
             tags,
+            supporting_documents,
         } = &write.references.added;
         let actions = 2
             + write.years.len()
@@ -254,6 +256,10 @@ impl State {
                 first_deleted(&self.partners, tenant_id, partners).map(WriteError::PartnerDeleted)
             })
             .or_else(|| first_deleted(&self.tags, tenant_id, tags).map(WriteError::TagDeleted))
+            .or_else(|| {
+                first_deleted(&self.supporting_documents, tenant_id, supporting_documents)
+                    .map(WriteError::SupportingDocumentDeleted)
+            })
     }
 }
 
@@ -516,6 +522,12 @@ impl Books for InMemoryBooks {
             account_titles: every(&state.account_titles, &self.tenant_id),
             partners: every(&state.partners, &self.tenant_id),
             tags: every(&state.tags, &self.tenant_id),
+            supporting_documents: state
+                .supporting_documents
+                .iter()
+                .filter(|((tenant_id, _), _)| *tenant_id == self.tenant_id)
+                .map(|(_, item)| document(item))
+                .collect(),
         })
     }
 
@@ -614,6 +626,12 @@ impl Books for InMemoryBooks {
             );
             count(&mut state.partners, tenant_id, &references.partners, delta);
             count(&mut state.tags, tenant_id, &references.tags, delta);
+            count(
+                &mut state.supporting_documents,
+                tenant_id,
+                &references.supporting_documents,
+                delta,
+            );
         }
         for (month, deltas) in &write.summary_deltas {
             let summary = state

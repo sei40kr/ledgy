@@ -27,6 +27,7 @@ use serde_json::{Value, json};
 
 use super::account_titles::{account_title_id, tax_category};
 use super::partners::partner_id;
+use super::supporting_documents::{self, supporting_document_id};
 use super::tags::tag_id;
 use super::{
     LedgyServer, answer, conflict, not_a_member, principal, read_failure, refused, tenant_id,
@@ -70,6 +71,10 @@ struct ContentParams {
     /// The tags the transaction names, by the IDs list_tags returns.
     #[serde(default)]
     tag_ids: Vec<String>,
+    /// The registered supporting documents that evidence the transaction, by the IDs
+    /// list_supporting_documents returns.
+    #[serde(default)]
+    supporting_document_ids: Vec<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -146,7 +151,7 @@ struct ListTransactionsParams {
 #[tool_router(router = transaction_router, vis = "pub(super)")]
 impl<L: Ledger + Send + 'static> LedgyServer<L> {
     #[tool(
-        description = "Record a transaction: lines whose debit and credit totals are equal, dated in an open fiscal year, optionally naming partners and tags. A side without a tax category takes its account title's default. Returns the transaction at revision 1."
+        description = "Record a transaction: lines whose debit and credit totals are equal, dated in an open fiscal year, optionally naming partners, tags, and the supporting documents that evidence it. A side without a tax category takes its account title's default. Returns the transaction at revision 1."
     )]
     async fn record_transaction(
         &self,
@@ -170,7 +175,7 @@ impl<L: Ledger + Send + 'static> LedgyServer<L> {
     }
 
     #[tool(
-        description = "Correct a transaction by replacing its date, lines, partners, and tags. The change is recorded as the next revision, and the earlier revisions stay readable. Both the date it had and the new date must fall in open fiscal years."
+        description = "Correct a transaction by replacing its date, lines, partners, tags, and supporting documents. The change is recorded as the next revision, and the earlier revisions stay readable. Both the date it had and the new date must fall in open fiscal years."
     )]
     async fn update_transaction(
         &self,
@@ -361,6 +366,11 @@ fn content(params: ContentParams) -> Result<ContentInput, ErrorData> {
             .into_iter()
             .map(tag_id)
             .collect::<Result<_, _>>()?,
+        supporting_documents: params
+            .supporting_document_ids
+            .into_iter()
+            .map(supporting_document_id)
+            .collect::<Result<_, _>>()?,
     })
 }
 
@@ -441,6 +451,7 @@ fn written(
         ),
         E::PartnerNotFound(error) => format!("取引先「{}」はありません。", error.id.as_str()),
         E::TagNotFound(error) => format!("タグ「{}」はありません。", error.id.as_str()),
+        E::SupportingDocumentNotFound(error) => supporting_documents::not_found(&error.id),
         E::Invalid(TransactionContentError::NoLines) => {
             "取引には1行以上の行を指定してください。".to_owned()
         }
@@ -462,7 +473,7 @@ fn written(
             error.id.year()
         ),
         E::TooManyChanges(_) => {
-            "一度に変える勘定科目・取引先・タグが多すぎます。取引を分けるか、変更を何回かに分けてください。"
+            "一度に変える勘定科目・取引先・タグ・証憑が多すぎます。取引を分けるか、変更を何回かに分けてください。"
                 .to_owned()
         }
     })
@@ -523,11 +534,17 @@ fn content_value(content: &TransactionContent, names: &Names) -> Value {
         .iter()
         .map(|id| json!({ "id": id.as_str(), "name": names.tags.get(id) }))
         .collect();
+    let documents: Vec<Value> = content
+        .supporting_documents()
+        .iter()
+        .map(|id| json!({ "id": id.as_str(), "fileName": names.supporting_documents.get(id) }))
+        .collect();
     json!({
         "date": content.date().to_string(),
         "lines": lines,
         "partners": partners,
         "tags": tags,
+        "supportingDocuments": documents,
     })
 }
 
@@ -547,6 +564,7 @@ mod tests {
     use domain::fiscal_year::{ConsumptionTaxMethod, OpenFiscalYear};
     use domain::ids::{FiscalYearId, TenantId};
 
+    use crate::server::supporting_documents::tests::uploaded;
     use crate::testing::{INVALID_PARAMS, answer, call, error, refusal};
 
     use super::*;
@@ -613,6 +631,7 @@ mod tests {
             }],
             "partners": [{ "id": partner_id, "name": "山田商店" }],
             "tags": [],
+            "supportingDocuments": [],
         });
         assert_eq!(answer(&recorded), expected);
         assert_eq!(answer(&retried), expected);
@@ -671,6 +690,28 @@ mod tests {
             (&json!(3), &json!(true))
         );
         assert_eq!(deleted["lines"], updated["lines"]);
+    }
+
+    #[tokio::test]
+    async fn names_the_supporting_documents_a_transaction_references() {
+        let ledger = ledger();
+        let document = uploaded(&ledger).await;
+        let key = json!({ "tenantId": "t-1", "supportingDocumentId": document });
+        call(&ledger, "register_supporting_document", key).await;
+        let mut arguments = supplies(1_000);
+        arguments["supportingDocumentIds"] = json!([document]);
+        let mut correction = supplies(1_000);
+        correction["baseRevision"] = json!(1);
+        correction["supportingDocumentIds"] = json!(["d-9"]);
+
+        let recorded = call(&ledger, "record_transaction", arguments).await;
+        let unknown = call(&ledger, "update_transaction", correction).await;
+
+        assert_eq!(
+            answer(&recorded)["supportingDocuments"],
+            json!([{ "id": document, "fileName": "領収書.pdf" }])
+        );
+        assert_eq!(refusal(&unknown), "証憑「d-9」はありません。");
     }
 
     #[tokio::test]

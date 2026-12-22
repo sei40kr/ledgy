@@ -89,7 +89,7 @@ mod tests {
     use std::num::NonZeroU64;
 
     use domain::fiscal_year::{ConsumptionTaxMethod, FiscalYearClosedError};
-    use domain::ids::UserId;
+    use domain::ids::{SupportingDocumentId, UserId};
     use domain::monthly_summary::{Month, SideTotals};
     use domain::transaction::{RevisionAction, Transaction};
 
@@ -106,6 +106,7 @@ mod tests {
     use crate::record_transaction::{
         StaleRevisionError, TransactionDeletedError, TransactionNotFoundError,
     };
+    use crate::upload_supporting_document::tests::add_document;
 
     use WriteTransactionError as E;
 
@@ -157,6 +158,49 @@ mod tests {
                 },
             ),
         ])
+    }
+
+    /// Whether a live transaction references supporting document `id`.
+    async fn in_use(ledger: &InMemoryLedger, id: &SupportingDocumentId) -> bool {
+        let access = alice().require_member(&tenant("t-1")).unwrap();
+        let books = ledger.open(&access).await.unwrap();
+        books.supporting_document(id).await.unwrap().unwrap().in_use
+    }
+
+    #[tokio::test]
+    async fn keeps_a_supporting_document_in_use_while_a_live_transaction_references_it() {
+        let ledger = ledger();
+        let (d1, d2) = (
+            add_document(&ledger, "d-1").await,
+            add_document(&ledger, "d-2").await,
+        );
+        let evidenced = |ids: &[&SupportingDocumentId]| ContentInput {
+            supporting_documents: ids.iter().map(|id| (*id).clone()).collect(),
+            ..supplies(day(2026, 1, 15), 1_000)
+        };
+        let mut uses = Vec::new();
+
+        record(&ledger, evidenced(&[&d1])).await.unwrap();
+        uses.push((in_use(&ledger, &d1).await, in_use(&ledger, &d2).await));
+        update(&ledger, 1, evidenced(&[&d2])).await.unwrap();
+        uses.push((in_use(&ledger, &d1).await, in_use(&ledger, &d2).await));
+        update(&ledger, 2, evidenced(&[])).await.unwrap();
+        uses.push((in_use(&ledger, &d1).await, in_use(&ledger, &d2).await));
+        update(&ledger, 3, evidenced(&[&d1, &d2])).await.unwrap();
+        uses.push((in_use(&ledger, &d1).await, in_use(&ledger, &d2).await));
+        delete(&ledger, 4).await.unwrap();
+        uses.push((in_use(&ledger, &d1).await, in_use(&ledger, &d2).await));
+
+        assert_eq!(
+            uses,
+            [
+                (true, false),
+                (false, true),
+                (false, false),
+                (true, true),
+                (false, false)
+            ]
+        );
     }
 
     fn close(ledger: &InMemoryLedger, year: i32) {

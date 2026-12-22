@@ -244,6 +244,12 @@ impl Books for DynamoDbBooks {
             account_titles: self.every(&ACCOUNT_TITLES, account_titles::parse).await?,
             partners: self.every(&PARTNERS, own::partner).await?,
             tags: self.every(&TAGS, own::tag).await?,
+            supporting_documents: self
+                .query(documents::PREFIX)
+                .await?
+                .iter()
+                .map(documents::document)
+                .collect::<Result<_, _>>()?,
         })
     }
 
@@ -1108,6 +1114,7 @@ mod tests {
             }),
             &query("PT#").then_output(|| QueryOutput::builder().build()),
             &query("TG#").then_output(|| QueryOutput::builder().build()),
+            &query("SD#").then_output(|| QueryOutput::builder().build()),
         ])
         .await;
 
@@ -1127,6 +1134,7 @@ mod tests {
             ]
         );
         assert!(own.partners.is_empty() && own.tags.is_empty());
+        assert!(own.supporting_documents.is_empty());
     }
 
     fn partner() -> Partner {

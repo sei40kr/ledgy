@@ -249,7 +249,7 @@ fn document(document: &LiveSupportingDocument) -> Value {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use application::fakes::InMemoryLedger;
     use application::ports::StoredFile;
     use domain::ids::TenantId;

@@ -234,7 +234,8 @@ impl TransactionContent {
             .collect()
     }
 
-    /// The tenant's own account titles, partners, and tags the content names.
+    /// The tenant's own account titles, partners, tags, and supporting
+    /// documents the content names.
     pub fn own_references(&self) -> OwnReferences {
         let standard: BTreeSet<_> = standard_account_titles()
             .iter()
@@ -244,17 +245,19 @@ impl TransactionContent {
             account_titles: &self.account_title_ids() - &standard,
             partners: self.partners.clone(),
             tags: self.tags.clone(),
+            supporting_documents: self.supporting_documents.clone(),
         }
     }
 }
 
-/// The tenant's own account titles, partners, and tags some content names. A
-/// standard account title is no tenant's own.
+/// The tenant's own account titles, partners, tags, and supporting documents
+/// some content names. A standard account title is no tenant's own.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct OwnReferences {
     pub account_titles: BTreeSet<AccountTitleId>,
     pub partners: BTreeSet<PartnerId>,
     pub tags: BTreeSet<TagId>,
+    pub supporting_documents: BTreeSet<SupportingDocumentId>,
 }
 
 impl OwnReferences {
@@ -263,11 +266,15 @@ impl OwnReferences {
             account_titles: &self.account_titles - &other.account_titles,
             partners: &self.partners - &other.partners,
             tags: &self.tags - &other.tags,
+            supporting_documents: &self.supporting_documents - &other.supporting_documents,
         }
     }
 
     pub fn len(&self) -> usize {
-        self.account_titles.len() + self.partners.len() + self.tags.len()
+        self.account_titles.len()
+            + self.partners.len()
+            + self.tags.len()
+            + self.supporting_documents.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -540,7 +547,12 @@ mod tests {
         ))
     }
 
-    fn named(lines: Vec<Line>, partners: &[&str], tags: &[&str]) -> TransactionContent {
+    fn named(
+        lines: Vec<Line>,
+        partners: &[&str],
+        tags: &[&str],
+        documents: &[&str],
+    ) -> TransactionContent {
         TransactionContent::new(
             date(2026, 1, 15),
             lines,
@@ -549,7 +561,10 @@ mod tests {
                 .map(|p| PartnerId::new(*p).unwrap())
                 .collect(),
             tags.iter().map(|t| TagId::new(*t).unwrap()).collect(),
-            BTreeSet::new(),
+            documents
+                .iter()
+                .map(|d| SupportingDocumentId::new(*d).unwrap())
+                .collect(),
         )
         .unwrap()
     }
@@ -563,6 +578,7 @@ mod tests {
             ],
             &["p-1"],
             &["t-1"],
+            &["d-1"],
         );
 
         let changes = reference_changes(None, Some(&content));
@@ -573,6 +589,7 @@ mod tests {
                 account_titles: BTreeSet::from([books().id()]),
                 partners: BTreeSet::from([PartnerId::new("p-1").unwrap()]),
                 tags: BTreeSet::from([TagId::new("t-1").unwrap()]),
+                supporting_documents: BTreeSet::from([SupportingDocumentId::new("d-1").unwrap()]),
             }
         );
         assert!(changes.removed.is_empty());
@@ -584,12 +601,19 @@ mod tests {
 
     #[test]
     fn changes_only_the_references_one_content_makes_and_the_other_does_not() {
-        let before = named(vec![journal(&books(), &cash(), 1_000)], &["p-1"], &["t-1"]);
+        let before = named(
+            vec![journal(&books(), &cash(), 1_000)],
+            &["p-1"],
+            &["t-1"],
+            &["d-1", "d-2"],
+        );
         let after = named(
             vec![journal(&supplies(), &cash(), 1_000)],
             &["p-1"],
             &["t-2"],
+            &["d-2", "d-3"],
         );
+        let documents = |id: &str| BTreeSet::from([SupportingDocumentId::new(id).unwrap()]);
 
         let changes = reference_changes(Some(&before), Some(&after));
 
@@ -597,6 +621,7 @@ mod tests {
             changes.added,
             OwnReferences {
                 tags: BTreeSet::from([TagId::new("t-2").unwrap()]),
+                supporting_documents: documents("d-3"),
                 ..OwnReferences::default()
             }
         );
@@ -605,6 +630,7 @@ mod tests {
             OwnReferences {
                 account_titles: BTreeSet::from([books().id()]),
                 tags: BTreeSet::from([TagId::new("t-1").unwrap()]),
+                supporting_documents: documents("d-1"),
                 ..OwnReferences::default()
             }
         );

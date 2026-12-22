@@ -8,11 +8,13 @@ use chrono::{DateTime, NaiveDate, Utc};
 use domain::account_title::{AccountTitle, PurchaseTaxCategory, SalesTaxCategory, TaxCategory};
 use domain::fiscal_year::{FiscalYearClosedError, OpenFiscalYear};
 use domain::ids::{
-    AccountTitleId, FiscalYearId, PartnerId, RevisionNumber, TagId, TenantId, TransactionId,
+    AccountTitleId, FiscalYearId, PartnerId, RevisionNumber, SupportingDocumentId, TagId, TenantId,
+    TransactionId,
 };
 use domain::money::PositiveMonetaryAmount;
 use domain::monthly_summary::summary_deltas;
 use domain::standard_account_titles::standard_account_titles;
+use domain::supporting_document::SupportingDocument;
 use domain::transaction::{
     Line, LiveTransaction, Side, Transaction, TransactionContent, TransactionContentError,
     reference_changes,
@@ -22,6 +24,7 @@ use crate::change_account_title::AccountTitleNotFoundError;
 use crate::change_fiscal_year::FiscalYearNotFoundError;
 use crate::change_partner::PartnerNotFoundError;
 use crate::change_tag::TagNotFoundError;
+use crate::download_supporting_document::SupportingDocumentNotFoundError;
 use crate::names::Names;
 use crate::ports::{
     Books, ConflictError, Ledger, OwnItems, StorageError, TransactionWrite, WriteError,
@@ -50,6 +53,7 @@ pub struct ContentInput {
     pub lines: Vec<Line<SideInput>>,
     pub partners: BTreeSet<PartnerId>,
     pub tags: BTreeSet<TagId>,
+    pub supporting_documents: BTreeSet<SupportingDocumentId>,
 }
 
 /// The tenant has another transaction with the ID: one with other content, or
@@ -80,7 +84,7 @@ pub struct StaleRevisionError {
 }
 
 /// The write would change the references of more account titles, partners,
-/// and tags than the storage can change at once.
+/// tags, and supporting documents than the storage can change at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TooManyChangesError;
 
@@ -99,6 +103,7 @@ pub enum WriteTransactionError {
     TaxCategoryNotAllowed(TaxCategoryNotAllowedError),
     PartnerNotFound(PartnerNotFoundError),
     TagNotFound(TagNotFoundError),
+    SupportingDocumentNotFound(SupportingDocumentNotFoundError),
     Invalid(TransactionContentError),
     FiscalYearNotFound(FiscalYearNotFoundError),
     FiscalYearClosed(FiscalYearClosedError),
@@ -107,8 +112,8 @@ pub enum WriteTransactionError {
     Storage(StorageError),
 }
 
-/// A transaction, with the names of the account titles, partners, and tags
-/// it names.
+/// A transaction, with the names of the account titles, partners, tags, and
+/// supporting documents it names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NamedTransaction {
     pub transaction: Transaction,
@@ -179,8 +184,8 @@ pub(crate) async fn open<L: Ledger>(
 }
 
 /// The content `input` describes, each side's tax category parsed or taken
-/// from its account title's default. Refuses an account title, a partner, or a
-/// tag the tenant does not have or has deleted.
+/// from its account title's default. Refuses an account title, a partner, a
+/// tag, or a supporting document the tenant does not have or has deleted.
 pub(crate) fn content(input: ContentInput, own: &OwnItems) -> Result<TransactionContent, E> {
     let standard = standard_account_titles();
     let account_titles: Vec<&AccountTitle> = standard
@@ -226,12 +231,26 @@ pub(crate) fn content(input: ContentInput, own: &OwnItems) -> Result<Transaction
     if let Some(id) = input.tags.iter().find(|id| !live_tag(id)) {
         return Err(E::TagNotFound(TagNotFoundError { id: id.clone() }));
     }
+    let live_document = |id: &&SupportingDocumentId| {
+        own.supporting_documents
+            .iter()
+            .any(|d| matches!(d, SupportingDocument::Live(live) if live.id() == *id))
+    };
+    if let Some(id) = input
+        .supporting_documents
+        .iter()
+        .find(|id| !live_document(id))
+    {
+        return Err(E::SupportingDocumentNotFound(
+            SupportingDocumentNotFoundError { id: id.clone() },
+        ));
+    }
     TransactionContent::new(
         input.date,
         lines,
         input.partners,
         input.tags,
-        BTreeSet::new(),
+        input.supporting_documents,
     )
     .map_err(E::Invalid)
 }
@@ -326,6 +345,9 @@ async fn refusal<B: Books>(books: &B, write: &TransactionWrite, error: WriteErro
         }
         WriteError::PartnerDeleted(id) => E::PartnerNotFound(PartnerNotFoundError { id }),
         WriteError::TagDeleted(id) => E::TagNotFound(TagNotFoundError { id }),
+        WriteError::SupportingDocumentDeleted(id) => {
+            E::SupportingDocumentNotFound(SupportingDocumentNotFoundError { id })
+        }
         WriteError::TooLarge => E::TooManyChanges(TooManyChangesError),
         WriteError::Conflict => E::Conflict(ConflictError),
         WriteError::Storage(error) => E::Storage(error),
@@ -417,6 +439,7 @@ pub(crate) mod tests {
     use domain::money::MonetaryAmount;
     use domain::monthly_summary::{Month, SideTotals};
     use domain::name::Name;
+    use domain::supporting_document::ContentType;
     use domain::transaction::{LineSides, Revision};
 
     use super::*;
@@ -427,6 +450,8 @@ pub(crate) mod tests {
     use crate::create_tag::create_tag;
     use crate::fakes::InMemoryLedger;
     use crate::fixtures::{account_title, chart, member_of, tenant};
+    use crate::upload_supporting_document::tests::{add_document, document_id};
+    use crate::upload_supporting_document::{FileInput, request_supporting_document_upload};
 
     pub(crate) fn yen(amount: i64) -> PositiveMonetaryAmount {
         PositiveMonetaryAmount::new(MonetaryAmount::new(amount).unwrap()).unwrap()
@@ -478,6 +503,7 @@ pub(crate) mod tests {
             lines,
             partners: BTreeSet::new(),
             tags: BTreeSet::new(),
+            supporting_documents: BTreeSet::new(),
         }
     }
 
@@ -761,6 +787,55 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn names_registered_supporting_documents_and_refuses_any_other() {
+        let ledger = ledger();
+        let registered = add_document(&ledger, "d-1").await;
+        let pending = document_id("d-2");
+        request_supporting_document_upload(
+            &ledger,
+            &alice(),
+            &tenant("t-1"),
+            pending.clone(),
+            FileInput {
+                file_name: "invoice.pdf".to_owned(),
+                content_type: ContentType::Pdf,
+                size: 1,
+            },
+            at(1),
+        )
+        .await
+        .unwrap();
+        let evidenced = |id: &SupportingDocumentId| ContentInput {
+            supporting_documents: BTreeSet::from([id.clone()]),
+            ..supplies(day(2026, 1, 15), 1_000)
+        };
+
+        let unregistered = record(&ledger, evidenced(&pending)).await;
+        let unknown = record(&ledger, evidenced(&document_id("d-9"))).await;
+        let recorded = record(&ledger, evidenced(&registered)).await.unwrap();
+
+        let not_found = |id| {
+            Err(E::SupportingDocumentNotFound(
+                SupportingDocumentNotFoundError { id },
+            ))
+        };
+        assert_eq!(unregistered, not_found(pending));
+        assert_eq!(unknown, not_found(document_id("d-9")));
+        assert_eq!(
+            recorded
+                .transaction
+                .current()
+                .content
+                .supporting_documents(),
+            &BTreeSet::from([registered.clone()])
+        );
+        assert_eq!(
+            recorded.names.supporting_documents[&registered],
+            "receipt.pdf"
+        );
+    }
+
+    #[tokio::test]
     async fn refuses_a_date_in_a_fiscal_year_that_is_missing_or_closed() {
         let ledger = ledger();
         let closed = OpenFiscalYear::new(FiscalYearId::new(2027), ConsumptionTaxMethod::Exempt)
@@ -831,6 +906,7 @@ pub(crate) mod tests {
     async fn keeps_each_tenants_transactions_and_items_apart() {
         let ledger = ledger();
         let partner = add_partner(&ledger, "p-1").await;
+        let document = add_document(&ledger, "d-1").await;
         let bob = member_of(&["t-2"]);
         let year = OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt);
         ledger.put_fiscal_year(&tenant("t-2"), year.into());
@@ -860,10 +936,29 @@ pub(crate) mod tests {
         )
         .await;
 
+        let others_document = record_transaction(
+            &ledger,
+            &bob,
+            &tenant("t-2"),
+            transaction_id(3),
+            ContentInput {
+                supporting_documents: BTreeSet::from([document.clone()]),
+                ..supplies(day(2026, 1, 15), 500)
+            },
+            at(2),
+        )
+        .await;
+
         assert!(own_id.is_ok(), "{own_id:?}");
         assert_eq!(
             others_partner,
             Err(E::PartnerNotFound(PartnerNotFoundError { id: partner }))
+        );
+        assert_eq!(
+            others_document,
+            Err(E::SupportingDocumentNotFound(
+                SupportingDocumentNotFoundError { id: document }
+            ))
         );
         let month = Month::of(day(2026, 1, 1));
         assert_eq!(

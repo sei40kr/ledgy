@@ -132,8 +132,8 @@ pub trait Books: Send + Sync {
     /// Like [`Books::delete_account_title`], for a tag.
     fn delete_tag(&self, read: &Tag) -> impl Future<Output = Result<(), UpdateError>> + Send;
 
-    /// Every one of the tenant's own account titles, partners, and tags,
-    /// deleted ones included, in no particular order.
+    /// Every one of the tenant's own account titles, partners, tags, and
+    /// supporting documents, deleted ones included, in no particular order.
     fn own_items(&self) -> impl Future<Output = Result<OwnItems, StorageError>> + Send;
 
     /// The transaction with this ID at its current revision, live or deleted.
@@ -263,6 +263,7 @@ pub struct OwnItems {
     pub account_titles: Vec<OwnItem<AccountTitle>>,
     pub partners: Vec<OwnItem<Partner>>,
     pub tags: Vec<OwnItem<Tag>>,
+    pub supporting_documents: Vec<SupportingDocument>,
 }
 
 /// Which live transactions to list. Each filter left `None` selects every
@@ -331,6 +332,9 @@ pub enum WriteError {
     PartnerDeleted(PartnerId),
     /// A tag the write starts referencing is deleted.
     TagDeleted(TagId),
+    /// A supporting document the write starts referencing is deleted or not
+    /// registered.
+    SupportingDocumentDeleted(SupportingDocumentId),
     /// The write changes more items than the storage can change at once.
     TooLarge,
     /// A concurrent write to the same items won.

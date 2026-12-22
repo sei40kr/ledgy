@@ -43,9 +43,11 @@
 //!    `attribute_not_exists(sk)`.
 //! 3. A condition check of each fiscal year the transaction's dates fall in
 //!    before and after, on [`fiscal_years::UNCHANGED`] as read open.
-//! 4. `ADD refs :one` on each own account title, partner, and tag the write
-//!    starts referencing, and then `ADD refs :minus_one` on each it stops
-//!    referencing, both conditioned on `deleted = :false` ([`crate::own`]).
+//! 4. `ADD refs :one` on each own account title, partner, tag, and supporting
+//!    document the write starts referencing, and then `ADD refs :minus_one` on
+//!    each it stops referencing, both conditioned on `deleted = :false`
+//!    ([`crate::own`], [`crate::documents`]). An upload not registered has no
+//!    supporting document's item, so it fails the condition too.
 //! 5. `ADD` of the deltas to the summary of each month the write changes.
 
 use std::collections::{BTreeSet, HashMap};
@@ -71,8 +73,8 @@ use domain::transaction::{
 };
 
 use crate::item::{Item, list, malformed, number, s, string};
-use crate::own::{ACCOUNT_TITLES, Kind, PARTNERS, TAGS};
-use crate::{DynamoDbBooks, fiscal_years, storage_error};
+use crate::own::{ACCOUNT_TITLES, PARTNERS, TAGS};
+use crate::{DynamoDbBooks, documents, fiscal_years, storage_error};
 
 pub(crate) const LIVE_BY_DATE: &str = "live_by_date";
 
@@ -290,20 +292,26 @@ impl DynamoDbBooks {
             let refused = |error| (delta > 0).then_some(error);
             for id in &references.account_titles {
                 actions.push((
-                    self.count(&ACCOUNT_TITLES, &id.to_string(), delta)?,
+                    self.count(ACCOUNT_TITLES.sk(&id.to_string()), delta)?,
                     refused(WriteError::AccountTitleDeleted(id.clone())),
                 ));
             }
             for id in &references.partners {
                 actions.push((
-                    self.count(&PARTNERS, id.as_str(), delta)?,
+                    self.count(PARTNERS.sk(id.as_str()), delta)?,
                     refused(WriteError::PartnerDeleted(id.clone())),
                 ));
             }
             for id in &references.tags {
                 actions.push((
-                    self.count(&TAGS, id.as_str(), delta)?,
+                    self.count(TAGS.sk(id.as_str()), delta)?,
                     refused(WriteError::TagDeleted(id.clone())),
+                ));
+            }
+            for id in &references.supporting_documents {
+                actions.push((
+                    self.count(documents::sk(id), delta)?,
+                    refused(WriteError::SupportingDocumentDeleted(id.clone())),
                 ));
             }
         }
@@ -313,12 +321,11 @@ impl DynamoDbBooks {
         Ok(actions)
     }
 
-    /// Adds `delta` to the `refs` of the item of `kind` with `id`, unless it
-    /// is deleted.
-    fn count(&self, kind: &Kind, id: &str, delta: i64) -> Result<TransactWriteItem, BuildError> {
+    /// Adds `delta` to the `refs` of the item at `sk`, unless it is deleted.
+    fn count(&self, sk: String, delta: i64) -> Result<TransactWriteItem, BuildError> {
         let update = Update::builder()
             .table_name(&self.table_name)
-            .set_key(Some(self.key(kind.sk(id))))
+            .set_key(Some(self.key(sk)))
             .update_expression("ADD refs :delta")
             .condition_expression("deleted = :false")
             .expression_attribute_values(":delta", n(delta))
@@ -977,6 +984,74 @@ mod tests {
             "{:?}",
             refusals[7]
         );
+    }
+
+    /// The write that records transaction 1 as [`creation`] does, also
+    /// referencing supporting document d-1.
+    fn evidenced_creation() -> TransactionWrite {
+        let base = content(date(1, 15));
+        let content = TransactionContent::new(
+            base.date(),
+            base.lines().to_vec(),
+            base.partners().clone(),
+            base.tags().clone(),
+            BTreeSet::from([SupportingDocumentId::new("d-1").unwrap()]),
+        )
+        .unwrap();
+        let recorded = LiveTransaction::create(
+            transaction_id(1),
+            content,
+            UserId::new("u-1").unwrap(),
+            DateTime::from_timestamp(1_767_225_600, 0).unwrap(),
+        );
+        let next = Some(&recorded.current.content);
+        TransactionWrite {
+            based_on: None,
+            summary_deltas: summary_deltas(None, next),
+            references: reference_changes(None, next),
+            years: vec![year()],
+            transaction: recorded.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn counts_a_referenced_supporting_document_unless_it_is_deleted_or_unregistered() {
+        let sent = Transactions::default();
+        let books = books(&[
+            &transact(&sent).then_output(committed),
+            &transact(&sent).then_error(canceled(&[
+                "None",
+                "None",
+                "None",
+                "None",
+                "None",
+                "None",
+                "ConditionalCheckFailed",
+                "None",
+            ])),
+        ])
+        .await;
+        let write = evidenced_creation();
+
+        assert_eq!(books.write_transaction(&write).await, Ok(()));
+        assert_eq!(
+            books.write_transaction(&write).await,
+            Err(WriteError::SupportingDocumentDeleted(
+                SupportingDocumentId::new("d-1").unwrap()
+            ))
+        );
+
+        let sent = sent.lock().unwrap();
+        let [item, revision, _, _, _, _, document, _] = sent[0].as_slice() else {
+            panic!("{:?}", sent[0]);
+        };
+        for put in [item, revision] {
+            assert_eq!(
+                put.put().unwrap().item()["supporting_document_ids"],
+                ss(&["d-1"])
+            );
+        }
+        assert_eq!(counted(document), (key("SD#d-1"), n(1)));
     }
 
     #[tokio::test]
