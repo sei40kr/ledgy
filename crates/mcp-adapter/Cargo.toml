@@ -9,6 +9,7 @@ workspace = true
 [dependencies]
 domain.workspace = true
 application.workspace = true
+chrono = { version = "0.4.46", default-features = false, features = ["now"] }
 rmcp = { version = "3.16", features = ["server", "macros", "transport-streamable-http-server"] }
 axum = "0.8"
 serde = { version = "1.0.230", features = ["derive"] }
@@ -18,6 +19,7 @@ schemars = "1"
 http = "1.6.0"
 
 [dev-dependencies]
+application = { workspace = true, features = ["fakes"] }
 serde_json = "1.0.157"
 tokio = { version = "1.55.0", features = ["macros", "rt"] }
 tower = { version = "0.5.3", features = ["util"] }

@@ -6,8 +6,13 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# In-memory books for the tests of the inbound adapters.
+fakes = []
+
 [dependencies]
 domain.workspace = true
+chrono = { version = "0.4.46", default-features = false }
 
 [dev-dependencies]
 tokio = { version = "1.55.0", features = ["macros", "rt"] }

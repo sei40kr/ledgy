@@ -1,20 +1,18 @@
+mod fiscal_years;
+
 use std::sync::Arc;
 
-use application::create_fiscal_year::{self, CreateFiscalYearError};
-use application::ports::Ledger;
-use application::principal::Principal;
-use domain::fiscal_year::ConsumptionTaxMethod;
-use domain::ids::{FiscalYearId, TenantId};
+use application::ports::{Ledger, StorageError};
+use application::principal::{NotAMemberError, Principal};
+use domain::ids::TenantId;
 use http::request::Parts;
 use rmcp::{
     ErrorData, ServerHandler,
-    handler::server::{tool::Extension, wrapper::Parameters},
+    handler::server::tool::Extension,
     model::{CallToolResult, ContentBlock},
     tool, tool_handler, tool_router,
 };
-use schemars::JsonSchema;
-use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::token;
 
@@ -22,20 +20,8 @@ pub(crate) struct LedgyServer<L> {
     pub(crate) ledger: Arc<L>,
 }
 
-#[derive(Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-struct CreateFiscalYearParams {
-    /// The tenant (set of books) to add the year to.
-    tenant_id: String,
-    /// The calendar year. A sole proprietor's fiscal year runs from January to December.
-    year: i32,
-    /// How the business stands toward consumption tax for the year.
-    #[schemars(extend("enum" = ["exempt", "general", "simplified", "twoTenthsSpecial"]))]
-    consumption_tax_method: String,
-}
-
 // `tool_router(server_handler)` emits `LedgyServer<L><L>`, so the handler is spelled out.
-#[tool_handler]
+#[tool_handler(router = (Self::tool_router() + Self::fiscal_year_router()))]
 impl<L: Ledger + Send + 'static> ServerHandler for LedgyServer<L> {}
 
 #[tool_router]
@@ -53,73 +39,8 @@ impl<L: Ledger + Send + 'static> LedgyServer<L> {
             .iter()
             .map(|id| id.as_str())
             .collect();
-        Ok(CallToolResult::success(vec![ContentBlock::text(
-            json!({ "tenantIds": ids }).to_string(),
-        )]))
+        answer(json!({ "tenantIds": ids }))
     }
-
-    #[tool(
-        description = "Create a fiscal year in a tenant's books, open and with the given consumption tax method."
-    )]
-    async fn create_fiscal_year(
-        &self,
-        Extension(parts): Extension<Parts>,
-        Parameters(params): Parameters<CreateFiscalYearParams>,
-    ) -> Result<CallToolResult, ErrorData> {
-        let principal = principal(&parts)?;
-        let tenant_id = TenantId::new(params.tenant_id)
-            .map_err(|_| ErrorData::invalid_params("テナントIDを指定してください。", None))?;
-        let method = METHODS
-            .into_iter()
-            .find(|&method| method_name(method) == params.consumption_tax_method)
-            .ok_or_else(|| {
-                ErrorData::invalid_params(
-                    format!(
-                        "消費税の課税方式に「{}」は指定できません。exempt、general、simplified、twoTenthsSpecial のいずれかを指定してください。",
-                        params.consumption_tax_method
-                    ),
-                    None,
-                )
-            })?;
-        let result = create_fiscal_year::create_fiscal_year(
-            &*self.ledger,
-            &principal,
-            &tenant_id,
-            FiscalYearId::new(params.year),
-            method,
-        )
-        .await;
-        match result {
-            Ok(year) => Ok(CallToolResult::success(vec![ContentBlock::text(
-                json!({
-                    "fiscalYear": year.id().year(),
-                    "consumptionTaxMethod": method_name(year.consumption_tax_method()),
-                    "closed": false,
-                })
-                .to_string(),
-            )])),
-            Err(CreateFiscalYearError::NotAMember(error)) => refused(format!(
-                "テナント「{}」のメンバーではありません。",
-                error.tenant_id.as_str()
-            )),
-            Err(CreateFiscalYearError::Exists(error)) => refused(format!(
-                "{}年の会計年度はすでに作成されています。",
-                error.id.year()
-            )),
-            Err(CreateFiscalYearError::Storage(error)) => {
-                eprintln!("create_fiscal_year: {}", error.message);
-                Err(ErrorData::internal_error(
-                    "帳簿に書き込めませんでした。しばらくしてからもう一度お試しください。",
-                    None,
-                ))
-            }
-        }
-    }
-}
-
-/// A business refusal, returned as a tool result the model reads rather than a protocol error.
-fn refused(text: String) -> Result<CallToolResult, ErrorData> {
-    Ok(CallToolResult::error(vec![ContentBlock::text(text)]))
 }
 
 fn principal(parts: &Parts) -> Result<Principal, ErrorData> {
@@ -128,18 +49,93 @@ fn principal(parts: &Parts) -> Result<Principal, ErrorData> {
     })
 }
 
-const METHODS: [ConsumptionTaxMethod; 4] = [
-    ConsumptionTaxMethod::Exempt,
-    ConsumptionTaxMethod::General,
-    ConsumptionTaxMethod::Simplified,
-    ConsumptionTaxMethod::TwoTenthsSpecial,
-];
+fn tenant_id(tenant_id: String) -> Result<TenantId, ErrorData> {
+    TenantId::new(tenant_id)
+        .map_err(|_| ErrorData::invalid_params("テナントIDを指定してください。", None))
+}
 
-fn method_name(method: ConsumptionTaxMethod) -> &'static str {
-    match method {
-        ConsumptionTaxMethod::Exempt => "exempt",
-        ConsumptionTaxMethod::General => "general",
-        ConsumptionTaxMethod::Simplified => "simplified",
-        ConsumptionTaxMethod::TwoTenthsSpecial => "twoTenthsSpecial",
+/// `spellings` as a list a message offers the client to choose from.
+fn one_of(spellings: &[&str]) -> String {
+    format!("{} のいずれかを指定してください。", spellings.join("、"))
+}
+
+fn answer(result: Value) -> Result<CallToolResult, ErrorData> {
+    Ok(CallToolResult::success(vec![ContentBlock::text(
+        result.to_string(),
+    )]))
+}
+
+/// A business refusal, returned as a tool result the model reads rather than a protocol error.
+fn refused(text: String) -> Result<CallToolResult, ErrorData> {
+    Ok(CallToolResult::error(vec![ContentBlock::text(text)]))
+}
+
+fn not_a_member(error: NotAMemberError) -> Result<CallToolResult, ErrorData> {
+    refused(format!(
+        "テナント「{}」のメンバーではありません。",
+        error.tenant_id.as_str()
+    ))
+}
+
+fn conflict() -> Result<CallToolResult, ErrorData> {
+    refused(
+        "ほかの操作と同時に更新されたため、反映しませんでした。もう一度お試しください。".to_owned(),
+    )
+}
+
+/// A storage failure while reading: its cause goes to the log, and the client gets a generic message.
+fn read_failure(tool: &str, error: StorageError) -> Result<CallToolResult, ErrorData> {
+    eprintln!("{tool}: {}", error.message);
+    Err(ErrorData::internal_error(
+        "帳簿を読み込めませんでした。しばらくしてからもう一度お試しください。",
+        None,
+    ))
+}
+
+/// A storage failure while writing: its cause goes to the log, and the client gets a generic message.
+fn write_failure(tool: &str, error: StorageError) -> Result<CallToolResult, ErrorData> {
+    eprintln!("{tool}: {}", error.message);
+    Err(ErrorData::internal_error(
+        "帳簿に書き込めませんでした。しばらくしてからもう一度お試しください。",
+        None,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use application::fakes::InMemoryLedger;
+    use serde_json::json;
+
+    use crate::testing::request;
+
+    #[tokio::test]
+    async fn lists_every_tool_with_the_choices_its_arguments_take() {
+        let response = request(&InMemoryLedger::default(), "tools/list", json!({})).await;
+
+        let tools = response["result"]["tools"].as_array().unwrap();
+        let mut names: Vec<&str> = tools
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "close_fiscal_year",
+                "create_fiscal_year",
+                "list_fiscal_years",
+                "list_tenants",
+                "reopen_fiscal_year",
+                "set_consumption_tax_method",
+            ]
+        );
+        let set = tools
+            .iter()
+            .find(|tool| tool["name"] == "set_consumption_tax_method")
+            .unwrap();
+        assert_eq!(
+            set["inputSchema"]["properties"]["consumptionTaxMethod"]["enum"],
+            json!(["exempt", "general", "simplified", "twoTenthsSpecial"])
+        );
     }
 }

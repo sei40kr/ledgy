@@ -1,0 +1,39 @@
+//! Reading the attributes of a stored item. A missing or mistyped attribute
+//! is a [`StorageError`] naming the item, since only this adapter writes the
+//! table.
+
+use std::collections::HashMap;
+
+use application::ports::StorageError;
+use aws_sdk_dynamodb::types::AttributeValue;
+
+pub(crate) type Item = HashMap<String, AttributeValue>;
+
+pub(crate) fn s(value: impl Into<String>) -> AttributeValue {
+    AttributeValue::S(value.into())
+}
+
+pub(crate) fn string<'a>(item: &'a Item, name: &str) -> Result<&'a str, StorageError> {
+    item.get(name)
+        .and_then(|value| value.as_s().ok())
+        .map(String::as_str)
+        .ok_or_else(|| malformed(item, &format!("no string attribute {name}")))
+}
+
+pub(crate) fn list<'a>(item: &'a Item, name: &str) -> Result<&'a [AttributeValue], StorageError> {
+    item.get(name)
+        .and_then(|value| value.as_l().ok())
+        .map(Vec::as_slice)
+        .ok_or_else(|| malformed(item, &format!("no list attribute {name}")))
+}
+
+/// An item that this adapter could not have written, named by its sort key.
+pub(crate) fn malformed(item: &Item, problem: &str) -> StorageError {
+    let sk = item
+        .get("sk")
+        .and_then(|sk| sk.as_s().ok())
+        .map_or("?", String::as_str);
+    StorageError {
+        message: format!("item {sk} is malformed: {problem}"),
+    }
+}

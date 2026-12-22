@@ -12,6 +12,7 @@ application.workspace = true
 aws-sdk-sts = "1.134.0"
 aws-sdk-dynamodb = "1.144.0"
 aws-types = "1.8.0"
+chrono = { version = "0.4.46", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 aws-sdk-dynamodb = { version = "1.144.0", features = ["test-util"] }

@@ -1,14 +1,17 @@
-use std::collections::HashMap;
+mod fiscal_years;
+mod item;
 
-use application::ports::{Books, CreateError, Ledger, StorageError};
+use application::ports::{Books, CreateError, Ledger, StorageError, UpdateError};
 use application::principal::TenantAccess;
 use aws_sdk_dynamodb::config::Credentials;
-use aws_sdk_dynamodb::error::DisplayErrorContext;
-use aws_sdk_dynamodb::types::AttributeValue;
+use aws_sdk_dynamodb::error::{DisplayErrorContext, SdkError};
+use aws_sdk_dynamodb::operation::put_item::PutItemError;
 use aws_sdk_sts::types::Tag;
 use aws_types::SdkConfig;
-use domain::fiscal_year::{ConsumptionTaxMethod, OpenFiscalYear};
-use domain::ids::{TenantId, UserId};
+use domain::fiscal_year::{FiscalYear, OpenFiscalYear};
+use domain::ids::{FiscalYearId, TenantId, UserId};
+
+use crate::item::{Item, s};
 
 /// Opens a tenant's books by assuming the tenant role with a `tenant_id`
 /// session tag, so IAM limits every access to that tenant's partition.
@@ -83,52 +86,110 @@ impl Books for DynamoDbBooks {
         self.dynamodb
             .put_item()
             .table_name(&self.table_name)
-            .set_item(Some(fiscal_year_item(&self.tenant_id, year)))
+            .set_item(Some(fiscal_years::item(
+                &self.tenant_id,
+                &year.clone().into(),
+            )))
             .condition_expression("attribute_not_exists(sk)")
             .send()
             .await
             .map(|_| ())
             .map_err(|error| {
-                if error
-                    .as_service_error()
-                    .is_some_and(|e| e.is_conditional_check_failed_exception())
-                {
+                if put_condition_failed(&error) {
                     CreateError::Exists
                 } else {
                     CreateError::Storage(storage_error(error))
                 }
             })
     }
+
+    async fn fiscal_years(&self) -> Result<Vec<FiscalYear>, StorageError> {
+        let items = self.query(fiscal_years::PREFIX).await?;
+        items.iter().map(fiscal_years::parse).collect()
+    }
+
+    async fn fiscal_year(&self, id: FiscalYearId) -> Result<Option<FiscalYear>, StorageError> {
+        let item = self.get(fiscal_years::sk(id)).await?;
+        item.as_ref().map(fiscal_years::parse).transpose()
+    }
+
+    async fn update_fiscal_year(
+        &self,
+        read: &FiscalYear,
+        updated: &FiscalYear,
+    ) -> Result<(), UpdateError> {
+        self.dynamodb
+            .put_item()
+            .table_name(&self.table_name)
+            .set_item(Some(fiscal_years::item(&self.tenant_id, updated)))
+            .condition_expression(fiscal_years::UNCHANGED)
+            .set_expression_attribute_values(Some(fiscal_years::values(read)))
+            .send()
+            .await
+            .map(|_| ())
+            .map_err(|error| {
+                if put_condition_failed(&error) {
+                    UpdateError::Conflict
+                } else {
+                    UpdateError::Storage(storage_error(error))
+                }
+            })
+    }
 }
 
-/// A fiscal year's item: sort key `FY#<year>` in the tenant's partition.
-fn fiscal_year_item(
-    tenant_id: &TenantId,
-    year: &OpenFiscalYear,
-) -> HashMap<String, AttributeValue> {
-    let method = match year.consumption_tax_method() {
-        ConsumptionTaxMethod::Exempt => "exempt",
-        ConsumptionTaxMethod::General => "general",
-        ConsumptionTaxMethod::Simplified => "simplified",
-        ConsumptionTaxMethod::TwoTenthsSpecial => "twoTenthsSpecial",
-    };
-    HashMap::from([
-        (
-            "tenant_id".to_owned(),
-            AttributeValue::S(tenant_id.as_str().to_owned()),
-        ),
-        (
-            "sk".to_owned(),
-            AttributeValue::S(format!("FY#{}", year.id().year())),
-        ),
-        (
-            "consumption_tax_method".to_owned(),
-            AttributeValue::S(method.to_owned()),
-        ),
-        // shortcut: writes no closing records, since only a new year is created so far; lay them out when closing a
-        // year is served.
-        ("closing_records".to_owned(), AttributeValue::L(Vec::new())),
-    ])
+impl DynamoDbBooks {
+    fn key(&self, sk: String) -> Item {
+        Item::from([
+            ("tenant_id".to_owned(), s(self.tenant_id.as_str())),
+            ("sk".to_owned(), s(sk)),
+        ])
+    }
+
+    /// The item with sort key `sk`, read strongly consistent so a request
+    /// sees every write that returned before it.
+    async fn get(&self, sk: String) -> Result<Option<Item>, StorageError> {
+        let output = self
+            .dynamodb
+            .get_item()
+            .table_name(&self.table_name)
+            .set_key(Some(self.key(sk)))
+            .consistent_read(true)
+            .send()
+            .await
+            .map_err(storage_error)?;
+        Ok(output.item)
+    }
+
+    /// Every item whose sort key starts with `prefix`, across every page.
+    async fn query(&self, prefix: &str) -> Result<Vec<Item>, StorageError> {
+        let mut items = Vec::new();
+        let mut start = None;
+        loop {
+            let output = self
+                .dynamodb
+                .query()
+                .table_name(&self.table_name)
+                .key_condition_expression("tenant_id = :tenant_id AND begins_with(sk, :prefix)")
+                .expression_attribute_values(":tenant_id", s(self.tenant_id.as_str()))
+                .expression_attribute_values(":prefix", s(prefix))
+                .consistent_read(true)
+                .set_exclusive_start_key(start)
+                .send()
+                .await
+                .map_err(storage_error)?;
+            items.extend(output.items.unwrap_or_default());
+            start = output.last_evaluated_key;
+            if start.is_none() {
+                return Ok(items);
+            }
+        }
+    }
+}
+
+fn put_condition_failed(error: &SdkError<PutItemError, impl std::fmt::Debug>) -> bool {
+    error
+        .as_service_error()
+        .is_some_and(PutItemError::is_conditional_check_failed_exception)
 }
 
 /// The STS role session name for a user, which CloudTrail records: the user ID
@@ -168,7 +229,10 @@ mod tests {
     use aws_sdk_dynamodb::config::interceptors::BeforeTransmitInterceptorContextRef;
     use aws_sdk_dynamodb::config::{ConfigBag, Intercept, RuntimeComponents};
     use aws_sdk_dynamodb::error::BoxError;
+    use aws_sdk_dynamodb::operation::get_item::GetItemOutput;
     use aws_sdk_dynamodb::operation::put_item::{PutItemError, PutItemInput, PutItemOutput};
+    use aws_sdk_dynamodb::operation::query::QueryOutput;
+    use aws_sdk_dynamodb::types::AttributeValue;
     use aws_sdk_dynamodb::types::error::{
         ConditionalCheckFailedException, ResourceNotFoundException,
     };
@@ -178,7 +242,8 @@ mod tests {
         MockResponseInterceptor, Rule, RuleBuilder, RuleMode, create_mock_http_client, mock,
         mock_client,
     };
-    use domain::ids::FiscalYearId;
+    use chrono::DateTime;
+    use domain::fiscal_year::ConsumptionTaxMethod;
 
     use super::*;
 
@@ -186,41 +251,6 @@ mod tests {
 
     fn year(year: i32, method: ConsumptionTaxMethod) -> OpenFiscalYear {
         OpenFiscalYear::new(FiscalYearId::new(year), method)
-    }
-
-    fn s(value: &str) -> AttributeValue {
-        AttributeValue::S(value.to_owned())
-    }
-
-    #[test]
-    fn lays_out_a_fiscal_year_in_its_tenants_partition() {
-        let item = fiscal_year_item(
-            &TenantId::new("t-1").unwrap(),
-            &year(2026, ConsumptionTaxMethod::General),
-        );
-
-        assert_eq!(
-            item,
-            HashMap::from([
-                ("tenant_id".to_owned(), s("t-1")),
-                ("sk".to_owned(), s("FY#2026")),
-                ("consumption_tax_method".to_owned(), s("general")),
-                ("closing_records".to_owned(), AttributeValue::L(Vec::new())),
-            ])
-        );
-    }
-
-    #[test]
-    fn spells_every_consumption_tax_method() {
-        for (method, spelling) in [
-            (ConsumptionTaxMethod::Exempt, "exempt"),
-            (ConsumptionTaxMethod::General, "general"),
-            (ConsumptionTaxMethod::Simplified, "simplified"),
-            (ConsumptionTaxMethod::TwoTenthsSpecial, "twoTenthsSpecial"),
-        ] {
-            let item = fiscal_year_item(&TenantId::new("t-1").unwrap(), &year(2026, method));
-            assert_eq!(item["consumption_tax_method"], s(spelling), "{method:?}");
-        }
     }
 
     #[test]
@@ -259,13 +289,15 @@ mod tests {
         }
     }
 
+    /// A ledger whose STS calls answer `assume_roles` and whose DynamoDB calls
+    /// answer `dynamodb`, both in order.
     fn ledger(
         assume_roles: &[&Rule],
-        put_items: &[&Rule],
+        dynamodb: &[&Rule],
         tokens: &SessionTokens,
     ) -> DynamoDbLedger {
         let mut mocks = MockResponseInterceptor::new().rule_mode(RuleMode::Sequential);
-        for rule in put_items {
+        for rule in dynamodb {
             mocks = mocks.with_rule(rule);
         }
         DynamoDbLedger {
@@ -421,5 +453,138 @@ mod tests {
             ),
             other => panic!("expected a storage error, got {other:?}"),
         }
+    }
+
+    async fn books(dynamodb: &[&Rule]) -> DynamoDbBooks {
+        let ledger = ledger(
+            &[&assume_tenant_role("t-1", "t-1-session")],
+            dynamodb,
+            &SessionTokens::default(),
+        );
+        ledger.open(&access("t-1")).await.unwrap()
+    }
+
+    fn fiscal_year_item(year: &FiscalYear) -> Item {
+        fiscal_years::item(&TenantId::new("t-1").unwrap(), year)
+    }
+
+    #[tokio::test]
+    async fn reads_one_year_by_its_key_and_none_when_absent() {
+        let stored: FiscalYear = year(2026, ConsumptionTaxMethod::General).into();
+        let item = fiscal_year_item(&stored);
+        let get = |sk: &'static str| {
+            mock!(aws_sdk_dynamodb::Client::get_item).match_requests(move |req| {
+                req.consistent_read() == Some(true)
+                    && req.key()
+                        == Some(&Item::from([
+                            ("tenant_id".to_owned(), s("t-1")),
+                            ("sk".to_owned(), s(sk)),
+                        ]))
+            })
+        };
+        let books = books(&[
+            &get("FY#2026").then_output(move || {
+                GetItemOutput::builder()
+                    .set_item(Some(item.clone()))
+                    .build()
+            }),
+            &get("FY#2025").then_output(|| GetItemOutput::builder().build()),
+        ])
+        .await;
+
+        assert_eq!(
+            books.fiscal_year(FiscalYearId::new(2026)).await,
+            Ok(Some(stored))
+        );
+        assert_eq!(books.fiscal_year(FiscalYearId::new(2025)).await, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn lists_years_across_every_page() {
+        let years: Vec<FiscalYear> = (2024..=2026)
+            .map(|id| year(id, ConsumptionTaxMethod::Exempt).into())
+            .collect();
+        let items: Vec<Item> = years.iter().map(fiscal_year_item).collect();
+        let first_page = items[..2].to_vec();
+        let last_page = items[2..].to_vec();
+        let last_key = Item::from([
+            ("tenant_id".to_owned(), s("t-1")),
+            ("sk".to_owned(), s("FY#2025")),
+        ]);
+        let page_key = last_key.clone();
+        let query = |start: Option<Item>| {
+            mock!(aws_sdk_dynamodb::Client::query).match_requests(move |req| {
+                req.key_condition_expression()
+                    == Some("tenant_id = :tenant_id AND begins_with(sk, :prefix)")
+                    && req.expression_attribute_values()
+                        == Some(&Item::from([
+                            (":tenant_id".to_owned(), s("t-1")),
+                            (":prefix".to_owned(), s("FY#")),
+                        ]))
+                    && req.exclusive_start_key() == start.as_ref()
+            })
+        };
+        let books = books(&[
+            &query(None).then_output(move || {
+                QueryOutput::builder()
+                    .set_items(Some(first_page.clone()))
+                    .set_last_evaluated_key(Some(page_key.clone()))
+                    .build()
+            }),
+            &query(Some(last_key)).then_output(move || {
+                QueryOutput::builder()
+                    .set_items(Some(last_page.clone()))
+                    .build()
+            }),
+        ])
+        .await;
+
+        assert_eq!(books.fiscal_years().await, Ok(years));
+    }
+
+    #[tokio::test]
+    async fn replaces_a_year_only_if_it_is_unchanged_since_the_read() {
+        let read: FiscalYear = year(2026, ConsumptionTaxMethod::Simplified)
+            .close(
+                UserId::new("u-1").unwrap(),
+                DateTime::from_timestamp(1, 0).unwrap(),
+            )
+            .into();
+        let updated: FiscalYear = read
+            .clone()
+            .into_closed()
+            .unwrap()
+            .reopen(
+                UserId::new("u-1").unwrap(),
+                DateTime::from_timestamp(2, 0).unwrap(),
+            )
+            .into();
+        let updated_item = fiscal_year_item(&updated);
+        let put =
+            || {
+                let updated_item = updated_item.clone();
+                mock!(aws_sdk_dynamodb::Client::put_item).match_requests(move |req| {
+            req.item() == Some(&updated_item)
+                && req.condition_expression()
+                    == Some("size(closing_records) = :count AND consumption_tax_method = :method")
+                && req.expression_attribute_values()
+                    == Some(&Item::from([
+                        (":count".to_owned(), AttributeValue::N("1".to_owned())),
+                        (":method".to_owned(), s("simplified")),
+                    ]))
+            })
+            };
+        let changed = put().then_error(|| {
+            PutItemError::ConditionalCheckFailedException(
+                ConditionalCheckFailedException::builder().build(),
+            )
+        });
+        let books = books(&[&put().then_output(written), &changed]).await;
+
+        assert_eq!(books.update_fiscal_year(&read, &updated).await, Ok(()));
+        assert_eq!(
+            books.update_fiscal_year(&read, &updated).await,
+            Err(UpdateError::Conflict)
+        );
     }
 }

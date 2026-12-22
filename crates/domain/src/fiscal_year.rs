@@ -1,6 +1,7 @@
 use chrono::{DateTime, Utc};
 
 use crate::ids::{FiscalYearId, UserId};
+use crate::spelling::spellings;
 
 /// How the business stands toward consumption tax (消費税の課税方式) for a
 /// year. Ledgy records it but does not compute the tax due.
@@ -16,11 +17,23 @@ pub enum ConsumptionTaxMethod {
     TwoTenthsSpecial,
 }
 
+spellings!(ConsumptionTaxMethod {
+    Exempt => "exempt",
+    General => "general",
+    Simplified => "simplified",
+    TwoTenthsSpecial => "twoTenthsSpecial",
+});
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ClosingAction {
     Close,
     Reopen,
 }
+
+spellings!(ClosingAction {
+    Close => "close",
+    Reopen => "reopen",
+});
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClosingRecord {
@@ -46,6 +59,76 @@ pub struct ClosedFiscalYear {
     id: FiscalYearId,
     consumption_tax_method: ConsumptionTaxMethod,
     closing_records: Vec<ClosingRecord>,
+}
+
+/// A stored fiscal year, open or closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FiscalYear {
+    Open(OpenFiscalYear),
+    Closed(ClosedFiscalYear),
+}
+
+/// The fiscal year is closed, so it cannot be closed again or have its
+/// consumption tax method changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FiscalYearClosedError {
+    pub id: FiscalYearId,
+}
+
+/// The fiscal year is open, so it cannot be reopened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FiscalYearOpenError {
+    pub id: FiscalYearId,
+}
+
+impl FiscalYear {
+    pub fn id(&self) -> FiscalYearId {
+        match self {
+            Self::Open(year) => year.id(),
+            Self::Closed(year) => year.id(),
+        }
+    }
+
+    pub fn consumption_tax_method(&self) -> ConsumptionTaxMethod {
+        match self {
+            Self::Open(year) => year.consumption_tax_method(),
+            Self::Closed(year) => year.consumption_tax_method(),
+        }
+    }
+
+    /// Every closing and reopening, oldest first.
+    pub fn closing_records(&self) -> &[ClosingRecord] {
+        match self {
+            Self::Open(year) => year.closing_records(),
+            Self::Closed(year) => year.closing_records(),
+        }
+    }
+
+    pub fn into_open(self) -> Result<OpenFiscalYear, FiscalYearClosedError> {
+        match self {
+            Self::Open(year) => Ok(year),
+            Self::Closed(year) => Err(FiscalYearClosedError { id: year.id() }),
+        }
+    }
+
+    pub fn into_closed(self) -> Result<ClosedFiscalYear, FiscalYearOpenError> {
+        match self {
+            Self::Open(year) => Err(FiscalYearOpenError { id: year.id() }),
+            Self::Closed(year) => Ok(year),
+        }
+    }
+}
+
+impl From<OpenFiscalYear> for FiscalYear {
+    fn from(year: OpenFiscalYear) -> Self {
+        Self::Open(year)
+    }
+}
+
+impl From<ClosedFiscalYear> for FiscalYear {
+    fn from(year: ClosedFiscalYear) -> Self {
+        Self::Closed(year)
+    }
 }
 
 impl OpenFiscalYear {
@@ -150,6 +233,46 @@ mod tests {
                 record(ClosingAction::Reopen, "bob", 2),
                 record(ClosingAction::Close, "bob", 3),
             ]
+        );
+    }
+
+    #[test]
+    fn refuses_to_reopen_an_open_year_or_take_a_closed_one_as_open() {
+        let open = FiscalYear::from(year());
+        let closed = FiscalYear::from(year().close(user("alice"), at(1)));
+        let id = FiscalYearId::new(2026);
+
+        assert_eq!(open.clone().into_open(), Ok(year()));
+        assert_eq!(open.into_closed(), Err(FiscalYearOpenError { id }));
+        assert_eq!(
+            closed.clone().into_open(),
+            Err(FiscalYearClosedError { id })
+        );
+        assert_eq!(closed.into_closed().unwrap().closing_records().len(), 1);
+    }
+
+    #[test]
+    fn spells_every_consumption_tax_method_and_closing_action() {
+        let methods: Vec<_> = ConsumptionTaxMethod::ALL
+            .iter()
+            .map(|method| method.spelling())
+            .collect();
+        let actions: Vec<_> = ClosingAction::ALL
+            .iter()
+            .map(|action| action.spelling())
+            .collect();
+        assert_eq!(
+            methods,
+            ["exempt", "general", "simplified", "twoTenthsSpecial"]
+        );
+        assert_eq!(actions, ["close", "reopen"]);
+        assert_eq!(
+            ConsumptionTaxMethod::from_spelling("twoTenthsSpecial"),
+            Some(ConsumptionTaxMethod::TwoTenthsSpecial)
+        );
+        assert_eq!(
+            ConsumptionTaxMethod::from_spelling("TwoTenthsSpecial"),
+            None
         );
     }
 

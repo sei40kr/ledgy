@@ -15,6 +15,7 @@ dependencies = [
 name = "application"
 version = "0.0.0"
 dependencies = [
+ "chrono",
  "domain",
  "tokio",
 ]
@@ -92,6 +93,7 @@ dependencies = [
  "aws-sdk-sts",
  "aws-smithy-mocks",
  "aws-types",
+ "chrono",
  "domain",
  "tokio",
 ]
@@ -1651,6 +1653,7 @@ dependencies = [
  "application",
  "axum",
  "base64 0.23.1",
+ "chrono",
  "domain",
  "http",
  "rmcp",
