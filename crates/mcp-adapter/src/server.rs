@@ -165,6 +165,7 @@ mod tests {
                 "delete_account_title",
                 "delete_partner",
                 "delete_tag",
+                "delete_transaction",
                 "list_account_titles",
                 "list_fiscal_years",
                 "list_partners",
@@ -176,6 +177,7 @@ mod tests {
                 "rename_tag",
                 "reopen_fiscal_year",
                 "set_consumption_tax_method",
+                "update_transaction",
             ]
         );
         let properties = |name: &str| {

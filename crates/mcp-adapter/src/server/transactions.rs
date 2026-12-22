@@ -1,10 +1,13 @@
+use std::num::NonZeroU64;
+
+use application::change_transaction;
 use application::names::Names;
 use application::ports::Ledger;
 use application::record_transaction::{
     self, ContentInput, NamedTransaction, SideInput, WriteTransactionError,
 };
 use chrono::{NaiveDate, Utc};
-use domain::ids::TransactionId;
+use domain::ids::{RevisionNumber, TransactionId};
 use domain::money::{MAX_SAFE_YEN, MonetaryAmount, PositiveMonetaryAmount};
 use domain::transaction::{
     Line, LineSides, MAX_LINES, Side, Transaction, TransactionContent, TransactionContentError,
@@ -78,6 +81,34 @@ struct RecordTransactionParams {
     content: ContentParams,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct UpdateTransactionParams {
+    /// The tenant (set of books) the transaction belongs to.
+    tenant_id: String,
+    /// The transaction's ID.
+    transaction_id: String,
+    /// The revision the update is based on: the transaction's current revision when it was last
+    /// read. The update is refused if another change made a later one current.
+    #[schemars(range(min = 1))]
+    base_revision: u64,
+    #[serde(flatten)]
+    content: ContentParams,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct DeleteTransactionParams {
+    /// The tenant (set of books) the transaction belongs to.
+    tenant_id: String,
+    /// The transaction's ID.
+    transaction_id: String,
+    /// The revision the deletion is based on: the transaction's current revision when it was
+    /// last read. The deletion is refused if another change made a later one current.
+    #[schemars(range(min = 1))]
+    base_revision: u64,
+}
+
 #[tool_router(router = transaction_router, vis = "pub(super)")]
 impl<L: Ledger + Send + 'static> LedgyServer<L> {
     #[tool(
@@ -103,6 +134,54 @@ impl<L: Ledger + Send + 'static> LedgyServer<L> {
         .await;
         written("record_transaction", result)
     }
+
+    #[tool(
+        description = "Correct a transaction by replacing its date, lines, partners, and tags. The change is recorded as the next revision, and the earlier revisions stay readable. Both the date it had and the new date must fall in open fiscal years."
+    )]
+    async fn update_transaction(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(params): Parameters<UpdateTransactionParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let principal = principal(&parts)?;
+        let tenant_id = tenant_id(params.tenant_id)?;
+        let id = transaction_id(params.transaction_id)?;
+        let content = content(params.content)?;
+        let result = change_transaction::update_transaction(
+            &*self.ledger,
+            &principal,
+            &tenant_id,
+            id,
+            revision(params.base_revision)?,
+            content,
+            Utc::now(),
+        )
+        .await;
+        written("update_transaction", result)
+    }
+
+    #[tool(
+        description = "Delete a transaction. Nothing is erased: the deletion is recorded as the next revision, and the transaction stops counting toward the books. Its date must fall in an open fiscal year."
+    )]
+    async fn delete_transaction(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(params): Parameters<DeleteTransactionParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let principal = principal(&parts)?;
+        let tenant_id = tenant_id(params.tenant_id)?;
+        let id = transaction_id(params.transaction_id)?;
+        let result = change_transaction::delete_transaction(
+            &*self.ledger,
+            &principal,
+            &tenant_id,
+            id,
+            revision(params.base_revision)?,
+            Utc::now(),
+        )
+        .await;
+        written("delete_transaction", result)
+    }
 }
 
 fn transaction_id(id: String) -> Result<TransactionId, ErrorData> {
@@ -112,6 +191,14 @@ fn transaction_id(id: String) -> Result<TransactionId, ErrorData> {
             None,
         )
     })
+}
+
+fn revision(number: u64) -> Result<RevisionNumber, ErrorData> {
+    NonZeroU64::new(number)
+        .map(RevisionNumber::new)
+        .ok_or_else(|| {
+            ErrorData::invalid_params("baseRevision は1以上の整数で指定してください。", None)
+        })
 }
 
 fn date(date: &str) -> Result<NaiveDate, ErrorData> {
@@ -402,6 +489,80 @@ mod tests {
         assert_eq!(
             refusal(&last_year),
             "2025年の会計年度はありません。先に会計年度を作成してください。"
+        );
+    }
+
+    #[tokio::test]
+    async fn corrects_and_then_deletes_a_transaction_on_its_current_revision() {
+        let ledger = ledger();
+        call(&ledger, "record_transaction", supplies(1_000)).await;
+        let mut correction = supplies(1_200);
+        correction["baseRevision"] = json!(1);
+        correction["lines"][0]["memo"] = json!("トナー");
+
+        let updated = call(&ledger, "update_transaction", correction).await;
+        let deleted = call(
+            &ledger,
+            "delete_transaction",
+            json!({ "tenantId": "t-1", "transactionId": ID, "baseRevision": 2 }),
+        )
+        .await;
+
+        let updated = answer(&updated);
+        assert_eq!(updated["revision"], json!(2));
+        assert_eq!(updated["lines"][0]["debit"]["amount"], json!(1_200));
+        assert_eq!(updated["lines"][0]["memo"], json!("トナー"));
+        let deleted = answer(&deleted);
+        assert_eq!(
+            (&deleted["revision"], &deleted["deleted"]),
+            (&json!(3), &json!(true))
+        );
+        assert_eq!(deleted["lines"], updated["lines"]);
+    }
+
+    #[tokio::test]
+    async fn refuses_a_stale_revision_and_a_deleted_transaction_as_tool_errors() {
+        let ledger = ledger();
+        call(&ledger, "record_transaction", supplies(1_000)).await;
+        let mut stale = supplies(1_200);
+        stale["baseRevision"] = json!(1);
+        call(&ledger, "update_transaction", stale.clone()).await;
+        let delete =
+            |base: u64| json!({ "tenantId": "t-1", "transactionId": ID, "baseRevision": base });
+
+        let stale = call(&ledger, "update_transaction", stale).await;
+        call(&ledger, "delete_transaction", delete(2)).await;
+        let deleted = call(&ledger, "delete_transaction", delete(3)).await;
+
+        assert_eq!(
+            refusal(&stale),
+            format!(
+                "取引「{ID}」のリビジョン1は最新ではありません。最新のリビジョン2を確認してから、もう一度お試しください。"
+            )
+        );
+        assert_eq!(
+            refusal(&deleted),
+            format!("取引「{ID}」は削除されているため、変更できません。")
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_a_base_revision_below_one_as_invalid_params() {
+        let ledger = ledger();
+
+        let response = call(
+            &ledger,
+            "delete_transaction",
+            json!({ "tenantId": "t-1", "transactionId": ID, "baseRevision": 0 }),
+        )
+        .await;
+
+        assert_eq!(
+            error(&response),
+            (
+                INVALID_PARAMS,
+                "baseRevision は1以上の整数で指定してください。"
+            )
         );
     }
 

@@ -408,7 +408,7 @@ pub fn side(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
 
     use domain::account_title::Category;
@@ -942,6 +942,44 @@ mod tests {
 
         assert_eq!(too_many, Err(E::TooManyChanges(TooManyChangesError)));
         assert!(most.is_ok(), "{most:?}");
+    }
+
+    #[tokio::test]
+    async fn names_the_current_revision_when_another_write_moved_it_during_the_write() {
+        let ledger = ledger();
+        let recorded = record(&ledger, supplies(day(2026, 1, 15), 1))
+            .await
+            .unwrap();
+        let Transaction::Live(read) = recorded.transaction else {
+            unreachable!()
+        };
+        let year = OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt);
+        let write = change(
+            Some(&read),
+            read.update(
+                read.current.content.clone(),
+                read.current.recorded_by.clone(),
+                at(2),
+            )
+            .into(),
+            vec![year],
+        );
+        let access = alice().require_member(&tenant("t-1")).unwrap();
+        let books = ledger.open(&access).await.unwrap();
+
+        let unmoved = refusal(&books, &write, WriteError::Stale).await;
+        books.write_transaction(&write).await.unwrap();
+        let moved = refusal(&books, &write, WriteError::Stale).await;
+
+        assert_eq!(unmoved, E::Conflict(ConflictError));
+        assert_eq!(
+            moved,
+            E::StaleRevision(StaleRevisionError {
+                id: transaction_id(1),
+                base: RevisionNumber::FIRST,
+                current: RevisionNumber::FIRST.next(),
+            })
+        );
     }
 
     #[tokio::test]

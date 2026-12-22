@@ -3,6 +3,7 @@ pub mod change_account_title;
 pub mod change_fiscal_year;
 pub mod change_partner;
 pub mod change_tag;
+pub mod change_transaction;
 pub mod create_fiscal_year;
 pub mod create_partner;
 pub mod create_tag;
