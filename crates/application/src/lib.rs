@@ -1,4 +1,5 @@
 pub mod add_account_title;
+pub mod blue_return;
 pub mod change_account_title;
 pub mod change_fiscal_year;
 pub mod change_partner;

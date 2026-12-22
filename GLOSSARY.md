@@ -40,6 +40,10 @@ _Avoid_: Account, ledger account, 科目コード
 An **Account Title**'s debits minus its credits up to a point in time, negative when its credits are larger. A side of a **Line** carries an amount, never a Balance.
 _Avoid_: Amount, total, net
 
+**Blue Return**:
+The 青色申告決算書 (一般用) of a **Fiscal Year**: its 損益計算書 and its 貸借対照表, each line the sum of the **Balances** of the **Account Titles** reported on it. The 貸借対照表's 期首 column comes from the Fiscal Year's derived opening balances. Ledgy stops at 青色申告特別控除前の所得金額 and computes no deduction or tax.
+_Avoid_: Tax return, financial statements, 確定申告書
+
 **Monthly Trends**:
 A **Fiscal Year** month by month (月次推移): each month of its **Period** with every **Account Title**'s debits, credits, and closing **Balance**, and the month's revenue, expenses, and profit. The first month opens with the Fiscal Year's derived opening balances, so a revenue's or expense's Balance runs on from the start of the Fiscal Year.
 _Avoid_: Monthly report, monthly summary
