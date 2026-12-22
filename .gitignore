@@ -1,20 +1,5 @@
-# dependencies
-node_modules/
-
-# next.js
-.next/
-out/
-next-env.d.ts
-
-# env
-.env.local
-.env*.local
-
-# firebase emulator
-.firebase/
-*-debug.log
-firebase-export-*/
-emulator-data/
+# cargo
+/target/
 
 # nix / direnv
 .direnv/
@@ -29,14 +14,3 @@ result-*
 *.tfstate
 *.tfstate.*
 terraform.tfvars
-
-# misc
-coverage/
-*.tsbuildinfo
-
-# storybook
-storybook-static/
-*storybook.log
-
-# cargo
-/target/

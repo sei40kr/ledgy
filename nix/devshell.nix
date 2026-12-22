@@ -8,11 +8,7 @@ pkgs.mkShell {
     rustc
     clippy
     rustfmt
-    nodejs_22
-    # the Firestore emulator needs a JDK to run
-    jdk21_headless
     terraform
-    google-cloud-sdk
   ];
 
   shellHook = ''
