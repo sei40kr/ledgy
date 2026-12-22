@@ -5,6 +5,7 @@ pub mod ids;
 pub mod money;
 pub mod monthly_summary;
 pub mod standard_account_titles;
+pub mod supporting_document;
 pub mod transaction;
 
 #[cfg(test)]
