@@ -1,0 +1,20 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+domain = { path = "crates/domain" }
+application = { path = "crates/application" }
+aws-adapter = { path = "crates/aws-adapter" }
+mcp-adapter = { path = "crates/mcp-adapter" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+# Money is integer yen, so no crate does floating-point arithmetic.
+float_arithmetic = "deny"

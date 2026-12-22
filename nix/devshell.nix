@@ -4,6 +4,10 @@ let
 in
 pkgs.mkShell {
   packages = with pkgs; [
+    cargo
+    rustc
+    clippy
+    rustfmt
     nodejs_22
     # the Firestore emulator needs a JDK to run
     jdk21_headless

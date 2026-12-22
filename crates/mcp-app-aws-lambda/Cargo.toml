@@ -1,0 +1,13 @@
+[package]
+name = "mcp-app-aws-lambda"
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+domain.workspace = true
+application.workspace = true
+aws-adapter.workspace = true
+mcp-adapter.workspace = true

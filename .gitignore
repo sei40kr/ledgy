@@ -37,3 +37,6 @@ coverage/
 # storybook
 storybook-static/
 *storybook.log
+
+# cargo
+/target/
