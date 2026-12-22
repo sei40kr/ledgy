@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/environments/${1:-dev}"
 export AWS_REGION="${AWS_REGION:-$(terraform output -raw region 2>/dev/null || echo ap-northeast-1)}"
 
 role=$(terraform output -raw tenant_role_arn)

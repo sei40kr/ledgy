@@ -1,27 +1,27 @@
 output "mcp_url" {
-  value = "${aws_apigatewayv2_api.mcp.api_endpoint}/mcp"
+  value = module.ledgy.mcp_url
 }
 
 output "oauth_client_id" {
-  value = aws_cognito_user_pool_client.mcp.id
+  value = module.ledgy.oauth_client_id
 }
 
 output "user_pool_id" {
-  value = aws_cognito_user_pool.ledgy.id
+  value = module.ledgy.user_pool_id
 }
 
 output "oauth_issuer" {
-  value = local.issuer
+  value = module.ledgy.oauth_issuer
 }
 
 output "table_name" {
-  value = aws_dynamodb_table.ledgy.name
+  value = module.ledgy.table_name
 }
 
 output "supporting_documents_bucket" {
-  value = aws_s3_bucket.supporting_documents.bucket
+  value = module.ledgy.supporting_documents_bucket
 }
 
 output "tenant_role_arn" {
-  value = aws_iam_role.tenant.arn
+  value = module.ledgy.tenant_role_arn
 }
