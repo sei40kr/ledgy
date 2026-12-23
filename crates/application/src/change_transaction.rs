@@ -3,18 +3,19 @@
 
 use chrono::{DateTime, Utc};
 use domain::ids::{RevisionNumber, TenantId, TransactionId};
+use domain::transaction::{LiveTransaction, TransactionOrigin};
 
 use crate::names::Names;
 use crate::ports::{Books, Ledger};
 use crate::principal::Principal;
 use crate::record_transaction::{
-    ContentInput, NamedTransaction, WriteTransactionError, change, commit, content, current, open,
-    open_years,
+    ContentInput, NamedTransaction, TransactionNotManualError, WriteTransactionError, change,
+    commit, content, current, open, open_years,
 };
 
-/// Replaces the content of transaction `id`, whose current revision must be
-/// `base`. Both the date it had and the date it gets must fall in open fiscal
-/// years.
+/// Replaces the content of manual transaction `id`, whose current revision
+/// must be `base`. Both the date it had and the date it gets must fall in open
+/// fiscal years.
 pub async fn update_transaction<L: Ledger>(
     ledger: &L,
     principal: &Principal,
@@ -25,7 +26,7 @@ pub async fn update_transaction<L: Ledger>(
     at: DateTime<Utc>,
 ) -> Result<NamedTransaction, WriteTransactionError> {
     let books = open(ledger, principal, tenant_id).await?;
-    let read = current(&books, &id, base).await?;
+    let read = manual(current(&books, &id, base).await?)?;
     let own = books
         .own_items()
         .await
@@ -41,8 +42,8 @@ pub async fn update_transaction<L: Ledger>(
     .await
 }
 
-/// Soft-deletes transaction `id`, whose current revision must be `base` and
-/// whose date must fall in an open fiscal year.
+/// Soft-deletes manual transaction `id`, whose current revision must be
+/// `base` and whose date must fall in an open fiscal year.
 pub async fn delete_transaction<L: Ledger>(
     ledger: &L,
     principal: &Principal,
@@ -52,7 +53,7 @@ pub async fn delete_transaction<L: Ledger>(
     at: DateTime<Utc>,
 ) -> Result<NamedTransaction, WriteTransactionError> {
     let books = open(ledger, principal, tenant_id).await?;
-    let read = current(&books, &id, base).await?;
+    let read = manual(current(&books, &id, base).await?)?;
     let years = open_years(&books, [read.current.content.date()]).await?;
     let own = books
         .own_items()
@@ -65,6 +66,20 @@ pub async fn delete_transaction<L: Ledger>(
         Names::new(&own),
     )
     .await
+}
+
+/// `read`, if a member recorded it. Its origin never changes, so the write
+/// based on this read needs no condition on it.
+fn manual(read: LiveTransaction) -> Result<LiveTransaction, WriteTransactionError> {
+    match read.origin {
+        TransactionOrigin::Manual => Ok(read),
+        origin => Err(WriteTransactionError::NotManual(
+            TransactionNotManualError {
+                id: read.id,
+                origin,
+            },
+        )),
+    }
 }
 
 #[cfg(test)]

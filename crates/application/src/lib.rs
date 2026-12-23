@@ -14,6 +14,7 @@ pub mod download_supporting_document;
 pub mod fakes;
 pub mod general_ledger;
 pub mod get_transaction;
+pub mod household_apportionment;
 pub mod list_account_titles;
 pub mod list_fiscal_years;
 pub mod list_partners;

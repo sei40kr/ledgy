@@ -9,14 +9,18 @@ use std::sync::{Arc, Mutex};
 use chrono::{DateTime, Utc};
 use domain::account_title::AccountTitle;
 use domain::fiscal_year::{FiscalYear, OpenFiscalYear};
+use domain::household_apportionment::{BusinessShare, BusinessShares};
 use domain::ids::{
-    AccountTitleId, FiscalYearId, PartnerId, SupportingDocumentId, TagId, TenantId, TransactionId,
+    AccountTitleId, ExpenseAccountTitleId, FiscalYearId, PartnerId, SupportingDocumentId, TagId,
+    TenantId, TransactionId,
 };
 use domain::monthly_summary::{AccountTitleTotals, Month, MonthlySummary, SideTotals};
 use domain::partner::Partner;
 use domain::supporting_document::{LiveSupportingDocument, SupportingDocument};
 use domain::tag::Tag;
-use domain::transaction::{LiveTransaction, OwnReferences, Revision, Transaction};
+use domain::transaction::{
+    LiveTransaction, OwnReferences, Revision, Transaction, TransactionOrigin,
+};
 
 use crate::ports::{
     AddError, Books, CreateError, CreateFiscalYearError, Ledger, OwnItem, OwnItems, Position,
@@ -38,6 +42,8 @@ struct State {
     transactions: BTreeMap<(TenantId, TransactionId), Vec<Revision>>,
     /// Whether each stored transaction is deleted.
     deleted: BTreeMap<(TenantId, TransactionId), bool>,
+    origins: BTreeMap<(TenantId, TransactionId), TransactionOrigin>,
+    business_shares: BTreeMap<(TenantId, FiscalYearId), BusinessShares>,
     summaries: BTreeMap<(TenantId, Month), AccountTitleTotals>,
     uploads: BTreeMap<(TenantId, SupportingDocumentId), LiveSupportingDocument>,
     supporting_documents: Own<SupportingDocumentId, LiveSupportingDocument>,
@@ -208,15 +214,17 @@ fn count<'a, K: Ord + Clone + 'a, T>(
 impl State {
     fn current(&self, key: &(TenantId, TransactionId)) -> Option<Transaction> {
         let revision = self.transactions.get(key)?.last()?.clone();
-        let id = key.1.clone();
+        let (id, origin) = (key.1.clone(), self.origins[key]);
         Some(if self.deleted[key] {
             Transaction::Deleted(domain::transaction::DeletedTransaction {
                 id,
+                origin,
                 current: revision,
             })
         } else {
             Transaction::Live(LiveTransaction {
                 id,
+                origin,
                 current: revision,
             })
         })
@@ -432,6 +440,28 @@ impl Books for InMemoryBooks {
             }
             _ => Err(UpdateError::Conflict),
         }
+    }
+
+    async fn business_shares(&self, year: &FiscalYearId) -> Result<BusinessShares, StorageError> {
+        let state = self.state.lock().unwrap();
+        let key = (self.tenant_id.clone(), year.clone());
+        Ok(state.business_shares.get(&key).cloned().unwrap_or_default())
+    }
+
+    async fn set_business_share(
+        &self,
+        year: &OpenFiscalYear,
+        account_title_id: &ExpenseAccountTitleId,
+        share: BusinessShare,
+    ) -> Result<(), UpdateError> {
+        let mut state = self.state.lock().unwrap();
+        let key = (self.tenant_id.clone(), year.id().clone());
+        if state.fiscal_years.get(&key) != Some(&year.clone().into()) {
+            return Err(UpdateError::Conflict);
+        }
+        let shares = state.business_shares.entry(key).or_default();
+        shares.insert(account_title_id.clone(), share);
+        Ok(())
     }
 
     async fn account_titles(&self) -> Result<Vec<AccountTitle>, StorageError> {
@@ -669,6 +699,9 @@ impl Books for InMemoryBooks {
         let key = (tenant_id.clone(), write.transaction.id().clone());
         let deleted = matches!(write.transaction, Transaction::Deleted(_));
         state.deleted.insert(key.clone(), deleted);
+        state
+            .origins
+            .insert(key.clone(), write.transaction.origin());
         state
             .transactions
             .entry(key)

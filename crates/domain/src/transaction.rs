@@ -319,11 +319,28 @@ pub struct Revision {
     pub recorded_at: DateTime<Utc>,
 }
 
+/// What writes a transaction. It never changes, so every revision of a
+/// transaction has the same origin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TransactionOrigin {
+    /// Recorded by a member, who may update or delete it.
+    Manual,
+    /// A fiscal year's household transfer (家事按分), which only the household
+    /// apportionment writes.
+    HouseholdApportionment,
+}
+
+spellings!(TransactionOrigin {
+    Manual => "manual",
+    HouseholdApportionment => "householdApportionment",
+});
+
 /// A transaction as of its current revision, which counts toward the
 /// summaries, the ledgers, and the trial balance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveTransaction {
     pub id: TransactionId,
+    pub origin: TransactionOrigin,
     pub current: Revision,
 }
 
@@ -332,6 +349,7 @@ pub struct LiveTransaction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeletedTransaction {
     pub id: TransactionId,
+    pub origin: TransactionOrigin,
     pub current: Revision,
 }
 
@@ -371,6 +389,13 @@ impl Transaction {
         }
     }
 
+    pub fn origin(&self) -> TransactionOrigin {
+        match self {
+            Self::Live(live) => live.origin,
+            Self::Deleted(deleted) => deleted.origin,
+        }
+    }
+
     /// What revision `number` did: the first records the transaction, the
     /// current revision of a deleted transaction deletes it, and every other
     /// revision updates it.
@@ -396,7 +421,7 @@ impl From<DeletedTransaction> for Transaction {
 }
 
 impl LiveTransaction {
-    /// A new transaction, at its first revision.
+    /// A new transaction a member records, at its first revision.
     pub fn create(
         id: TransactionId,
         content: TransactionContent,
@@ -405,6 +430,7 @@ impl LiveTransaction {
     ) -> Self {
         Self {
             id,
+            origin: TransactionOrigin::Manual,
             current: Revision {
                 number: RevisionNumber::FIRST,
                 content,
@@ -423,6 +449,7 @@ impl LiveTransaction {
     ) -> Self {
         Self {
             id: self.id.clone(),
+            origin: self.origin,
             current: Revision {
                 number: self.current.number.next(),
                 content,
@@ -435,9 +462,16 @@ impl LiveTransaction {
     /// The transaction with a copy of its content recorded as its next
     /// revision, which deletes it.
     pub fn delete(&self, recorded_by: UserId, recorded_at: DateTime<Utc>) -> DeletedTransaction {
-        let Self { id, current } =
-            self.update(self.current.content.clone(), recorded_by, recorded_at);
-        DeletedTransaction { id, current }
+        let Self {
+            id,
+            origin,
+            current,
+        } = self.update(self.current.content.clone(), recorded_by, recorded_at);
+        DeletedTransaction {
+            id,
+            origin,
+            current,
+        }
     }
 }
 
@@ -706,6 +740,10 @@ mod tests {
 
         let deleted = updated.delete(user("alice"), at(3));
         assert_eq!(deleted.id, created.id);
+        assert_eq!(
+            [created.origin, updated.origin, deleted.origin],
+            [TransactionOrigin::Manual; 3]
+        );
         assert_eq!(deleted.current.number.get(), 3);
         assert_eq!(deleted.current.content, corrected);
         assert_eq!(deleted.current.recorded_by, user("alice"));

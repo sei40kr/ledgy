@@ -292,7 +292,10 @@ fn deleted(item: &Item) -> Result<bool, StorageError> {
 
 /// Whether the transaction was canceled because action `index` failed its
 /// condition.
-fn condition_failed<R>(error: &SdkError<TransactWriteItemsError, R>, index: usize) -> bool {
+pub(crate) fn condition_failed<R>(
+    error: &SdkError<TransactWriteItemsError, R>,
+    index: usize,
+) -> bool {
     let Some(TransactWriteItemsError::TransactionCanceledException(canceled)) =
         error.as_service_error()
     else {

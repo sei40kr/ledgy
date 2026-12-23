@@ -16,7 +16,7 @@
 use application::ports::StorageError;
 use aws_sdk_dynamodb::error::{BuildError, SdkError};
 use aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError;
-use aws_sdk_dynamodb::types::{AttributeValue, Put, TransactWriteItem};
+use aws_sdk_dynamodb::types::{AttributeValue, ConditionCheck, Put, TransactWriteItem};
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use domain::fiscal_year::{
     ClosingAction, ClosingRecord, ConsumptionTaxMethod, FiscalYear, OpenFiscalYear, Period,
@@ -24,6 +24,7 @@ use domain::fiscal_year::{
 use domain::ids::{FiscalYearId, TenantId, UserId};
 use domain::monthly_summary::Month;
 
+use crate::DynamoDbBooks;
 use crate::item::{Item, list, malformed, s, string};
 
 pub(crate) const PREFIX: &str = "FY#";
@@ -121,6 +122,23 @@ pub(crate) fn month_claimed<R>(error: &SdkError<TransactWriteItemsError, R>) -> 
         .iter()
         .skip(1)
         .any(|reason| reason.code() == Some("ConditionalCheckFailed"))
+}
+
+impl DynamoDbBooks {
+    /// A check, in a `TransactWriteItems`, that `year` is still stored as it
+    /// was read open.
+    pub(crate) fn year_unchanged(
+        &self,
+        year: &OpenFiscalYear,
+    ) -> Result<TransactWriteItem, BuildError> {
+        let check = ConditionCheck::builder()
+            .table_name(&self.table_name)
+            .set_key(Some(self.key(sk(year.id()))))
+            .condition_expression(UNCHANGED)
+            .set_expression_attribute_values(Some(values(&year.clone().into())))
+            .build()?;
+        Ok(TransactWriteItem::builder().condition_check(check).build())
+    }
 }
 
 /// The values [`UNCHANGED`] compares the stored year with.
