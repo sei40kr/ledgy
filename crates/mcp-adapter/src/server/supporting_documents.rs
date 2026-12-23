@@ -285,10 +285,9 @@ fn document(document: &LiveSupportingDocument) -> Value {
 pub(super) mod tests {
     use application::fakes::InMemoryLedger;
     use application::ports::StoredFile;
-    use domain::fiscal_year::{ConsumptionTaxMethod, OpenFiscalYear};
-    use domain::ids::{FiscalYearId, TenantId};
+    use domain::ids::TenantId;
 
-    use crate::testing::{TENANT_A, TENANT_B, answer, call, refusal};
+    use crate::testing::{TENANT_A, TENANT_B, answer, call, refusal, with_2026};
 
     use super::*;
 
@@ -474,11 +473,7 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn refuses_to_delete_a_referenced_document_and_deletes_it_once_unreferenced() {
-        let ledger = InMemoryLedger::default();
-        ledger.put_fiscal_year(
-            &TenantId::new(TENANT_A).unwrap(),
-            OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt).into(),
-        );
+        let ledger = with_2026();
         let id = uploaded(&ledger).await;
         call(&ledger, "register_supporting_document", key(&id)).await;
         let transaction = "0192f5c4-8a3e-7b21-9c4d-5e6f7a8b9c0d";

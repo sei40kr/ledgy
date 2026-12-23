@@ -281,7 +281,7 @@ impl DynamoDbBooks {
                 .build()?;
             actions.push((
                 TransactWriteItem::builder().condition_check(check).build(),
-                Some(WriteError::FiscalYearChanged(year.id())),
+                Some(WriteError::FiscalYearChanged(year.id().clone())),
             ));
         }
         for (references, delta) in [
@@ -631,7 +631,7 @@ mod tests {
     use aws_sdk_dynamodb::operation::query::QueryOutput;
     use aws_smithy_mocks::mock;
     use domain::fiscal_year::{ConsumptionTaxMethod, OpenFiscalYear};
-    use domain::ids::{AccountTitleId, FiscalYearId};
+    use domain::ids::AccountTitleId;
     use domain::monthly_summary::summary_deltas;
     use domain::transaction::reference_changes;
 
@@ -690,7 +690,7 @@ mod tests {
     }
 
     fn year() -> OpenFiscalYear {
-        OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::General)
+        crate::tests::year(2026, ConsumptionTaxMethod::General)
     }
 
     /// The write that records transaction 1 on 2026-01-15.
@@ -813,7 +813,7 @@ mod tests {
         assert_eq!(put.item(), &expected);
         assert_eq!(put.condition_expression(), Some("attribute_not_exists(sk)"));
         let check = year.condition_check().unwrap();
-        assert_eq!(check.key(), &key("FY#2026"));
+        assert_eq!(check.key(), &key("FY#00000000-0000-4000-8000-000000002026"));
         assert_eq!(
             check.condition_expression(),
             "size(closing_records) = :count AND consumption_tax_method = :method"
@@ -971,7 +971,7 @@ mod tests {
             refusals[..7],
             [
                 Err(WriteError::Exists),
-                Err(WriteError::FiscalYearChanged(FiscalYearId::new(2026))),
+                Err(WriteError::FiscalYearChanged(crate::tests::year_id(2026))),
                 Err(WriteError::AccountTitleDeleted(own())),
                 Err(WriteError::PartnerDeleted(PartnerId::new("p-1").unwrap())),
                 Err(WriteError::TagDeleted(TagId::new("g-1").unwrap())),

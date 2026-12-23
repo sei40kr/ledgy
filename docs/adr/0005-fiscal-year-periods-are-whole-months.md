@@ -1,0 +1,5 @@
+# Fiscal year periods are whole months, and month claims refuse overlaps
+
+A fiscal year's period runs from the first day of a month to the last day of a month, at most twelve months. Monthly summaries (ADR 0003) stay one item per calendar month, so each summary falls in exactly one period, and a year's opening balances (ADR 0004) and totals are sums of whole summaries. A period that could split a month would need summaries at a finer grain, by day or by period, and each transaction write would update more items.
+
+Two members can create overlapping fiscal years at the same time, so a read of the existing years before the write cannot refuse the overlap. Creating a year puts its item and one claim item per month of its period, at `FYM#YYYY-MM`, in one `TransactWriteItems`, each on `attribute_not_exists(sk)`. If another year already claims one of the months, the whole write is canceled. The twelve-month limit keeps the write at 13 actions or fewer. A period never changes once created, so a claim is never moved or released.

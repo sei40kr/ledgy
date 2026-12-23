@@ -2,8 +2,6 @@ use std::fmt;
 use std::num::NonZeroU64;
 use std::str::FromStr;
 
-use chrono::{Datelike, NaiveDate};
-
 /// A tenant, named the same as the Cognito group that lists its members. It
 /// is a UUID of any version in canonical form, lowercase and hyphenated, so one
 /// tenant has exactly one spelling.
@@ -189,22 +187,25 @@ fn is_canonical_uuid(value: &str) -> bool {
         })
 }
 
-/// A fiscal year, identified by its calendar year: a sole proprietor's fiscal
-/// year always runs from January to December.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct FiscalYearId(i32);
+/// A fiscal year. The server issues it as a UUID v4 when the year is created,
+/// spelled in canonical form, lowercase and hyphenated.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FiscalYearId(String);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FiscalYearIdFormatError;
 
 impl FiscalYearId {
-    pub fn new(year: i32) -> Self {
-        Self(year)
+    pub fn new(value: impl Into<String>) -> Result<Self, FiscalYearIdFormatError> {
+        let value = value.into();
+        if !is_canonical_uuid(&value) {
+            return Err(FiscalYearIdFormatError);
+        }
+        Ok(Self(value))
     }
 
-    pub fn of(date: NaiveDate) -> Self {
-        Self(date.year())
-    }
-
-    pub fn year(self) -> i32 {
-        self.0
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
@@ -352,11 +353,10 @@ mod tests {
     }
 
     #[test]
-    fn identifies_a_fiscal_year_by_the_calendar_year_of_its_dates() {
-        let new_years_eve = NaiveDate::from_ymd_opt(2025, 12, 31).unwrap();
-        let new_years_day = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
-        assert_eq!(FiscalYearId::of(new_years_eve), FiscalYearId::new(2025));
-        assert_eq!(FiscalYearId::of(new_years_day).year(), 2026);
+    fn accepts_only_a_canonical_lowercase_uuid_as_a_fiscal_year_id() {
+        let id = FiscalYearId::new("0192f5c4-8a3e-4b21-9c4d-5e6f7a8b9c0d").unwrap();
+        assert_eq!(id.as_str(), "0192f5c4-8a3e-4b21-9c4d-5e6f7a8b9c0d");
+        assert_eq!(FiscalYearId::new("2026"), Err(FiscalYearIdFormatError));
     }
 
     #[test]

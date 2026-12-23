@@ -13,8 +13,12 @@ A user who may read and write a **Tenant**'s books. Every Member of a Tenant has
 _Avoid_: Owner, admin, editor, collaborator
 
 **Fiscal Year**:
-The period a **Tenant** closes its books over. Its opening balances are always derived from every earlier Fiscal Year, so correcting an earlier year changes them.
+The **Period** a **Tenant** closes its books over. A **Transaction** belongs to the Fiscal Year whose Period contains its date. Its opening balances are always derived from every earlier Fiscal Year, so correcting an earlier year changes them.
 _Avoid_: Accounting period, term
+
+**Period**:
+The days a **Fiscal Year** covers (期間): whole calendar months, from the first day of one month to the last day of a month at most twelve months later. A Period never changes, and the Periods of a **Tenant**'s Fiscal Years never overlap.
+_Avoid_: Term, span, date range
 
 **Closing**:
 Marking a **Fiscal Year** so its **Transactions** can no longer change. Any **Member** may reopen a closed Fiscal Year, and every closing and reopening is recorded.

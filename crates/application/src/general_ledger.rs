@@ -1,4 +1,3 @@
-use chrono::NaiveDate;
 use domain::balances::{self, LedgerEntry};
 use domain::ids::{AccountTitleId, FiscalYearId, TenantId};
 use domain::money::Balance;
@@ -18,9 +17,9 @@ pub struct GeneralLedger {
     pub names: Names,
 }
 
-/// The general ledger of one account title over `year`: its opening balance,
-/// derived from every earlier year, and an entry for each live transaction
-/// of the year booked to it.
+/// The general ledger of one account title over fiscal year `year`: its
+/// opening balance, derived from every earlier year, and an entry for each
+/// live transaction of the year's period booked to it.
 pub async fn get_general_ledger<L: Ledger>(
     ledger: &L,
     principal: &Principal,
@@ -31,7 +30,7 @@ pub async fn get_general_ledger<L: Ledger>(
     use GetBalancesError as E;
     let access = principal.require_member(tenant_id).map_err(E::NotAMember)?;
     let books = ledger.open(&access).await.map_err(E::Storage)?;
-    let (rows, own) = chart_rows(&books, year).await?;
+    let (rows, own, period) = chart_rows(&books, &year).await?;
     let opening = rows
         .iter()
         .find(|(account_title, _)| account_title.id() == account_title_id)
@@ -42,26 +41,21 @@ pub async fn get_general_ledger<L: Ledger>(
             })
         })?;
     let mut transactions = Vec::new();
-    // A year beyond the dates chrono represents holds no transactions.
-    let first = NaiveDate::from_ymd_opt(year.year(), 1, 1);
-    let last = NaiveDate::from_ymd_opt(year.year(), 12, 31);
-    if let (Some(from), Some(to)) = (first, last) {
-        let mut query = TransactionQuery {
-            from: Some(from),
-            to: Some(to),
-            account_title_id: Some(account_title_id.clone()),
-            partner_id: None,
-            tag_id: None,
-            after: None,
-            limit: Limit::MAX,
-        };
-        loop {
-            let page = books.live_transactions(&query).await.map_err(E::Storage)?;
-            transactions.extend(page.transactions);
-            query.after = page.next;
-            if query.after.is_none() {
-                break;
-            }
+    let mut query = TransactionQuery {
+        from: Some(period.first_day()),
+        to: Some(period.last_day()),
+        account_title_id: Some(account_title_id.clone()),
+        partner_id: None,
+        tag_id: None,
+        after: None,
+        limit: Limit::MAX,
+    };
+    loop {
+        let page = books.live_transactions(&query).await.map_err(E::Storage)?;
+        transactions.extend(page.transactions);
+        query.after = page.next;
+        if query.after.is_none() {
+            break;
         }
     }
     let entries = balances::general_ledger(&account_title_id, opening, &transactions);
@@ -79,7 +73,7 @@ mod tests {
     use super::*;
     use crate::change_fiscal_year::FiscalYearNotFoundError;
     use crate::fakes::InMemoryLedger;
-    use crate::fixtures::{TENANT_A, TENANT_B, member_of, tenant};
+    use crate::fixtures::{TENANT_A, TENANT_B, member_of, tenant, year_id};
     use crate::principal::NotAMemberError;
     use crate::record_transaction::tests::{
         alice, day, id_of, ledger, record_as, supplies, transaction_id,
@@ -91,7 +85,7 @@ mod tests {
         year: i32,
         account_title_id: AccountTitleId,
     ) -> Result<GeneralLedger, GetBalancesError> {
-        let year = FiscalYearId::new(year);
+        let year = year_id(year);
         get_general_ledger(ledger, &alice(), &tenant(TENANT_A), year, account_title_id).await
     }
 
@@ -187,7 +181,7 @@ mod tests {
             &empty,
             &member_of(&[TENANT_B]),
             &tenant(TENANT_A),
-            FiscalYearId::new(2026),
+            year_id(2026),
             id_of("現金"),
         )
         .await;
@@ -204,9 +198,7 @@ mod tests {
         assert_eq!(
             no_year,
             Err(GetBalancesError::FiscalYearNotFound(
-                FiscalYearNotFoundError {
-                    id: FiscalYearId::new(2024)
-                }
+                FiscalYearNotFoundError { id: year_id(2024) }
             ))
         );
         assert_eq!(

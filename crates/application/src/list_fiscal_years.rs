@@ -10,7 +10,7 @@ pub enum ListFiscalYearsError {
     Storage(StorageError),
 }
 
-/// Every fiscal year of a tenant, oldest first.
+/// Every fiscal year of a tenant, by period.
 pub async fn list_fiscal_years<L: Ledger>(
     ledger: &L,
     principal: &Principal,
@@ -27,25 +27,22 @@ pub async fn list_fiscal_years<L: Ledger>(
         .fiscal_years()
         .await
         .map_err(ListFiscalYearsError::Storage)?;
-    years.sort_by_key(FiscalYear::id);
+    years.sort_by_key(FiscalYear::period);
     Ok(years)
 }
 
 #[cfg(test)]
 mod tests {
-    use domain::fiscal_year::{ConsumptionTaxMethod, OpenFiscalYear};
-    use domain::ids::FiscalYearId;
-
     use super::*;
     use crate::fakes::InMemoryLedger;
-    use crate::fixtures::{TENANT_A, TENANT_B, member_of, tenant};
+    use crate::fixtures::{TENANT_A, TENANT_B, member_of, open_year, tenant};
 
     fn year(year: i32) -> FiscalYear {
-        OpenFiscalYear::new(FiscalYearId::new(year), ConsumptionTaxMethod::Exempt).into()
+        open_year(year).into()
     }
 
     #[tokio::test]
-    async fn lists_the_tenants_years_oldest_first() {
+    async fn lists_the_tenants_years_by_period() {
         let ledger = InMemoryLedger::default();
         for id in [2026, 2024, 2025] {
             ledger.put_fiscal_year(&tenant(TENANT_A), year(id));

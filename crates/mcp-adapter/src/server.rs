@@ -245,6 +245,18 @@ mod tests {
             record["inputSchema"]["required"],
             json!(["tenantId", "transactionId", "date", "lines"])
         );
+        let required = |name: &str| {
+            let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+            tool["inputSchema"]["required"].clone()
+        };
+        assert_eq!(
+            required("create_fiscal_year"),
+            json!(["tenantId", "firstDay", "lastDay", "consumptionTaxMethod"])
+        );
+        assert_eq!(
+            required("get_general_ledger"),
+            json!(["tenantId", "fiscalYearId", "accountTitleId"])
+        );
         let line = add["line"]["description"].as_str().unwrap();
         assert!(
             line.contains("asset takes depreciation, balanceSheet, ownerDrawings; liability"),

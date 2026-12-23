@@ -3,7 +3,7 @@ use application::create_fiscal_year::{self, CreateFiscalYearError};
 use application::list_fiscal_years::{self, ListFiscalYearsError};
 use application::ports::{Ledger, TenantDirectory};
 use chrono::{SecondsFormat, Utc};
-use domain::fiscal_year::{ConsumptionTaxMethod, FiscalYear};
+use domain::fiscal_year::{ConsumptionTaxMethod, FiscalYear, MAX_MONTHS, Period, PeriodError};
 use domain::ids::FiscalYearId;
 use http::request::Parts;
 use rmcp::{
@@ -16,18 +16,34 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::transactions::date;
 use super::{
-    LedgyServer, TenantParams, answer, conflict, not_a_member, one_of, principal, read_failure,
-    refused, tenant_id, write_failure,
+    LedgyServer, TenantParams, answer, conflict, new_id, not_a_member, one_of, principal,
+    read_failure, refused, tenant_id, write_failure,
 };
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct CreateFiscalYearParams {
+    /// The tenant (set of books) to create the year in.
+    tenant_id: String,
+    /// The first day of the year's period, YYYY-MM-DD: the 1st of a month.
+    first_day: String,
+    /// The last day of the year's period, YYYY-MM-DD: the last day of a month. The period spans
+    /// at most 12 months.
+    last_day: String,
+    /// How the business stands toward consumption tax for the year.
+    #[schemars(extend("enum" = ConsumptionTaxMethod::SPELLINGS))]
+    consumption_tax_method: String,
+}
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct FiscalYearParams {
     /// The tenant (set of books) the year belongs to.
     pub(super) tenant_id: String,
-    /// The calendar year. A sole proprietor's fiscal year runs from January to December.
-    pub(super) year: i32,
+    /// The fiscal year's ID, as create_fiscal_year or list_fiscal_years returned it.
+    pub(super) fiscal_year_id: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -35,8 +51,8 @@ pub(super) struct FiscalYearParams {
 struct ConsumptionTaxMethodParams {
     /// The tenant (set of books) the year belongs to.
     tenant_id: String,
-    /// The calendar year. A sole proprietor's fiscal year runs from January to December.
-    year: i32,
+    /// The fiscal year's ID, as create_fiscal_year or list_fiscal_years returned it.
+    fiscal_year_id: String,
     /// How the business stands toward consumption tax for the year.
     #[schemars(extend("enum" = ConsumptionTaxMethod::SPELLINGS))]
     consumption_tax_method: String,
@@ -45,30 +61,38 @@ struct ConsumptionTaxMethodParams {
 #[tool_router(router = fiscal_year_router, vis = "pub(super)")]
 impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServer<L, D> {
     #[tool(
-        description = "Create a fiscal year in a tenant's books, open and with the given consumption tax method."
+        description = "Create a fiscal year in a tenant's books, open and with the given consumption tax method. Its period runs from the first day of a month to the last day of a month, at most 12 months, and cannot overlap another fiscal year of the tenant or change later. The server issues its ID."
     )]
     async fn create_fiscal_year(
         &self,
         Extension(parts): Extension<Parts>,
-        Parameters(params): Parameters<ConsumptionTaxMethodParams>,
+        Parameters(params): Parameters<CreateFiscalYearParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let principal = principal(&parts)?;
         let tenant_id = tenant_id(params.tenant_id)?;
+        let (first_day, last_day) = (date(&params.first_day)?, date(&params.last_day)?);
         let method = consumption_tax_method(&params.consumption_tax_method)?;
+        let period = match Period::new(first_day, last_day) {
+            Ok(period) => period,
+            Err(error) => return refused(period_refusal(error)),
+        };
+        let id = FiscalYearId::new(new_id()).expect("a UUID v4 is canonical");
         let result = create_fiscal_year::create_fiscal_year(
             &*self.ledger,
             &principal,
             &tenant_id,
-            FiscalYearId::new(params.year),
+            id,
+            period,
             method,
         )
         .await;
         match result {
             Ok(year) => answer(fiscal_year(&year.into())),
             Err(CreateFiscalYearError::NotAMember(error)) => not_a_member(error),
-            Err(CreateFiscalYearError::Exists(error)) => refused(format!(
-                "{}年の会計年度はすでに作成されています。",
-                error.id.year()
+            Err(CreateFiscalYearError::Overlaps(error)) => refused(format!(
+                "期間 {}〜{} はほかの会計年度の期間と重なっています。",
+                error.period.first_day(),
+                error.period.last_day()
             )),
             Err(CreateFiscalYearError::Storage(error)) => {
                 write_failure("create_fiscal_year", error)
@@ -77,7 +101,7 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
     }
 
     #[tool(
-        description = "List every fiscal year of a tenant's books, oldest first, with its consumption tax method, whether it is closed, and every closing and reopening."
+        description = "List every fiscal year of a tenant's books by period, each with its ID, first and last day, consumption tax method, whether it is closed, and every closing and reopening."
     )]
     async fn list_fiscal_years(
         &self,
@@ -107,16 +131,20 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
     ) -> Result<CallToolResult, ErrorData> {
         let principal = principal(&parts)?;
         let tenant_id = tenant_id(params.tenant_id)?;
+        let id = fiscal_year_id(params.fiscal_year_id)?;
         let result = change_fiscal_year::close_fiscal_year(
             &*self.ledger,
             &principal,
             &tenant_id,
-            FiscalYearId::new(params.year),
+            id,
             Utc::now(),
         )
         .await;
         changed("close_fiscal_year", result, |error| {
-            format!("{}年の会計年度はすでに締められています。", error.id.year())
+            format!(
+                "会計年度「{}」はすでに締められています。",
+                error.id.as_str()
+            )
         })
     }
 
@@ -130,16 +158,17 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
     ) -> Result<CallToolResult, ErrorData> {
         let principal = principal(&parts)?;
         let tenant_id = tenant_id(params.tenant_id)?;
+        let id = fiscal_year_id(params.fiscal_year_id)?;
         let result = change_fiscal_year::reopen_fiscal_year(
             &*self.ledger,
             &principal,
             &tenant_id,
-            FiscalYearId::new(params.year),
+            id,
             Utc::now(),
         )
         .await;
         changed("reopen_fiscal_year", result, |error| {
-            format!("{}年の会計年度は締められていません。", error.id.year())
+            format!("会計年度「{}」は締められていません。", error.id.as_str())
         })
     }
 
@@ -151,21 +180,50 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
     ) -> Result<CallToolResult, ErrorData> {
         let principal = principal(&parts)?;
         let tenant_id = tenant_id(params.tenant_id)?;
+        let id = fiscal_year_id(params.fiscal_year_id)?;
         let method = consumption_tax_method(&params.consumption_tax_method)?;
         let result = change_fiscal_year::set_consumption_tax_method(
             &*self.ledger,
             &principal,
             &tenant_id,
-            FiscalYearId::new(params.year),
+            id,
             method,
         )
         .await;
         changed("set_consumption_tax_method", result, |error| {
             format!(
-                "{}年の会計年度は締められているため、消費税の課税方式を変更できません。",
-                error.id.year()
+                "会計年度「{}」は締められているため、消費税の課税方式を変更できません。",
+                error.id.as_str()
             )
         })
+    }
+}
+
+pub(super) fn fiscal_year_id(id: String) -> Result<FiscalYearId, ErrorData> {
+    FiscalYearId::new(id.as_str()).map_err(|_| {
+        ErrorData::invalid_params(
+            format!("会計年度ID「{id}」は小文字のUUID（例: 0192f5c4-8a3e-7b21-9c4d-5e6f7a8b9c0d）で指定してください。"),
+            None,
+        )
+    })
+}
+
+pub(super) fn not_found(id: &FiscalYearId) -> String {
+    format!("会計年度「{}」はありません。", id.as_str())
+}
+
+fn period_refusal(error: PeriodError) -> String {
+    match error {
+        PeriodError::FirstDayMidMonth { first_day } => {
+            format!("期間の初日（{first_day}）は月の1日にしてください。")
+        }
+        PeriodError::LastDayMidMonth { last_day } => {
+            format!("期間の末日（{last_day}）は月の末日にしてください。")
+        }
+        PeriodError::EndsBeforeStart => "期間の末日は初日より後の日にしてください。".to_owned(),
+        PeriodError::TooLong { months } => {
+            format!("期間は{MAX_MONTHS}か月以内にしてください（{months}か月あります）。")
+        }
     }
 }
 
@@ -190,9 +248,7 @@ fn changed<E>(
     match result {
         Ok(year) => answer(fiscal_year(&year)),
         Err(ChangeFiscalYearError::NotAMember(error)) => not_a_member(error),
-        Err(ChangeFiscalYearError::NotFound(error)) => {
-            refused(format!("{}年の会計年度はありません。", error.id.year()))
-        }
+        Err(ChangeFiscalYearError::NotFound(error)) => refused(not_found(&error.id)),
         Err(ChangeFiscalYearError::Refused(error)) => refused(refusal(error)),
         Err(ChangeFiscalYearError::Conflict(_)) => conflict(),
         Err(ChangeFiscalYearError::Storage(error)) => write_failure(tool, error),
@@ -212,7 +268,9 @@ fn fiscal_year(year: &FiscalYear) -> Value {
         })
         .collect();
     json!({
-        "fiscalYear": year.id().year(),
+        "id": year.id().as_str(),
+        "firstDay": year.period().first_day().to_string(),
+        "lastDay": year.period().last_day().to_string(),
         "consumptionTaxMethod": year.consumption_tax_method().spelling(),
         "closed": matches!(year, FiscalYear::Closed(_)),
         "closingRecords": records,
@@ -231,31 +289,48 @@ mod tests {
 
     use super::*;
 
-    fn create(tenant_id: &str, consumption_tax_method: &str) -> Value {
+    fn create_over(tenant_id: &str, first_day: &str, last_day: &str, method: &str) -> Value {
         json!({
             "tenantId": tenant_id,
-            "year": 2026,
-            "consumptionTaxMethod": consumption_tax_method,
+            "firstDay": first_day,
+            "lastDay": last_day,
+            "consumptionTaxMethod": method,
         })
     }
 
-    fn year_2026() -> Value {
-        json!({ "tenantId": TENANT_A, "year": 2026 })
+    /// The arguments that create fiscal year 2026, January to December.
+    fn create(tenant_id: &str, method: &str) -> Value {
+        create_over(tenant_id, "2026-01-01", "2026-12-31", method)
+    }
+
+    /// Creates fiscal year 2026 in tenant `TENANT_A` and returns its ID.
+    async fn created(ledger: &InMemoryLedger) -> String {
+        let response = call(ledger, "create_fiscal_year", create(TENANT_A, "exempt")).await;
+        answer(&response)["id"].as_str().unwrap().to_owned()
+    }
+
+    fn year(id: &str) -> Value {
+        json!({ "tenantId": TENANT_A, "fiscalYearId": id })
     }
 
     #[tokio::test]
-    async fn creates_an_open_year_and_returns_it() {
+    async fn creates_an_open_year_under_a_new_id_and_returns_it() {
         let response = call(
             &InMemoryLedger::default(),
             "create_fiscal_year",
-            create(TENANT_A, "twoTenthsSpecial"),
+            create_over(TENANT_A, "2025-04-01", "2026-03-31", "twoTenthsSpecial"),
         )
         .await;
 
+        let created = answer(&response);
+        let id = created["id"].as_str().unwrap();
+        assert!(FiscalYearId::new(id).is_ok(), "{id}");
         assert_eq!(
-            answer(&response),
+            created,
             json!({
-                "fiscalYear": 2026,
+                "id": id,
+                "firstDay": "2025-04-01",
+                "lastDay": "2026-03-31",
                 "consumptionTaxMethod": "twoTenthsSpecial",
                 "closed": false,
                 "closingRecords": [],
@@ -279,15 +354,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refuses_a_year_that_already_exists() {
+    async fn refuses_a_period_that_overlaps_another_year() {
         let ledger = InMemoryLedger::default();
-        call(&ledger, "create_fiscal_year", create(TENANT_A, "exempt")).await;
+        created(&ledger).await;
 
-        let response = call(&ledger, "create_fiscal_year", create(TENANT_A, "general")).await;
+        let response = call(
+            &ledger,
+            "create_fiscal_year",
+            create_over(TENANT_A, "2026-12-01", "2027-11-30", "general"),
+        )
+        .await;
 
         assert_eq!(
             refusal(&response),
-            "2026年の会計年度はすでに作成されています。"
+            "期間 2026-12-01〜2027-11-30 はほかの会計年度の期間と重なっています。"
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_a_period_of_part_months_backwards_or_over_twelve_months() {
+        let ledger = InMemoryLedger::default();
+        let refused = async |first_day, last_day| {
+            let arguments = create_over(TENANT_A, first_day, last_day, "exempt");
+            let response = call(&ledger, "create_fiscal_year", arguments).await;
+            refusal(&response).to_owned()
+        };
+
+        assert_eq!(
+            refused("2026-01-02", "2026-12-31").await,
+            "期間の初日（2026-01-02）は月の1日にしてください。"
+        );
+        assert_eq!(
+            refused("2026-01-01", "2026-12-30").await,
+            "期間の末日（2026-12-30）は月の末日にしてください。"
+        );
+        assert_eq!(
+            refused("2026-12-01", "2026-11-30").await,
+            "期間の末日は初日より後の日にしてください。"
+        );
+        assert_eq!(
+            refused("2026-01-01", "2027-01-31").await,
+            "期間は12か月以内にしてください（13か月あります）。"
         );
     }
 
@@ -322,10 +429,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refuses_a_tenant_id_that_is_not_a_uuid_and_an_unknown_consumption_tax_method() {
+    async fn refuses_malformed_ids_dates_and_an_unknown_consumption_tax_method() {
         let ledger = InMemoryLedger::default();
         let malformed = call(&ledger, "create_fiscal_year", create("t-1", "general")).await;
         let unknown = call(&ledger, "create_fiscal_year", create(TENANT_A, "exempted")).await;
+        let slashed = call(
+            &ledger,
+            "create_fiscal_year",
+            create_over(TENANT_A, "2026/01/01", "2026-12-31", "general"),
+        )
+        .await;
+        let numbered = call(&ledger, "close_fiscal_year", year("2026")).await;
 
         assert_eq!(
             error(&malformed),
@@ -341,14 +455,36 @@ mod tests {
                 "消費税の課税方式に「exempted」は指定できません。exempt、general、simplified、twoTenthsSpecial のいずれかを指定してください。"
             )
         );
+        assert_eq!(
+            error(&slashed),
+            (
+                INVALID_PARAMS,
+                "日付「2026/01/01」は YYYY-MM-DD の形式で指定してください。"
+            )
+        );
+        assert_eq!(
+            error(&numbered),
+            (
+                INVALID_PARAMS,
+                "会計年度ID「2026」は小文字のUUID（例: 0192f5c4-8a3e-7b21-9c4d-5e6f7a8b9c0d）で指定してください。"
+            )
+        );
     }
 
     #[tokio::test]
-    async fn closes_a_year_and_lists_it_with_the_closing() {
+    async fn closes_a_year_and_lists_every_year_by_period() {
         let ledger = InMemoryLedger::default();
-        call(&ledger, "create_fiscal_year", create(TENANT_A, "exempt")).await;
+        let later = created(&ledger).await;
+        let earlier = answer(
+            &call(
+                &ledger,
+                "create_fiscal_year",
+                create_over(TENANT_A, "2025-01-01", "2025-12-31", "general"),
+            )
+            .await,
+        );
 
-        let closed = answer(&call(&ledger, "close_fiscal_year", year_2026()).await);
+        let closed = answer(&call(&ledger, "close_fiscal_year", year(&later)).await);
         let listed = answer(
             &call(
                 &ledger,
@@ -363,30 +499,27 @@ mod tests {
         assert_eq!(
             closed,
             json!({
-                "fiscalYear": 2026,
+                "id": later,
+                "firstDay": "2026-01-01",
+                "lastDay": "2026-12-31",
                 "consumptionTaxMethod": "exempt",
                 "closed": true,
                 "closingRecords": [{ "action": "close", "by": "u-1", "at": at }],
             })
         );
-        assert_eq!(listed, json!({ "fiscalYears": [closed] }));
+        assert_eq!(listed, json!({ "fiscalYears": [earlier, closed] }));
     }
 
     #[tokio::test]
     async fn reopens_a_closed_year_and_sets_the_method_of_an_open_one() {
         let ledger = InMemoryLedger::default();
-        call(&ledger, "create_fiscal_year", create(TENANT_A, "exempt")).await;
-        call(&ledger, "close_fiscal_year", year_2026()).await;
+        let id = created(&ledger).await;
+        call(&ledger, "close_fiscal_year", year(&id)).await;
 
-        let reopened = answer(&call(&ledger, "reopen_fiscal_year", year_2026()).await);
-        let set = answer(
-            &call(
-                &ledger,
-                "set_consumption_tax_method",
-                create(TENANT_A, "simplified"),
-            )
-            .await,
-        );
+        let reopened = answer(&call(&ledger, "reopen_fiscal_year", year(&id)).await);
+        let mut method = year(&id);
+        method["consumptionTaxMethod"] = json!("simplified");
+        let set = answer(&call(&ledger, "set_consumption_tax_method", method).await);
 
         assert_eq!(reopened["closed"], json!(false));
         assert_eq!(reopened["closingRecords"][1]["action"], json!("reopen"));
@@ -396,36 +529,32 @@ mod tests {
     #[tokio::test]
     async fn refuses_an_unknown_year_and_a_change_its_state_forbids() {
         let ledger = InMemoryLedger::default();
-        call(&ledger, "create_fiscal_year", create(TENANT_A, "exempt")).await;
+        let id = created(&ledger).await;
+        let missing = "0192f5c4-8a3e-4b21-9c4d-5e6f7a8b9c0d";
 
-        let unknown = call(
-            &ledger,
-            "close_fiscal_year",
-            json!({ "tenantId": TENANT_A, "year": 2025 }),
-        )
-        .await;
-        let reopen_open = call(&ledger, "reopen_fiscal_year", year_2026()).await;
-        call(&ledger, "close_fiscal_year", year_2026()).await;
-        let close_closed = call(&ledger, "close_fiscal_year", year_2026()).await;
-        let set_closed = call(
-            &ledger,
-            "set_consumption_tax_method",
-            create(TENANT_A, "general"),
-        )
-        .await;
+        let unknown = call(&ledger, "close_fiscal_year", year(missing)).await;
+        let reopen_open = call(&ledger, "reopen_fiscal_year", year(&id)).await;
+        call(&ledger, "close_fiscal_year", year(&id)).await;
+        let close_closed = call(&ledger, "close_fiscal_year", year(&id)).await;
+        let mut method = year(&id);
+        method["consumptionTaxMethod"] = json!("general");
+        let set_closed = call(&ledger, "set_consumption_tax_method", method).await;
 
-        assert_eq!(refusal(&unknown), "2025年の会計年度はありません。");
+        assert_eq!(
+            refusal(&unknown),
+            format!("会計年度「{missing}」はありません。")
+        );
         assert_eq!(
             refusal(&reopen_open),
-            "2026年の会計年度は締められていません。"
+            format!("会計年度「{id}」は締められていません。")
         );
         assert_eq!(
             refusal(&close_closed),
-            "2026年の会計年度はすでに締められています。"
+            format!("会計年度「{id}」はすでに締められています。")
         );
         assert_eq!(
             refusal(&set_closed),
-            "2026年の会計年度は締められているため、消費税の課税方式を変更できません。"
+            format!("会計年度「{id}」は締められているため、消費税の課税方式を変更できません。")
         );
     }
 }

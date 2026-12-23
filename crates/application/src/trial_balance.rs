@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use domain::account_title::AccountTitle;
 use domain::balances::{self, AccountTitleActivity, TrialBalanceRow};
+use domain::fiscal_year::Period;
 use domain::ids::{AccountTitleId, FiscalYearId, TenantId};
 use domain::money::Balance;
 use domain::monthly_summary::{MonthlySummary, SideTotals};
@@ -45,7 +46,7 @@ pub async fn get_trial_balance<L: Ledger>(
         .open(&access)
         .await
         .map_err(GetBalancesError::Storage)?;
-    let (mut rows, _) = chart_rows(&books, year).await?;
+    let (mut rows, _, _) = chart_rows(&books, &year).await?;
     rows.retain(|(_, row)| {
         row.opening != Balance::ZERO
             || row.debit != 0
@@ -56,19 +57,20 @@ pub async fn get_trial_balance<L: Ledger>(
     Ok(TrialBalance { rows, totals })
 }
 
-/// The trial balance rows of `year` over the tenant's whole chart, each
-/// beside its account title, and the tenant's own items. A year the tenant
-/// does not have is refused.
+/// The trial balance rows of fiscal year `year` over the tenant's whole chart,
+/// each beside its account title, the tenant's own items, and the year's
+/// period. A year the tenant does not have is refused.
 pub(crate) async fn chart_rows<B: Books>(
     books: &B,
-    year: FiscalYearId,
-) -> Result<(Vec<(AccountTitle, TrialBalanceRow)>, OwnItems), GetBalancesError> {
+    year: &FiscalYearId,
+) -> Result<(Vec<(AccountTitle, TrialBalanceRow)>, OwnItems, Period), GetBalancesError> {
     use GetBalancesError as E;
-    books
+    let period = books
         .fiscal_year(year)
         .await
         .map_err(E::Storage)?
-        .ok_or(E::FiscalYearNotFound(FiscalYearNotFoundError { id: year }))?;
+        .ok_or_else(|| E::FiscalYearNotFound(FiscalYearNotFoundError { id: year.clone() }))?
+        .period();
     let own = books.own_items().await.map_err(E::Storage)?;
     let summaries = books.monthly_summaries().await.map_err(E::Storage)?;
     let mut own_titles: Vec<_> = own
@@ -81,12 +83,12 @@ pub(crate) async fn chart_rows<B: Books>(
         .into_iter()
         .chain(own_titles)
         .collect();
-    let rows = trial_balance(year, chart.clone(), &summaries).map_err(|error| {
+    let rows = trial_balance(period, chart.clone(), &summaries).map_err(|error| {
         E::Storage(StorageError {
             message: format!("the monthly summaries do not fit the chart: {error:?}"),
         })
     })?;
-    Ok((chart.into_iter().zip(rows).collect(), own))
+    Ok((chart.into_iter().zip(rows).collect(), own, period))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,11 +100,11 @@ pub enum BalanceError {
     NoCapitalAccountTitle,
 }
 
-/// The trial balance of `year` over the chart `account_titles`, in that
-/// order, from the tenant's monthly summaries. 元入金 is the first equity
-/// account title in the chart.
+/// The trial balance of the year over `period` over the chart
+/// `account_titles`, in that order, from the tenant's monthly summaries. 元入金
+/// is the first equity account title in the chart.
 pub fn trial_balance(
-    year: FiscalYearId,
+    period: Period,
     account_titles: Vec<AccountTitle>,
     summaries: &[MonthlySummary],
 ) -> Result<Vec<TrialBalanceRow>, BalanceError> {
@@ -131,17 +133,19 @@ pub fn trial_balance(
             _ => None,
         })
         .ok_or(BalanceError::NoCapitalAccountTitle)?;
-    Ok(balances::trial_balance(year, &capital, &activities))
+    Ok(balances::trial_balance(period, &capital, &activities))
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use domain::fiscal_year::{ConsumptionTaxMethod, OpenFiscalYear};
     use domain::monthly_summary::Month;
 
     use super::*;
     use crate::fakes::InMemoryLedger;
-    use crate::fixtures::{TENANT_A, TENANT_B, account_title, chart, member_of, tenant};
+    use crate::fixtures::{
+        TENANT_A, TENANT_B, account_title, calendar_year, chart, member_of, open_year, tenant,
+        year_id,
+    };
     use crate::record_transaction::tests::{
         alice, day, id_of, input, journal, ledger, record_as, supplies, transaction_id,
     };
@@ -151,8 +155,7 @@ pub(crate) mod tests {
     /// in 2026.
     pub(crate) async fn two_years() -> InMemoryLedger {
         let ledger = ledger();
-        let year = OpenFiscalYear::new(FiscalYearId::new(2025), ConsumptionTaxMethod::Exempt);
-        ledger.put_fiscal_year(&tenant(TENANT_A), year.into());
+        ledger.put_fiscal_year(&tenant(TENANT_A), open_year(2025).into());
         let sale =
             |date, amount| input(date, vec![journal(id_of("現金"), id_of("売上高"), amount)]);
         for (n, content) in [
@@ -173,10 +176,9 @@ pub(crate) mod tests {
         ledger: &InMemoryLedger,
         year: i32,
     ) -> (Vec<(String, i64, i64, i64, i64)>, SideTotals) {
-        let trial_balance =
-            get_trial_balance(ledger, &alice(), &tenant(TENANT_A), FiscalYearId::new(year))
-                .await
-                .unwrap();
+        let trial_balance = get_trial_balance(ledger, &alice(), &tenant(TENANT_A), year_id(year))
+            .await
+            .unwrap();
         let rows = trial_balance
             .rows
             .iter()
@@ -243,9 +245,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn refuses_a_non_member_before_opening_the_ledger_and_a_year_the_tenant_lacks() {
         let (empty, ledger) = (InMemoryLedger::default(), two_years().await);
-        let (t1, year) = (tenant(TENANT_A), FiscalYearId::new(2024));
+        let (t1, year) = (tenant(TENANT_A), year_id(2024));
 
-        let outsider = get_trial_balance(&empty, &member_of(&[TENANT_B]), &t1, year).await;
+        let outsider = get_trial_balance(&empty, &member_of(&[TENANT_B]), &t1, year.clone()).await;
         let missing = get_trial_balance(&ledger, &alice(), &t1, year).await;
 
         assert_eq!(
@@ -258,9 +260,7 @@ pub(crate) mod tests {
         assert_eq!(
             missing,
             Err(GetBalancesError::FiscalYearNotFound(
-                FiscalYearNotFoundError {
-                    id: FiscalYearId::new(2024)
-                }
+                FiscalYearNotFoundError { id: year_id(2024) }
             ))
         );
     }
@@ -286,7 +286,7 @@ pub(crate) mod tests {
             summary("2026-01", &[("消耗品費", 300, 0), ("現金", 0, 300)]),
             summary("2026-01", &[("消耗品費", 200, 0), ("現金", 0, 200)]),
         ];
-        let rows = trial_balance(FiscalYearId::new(2026), chart(), &summaries).unwrap();
+        let rows = trial_balance(calendar_year(2026), chart(), &summaries).unwrap();
         let row = |name| {
             rows.iter()
                 .find(|row| row.account_title_id == id(name))
@@ -320,7 +320,7 @@ pub(crate) mod tests {
             },
         );
         assert_eq!(
-            trial_balance(FiscalYearId::new(2025), chart(), &[summary]),
+            trial_balance(calendar_year(2025), chart(), &[summary]),
             Err(BalanceError::UnknownAccountTitle { id: unknown })
         );
     }
@@ -330,7 +330,7 @@ pub(crate) mod tests {
         let chart = vec![account_title("現金"), account_title("売上高")];
         let summaries = [summary("2025-01", &[("現金", 100, 0), ("売上高", 0, 100)])];
         assert_eq!(
-            trial_balance(FiscalYearId::new(2026), chart, &summaries),
+            trial_balance(calendar_year(2026), chart, &summaries),
             Err(BalanceError::NoCapitalAccountTitle)
         );
     }
