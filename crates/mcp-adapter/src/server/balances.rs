@@ -1,7 +1,10 @@
+use application::blue_return;
 use application::general_ledger::{self, GeneralLedger};
 use application::monthly_trends::{self, MonthlyTrends};
 use application::ports::{Ledger, TenantDirectory};
 use application::trial_balance::{self, GetBalancesError, TrialBalance};
+use domain::account_title::{AccountTitle, ExpenseLine, RevenueLine};
+use domain::blue_return::{BlueReturn, Columns, ExpenseItem};
 use http::request::Parts;
 use rmcp::{
     ErrorData,
@@ -62,6 +65,23 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
         {
             Ok(trends) => answer(monthly_trends_value(&trends)),
             Err(error) => refusal("get_monthly_trends", error),
+        }
+    }
+
+    #[tool(
+        description = "Get the 青色申告決算書 (一般用) of a fiscal year: its 損益計算書 (incomeStatement) and 貸借対照表 (balanceSheet), each line the sum of the balances of the account titles reported on it, in yen as the form prints it: an asset or expense as debits minus credits, a revenue, liability, or 元入金 as credits minus debits. incomeStatement holds revenues, the parts of 売上(収入)金額 (雑収入を含む), whose sum is salesTotal; purchases, 仕入金額, the whole of 売上原価 since Ledgy records no 期首・期末商品棚卸高; grossProfit, 差引金額 after 売上原価; expenses, the 経費 lines from 租税公課 to 雑費 in form order, with a line named after each その他 account title that has an amount; expensesTotal, 経費の計; netProfit, 差引金額 after 経費; familyEmployeeSalaries, 専従者給与; and income, 青色申告特別控除前の所得金額. Ledgy records no 引当金 or 準備金 and computes neither 青色申告特別控除 nor tax. balanceSheet gives each line an opening (期首) and closing (期末) column: assets, each asset account title with a balance at either end; ownerDrawings, 事業主貸; assetsTotal; liabilities, each liability account title with a balance at either end; ownerContributions, 事業主借; capital, 元入金; income, 青色申告特別控除前の所得金額; and liabilitiesAndCapitalTotal. Opening balances are derived from every earlier fiscal year as the trial balance derives them."
+    )]
+    async fn get_blue_return(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(params): Parameters<FiscalYearParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let principal = principal(&parts)?;
+        let tenant_id = tenant_id(params.tenant_id)?;
+        let year = fiscal_year_id(params.fiscal_year_id)?;
+        match blue_return::get_blue_return(&*self.ledger, &principal, &tenant_id, year).await {
+            Ok(blue_return) => answer(blue_return_value(&blue_return)),
+            Err(error) => refusal("get_blue_return", error),
         }
     }
 
@@ -148,6 +168,106 @@ fn monthly_trends_value(trends: &MonthlyTrends) -> Value {
         })
         .collect();
     json!({ "months": months })
+}
+
+fn blue_return_value(blue_return: &BlueReturn) -> Value {
+    let statement = &blue_return.income_statement;
+    let revenues: Vec<Value> = statement
+        .revenues
+        .iter()
+        .map(|(line, amount)| {
+            json!({ "line": line.spelling(), "name": revenue_line_name(*line), "amount": amount })
+        })
+        .collect();
+    let expenses: Vec<Value> = statement
+        .expenses
+        .iter()
+        .map(|(item, amount)| match item {
+            ExpenseItem::Line(line) => {
+                json!({ "line": line.spelling(), "name": expense_line_name(*line), "amount": amount })
+            }
+            ExpenseItem::Other(account_title) => json!({
+                "line": ExpenseLine::OtherExpenses.spelling(),
+                "accountTitleId": account_title.id().to_string(),
+                "name": account_title.name(),
+                "amount": amount,
+            }),
+        })
+        .collect();
+    let sheet = &blue_return.balance_sheet;
+    let columns =
+        |columns: Columns| json!({ "opening": columns.opening, "closing": columns.closing });
+    let rows = |rows: &[(AccountTitle, Columns)]| -> Vec<Value> {
+        rows.iter()
+            .map(|(account_title, columns)| {
+                json!({
+                    "accountTitleId": account_title.id().to_string(),
+                    "name": account_title.name(),
+                    "opening": columns.opening,
+                    "closing": columns.closing,
+                })
+            })
+            .collect()
+    };
+    json!({
+        "incomeStatement": {
+            "revenues": revenues,
+            "salesTotal": statement.sales_total(),
+            "purchases": statement.purchases,
+            "grossProfit": statement.gross_profit(),
+            "expenses": expenses,
+            "expensesTotal": statement.expenses_total(),
+            "netProfit": statement.net_profit(),
+            "familyEmployeeSalaries": statement.family_employee_salaries,
+            "income": statement.income(),
+        },
+        "balanceSheet": {
+            "assets": rows(&sheet.assets),
+            "ownerDrawings": columns(sheet.owner_drawings),
+            "assetsTotal": columns(sheet.assets_total()),
+            "liabilities": rows(&sheet.liabilities),
+            "ownerContributions": columns(sheet.owner_contributions),
+            "capital": columns(sheet.capital),
+            "income": columns(sheet.income),
+            "liabilitiesAndCapitalTotal": columns(sheet.liabilities_and_capital_total()),
+        },
+    })
+}
+
+/// The name the 青色申告決算書 prints for a revenue line.
+fn revenue_line_name(line: RevenueLine) -> &'static str {
+    match line {
+        RevenueLine::Sales => "売上",
+        RevenueLine::HouseholdConsumption => "家事消費",
+        RevenueLine::MiscIncome => "雑収入",
+    }
+}
+
+/// The name the 青色申告決算書 prints for an expense line.
+fn expense_line_name(line: ExpenseLine) -> &'static str {
+    match line {
+        ExpenseLine::Purchases => "仕入金額",
+        ExpenseLine::TaxesAndDues => "租税公課",
+        ExpenseLine::PackingAndFreight => "荷造運賃",
+        ExpenseLine::Utilities => "水道光熱費",
+        ExpenseLine::Travel => "旅費交通費",
+        ExpenseLine::Communication => "通信費",
+        ExpenseLine::Advertising => "広告宣伝費",
+        ExpenseLine::Entertainment => "接待交際費",
+        ExpenseLine::Insurance => "損害保険料",
+        ExpenseLine::Repairs => "修繕費",
+        ExpenseLine::Supplies => "消耗品費",
+        ExpenseLine::DepreciationExpense => "減価償却費",
+        ExpenseLine::Welfare => "福利厚生費",
+        ExpenseLine::Wages => "給料賃金",
+        ExpenseLine::Outsourcing => "外注工賃",
+        ExpenseLine::InterestAndDiscount => "利子割引料",
+        ExpenseLine::Rent => "地代家賃",
+        ExpenseLine::BadDebts => "貸倒金",
+        ExpenseLine::OtherExpenses => "その他",
+        ExpenseLine::MiscExpenses => "雑費",
+        ExpenseLine::FamilyEmployeeSalary => "専従者給与",
+    }
 }
 
 fn general_ledger_value(ledger: &GeneralLedger) -> Value {
@@ -289,6 +409,98 @@ mod tests {
         assert_eq!(
             months[11],
             month("2026-12", [0, 0, -1_100], [0, 0, 1_100], [0, 0, 0])
+        );
+    }
+
+    #[tokio::test]
+    async fn answers_the_blue_return_of_a_year_line_by_line() {
+        let ledger = ledger().await;
+        let fees = call(
+            &ledger,
+            "record_transaction",
+            json!({
+                "tenantId": TENANT_A,
+                "transactionId": "0192f5c4-8a3e-7b21-9c4d-5e6f7a8b9c0e",
+                "date": "2026-02-01",
+                "lines": [{
+                    "debit": { "accountTitleId": "expense_fees", "amount": 300 },
+                    "credit": { "accountTitleId": "asset_cash", "amount": 300 },
+                }],
+            }),
+        )
+        .await;
+        answer(&fees);
+
+        let response = call(
+            &ledger,
+            "get_blue_return",
+            json!({ "tenantId": TENANT_A, "fiscalYearId": YEAR_2026 }),
+        )
+        .await;
+
+        let line = |line: &str, name: &str, amount: i64| json!({ "line": line, "name": name, "amount": amount });
+        let mut expenses: Vec<Value> = [
+            ("taxesAndDues", "租税公課"),
+            ("packingAndFreight", "荷造運賃"),
+            ("utilities", "水道光熱費"),
+            ("travel", "旅費交通費"),
+            ("communication", "通信費"),
+            ("advertising", "広告宣伝費"),
+            ("entertainment", "接待交際費"),
+            ("insurance", "損害保険料"),
+            ("repairs", "修繕費"),
+            ("supplies", "消耗品費"),
+            ("depreciationExpense", "減価償却費"),
+            ("welfare", "福利厚生費"),
+            ("wages", "給料賃金"),
+            ("outsourcing", "外注工賃"),
+            ("interestAndDiscount", "利子割引料"),
+            ("rent", "地代家賃"),
+            ("badDebts", "貸倒金"),
+        ]
+        .into_iter()
+        .map(|(spelling, name)| line(spelling, name, if name == "消耗品費" { 1_100 } else { 0 }))
+        .collect();
+        expenses.push(json!({
+            "line": "otherExpenses",
+            "accountTitleId": "expense_fees",
+            "name": "支払手数料",
+            "amount": 300,
+        }));
+        expenses.push(line("miscExpenses", "雑費", 0));
+        let columns =
+            |opening: i64, closing: i64| json!({ "opening": opening, "closing": closing });
+        assert_eq!(
+            answer(&response),
+            json!({
+                "incomeStatement": {
+                    "revenues": [
+                        line("sales", "売上", 0),
+                        line("householdConsumption", "家事消費", 0),
+                        line("miscIncome", "雑収入", 0),
+                    ],
+                    "salesTotal": 0,
+                    "purchases": 0,
+                    "grossProfit": 0,
+                    "expenses": expenses,
+                    "expensesTotal": 1_400,
+                    "netProfit": -1_400,
+                    "familyEmployeeSalaries": 0,
+                    "income": -1_400,
+                },
+                "balanceSheet": {
+                    "assets": [
+                        { "accountTitleId": "asset_cash", "name": "現金", "opening": 0, "closing": -1_400 },
+                    ],
+                    "ownerDrawings": columns(0, 0),
+                    "assetsTotal": columns(0, -1_400),
+                    "liabilities": [],
+                    "ownerContributions": columns(0, 0),
+                    "capital": columns(0, 0),
+                    "income": columns(0, -1_400),
+                    "liabilitiesAndCapitalTotal": columns(0, -1_400),
+                },
+            })
         );
     }
 

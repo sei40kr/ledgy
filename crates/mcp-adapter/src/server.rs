@@ -202,6 +202,7 @@ mod tests {
                 "delete_supporting_document",
                 "delete_tag",
                 "delete_transaction",
+                "get_blue_return",
                 "get_general_ledger",
                 "get_monthly_trends",
                 "get_supporting_document_download_url",

@@ -35,7 +35,7 @@ pub fn account_title_id(name: &str) -> AccountTitleId {
     standard(name).id()
 }
 
-fn standard(name: &str) -> AccountTitle {
+pub fn standard(name: &str) -> AccountTitle {
     standard_account_titles()
         .into_iter()
         .find(|account_title| account_title.name() == name)

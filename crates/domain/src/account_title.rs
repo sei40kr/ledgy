@@ -65,7 +65,8 @@ spellings!(EquityLine {
     Capital => "capital",
 });
 
-/// The line of the 青色申告決算書 (一般用) a revenue is reported on.
+/// The line of the 青色申告決算書 (一般用) a revenue is reported on, declared
+/// in the order the form prints them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum RevenueLine {
     /// 売上(収入)金額
@@ -82,7 +83,8 @@ spellings!(RevenueLine {
     MiscIncome => "miscIncome",
 });
 
-/// The line of the 青色申告決算書 (一般用) an expense is reported on.
+/// The line of the 青色申告決算書 (一般用) an expense is reported on, declared
+/// in the order the form prints them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ExpenseLine {
     /// 売上原価 · 仕入金額
