@@ -1,6 +1,7 @@
 use domain::blue_return::{self, BlueReturn};
 use domain::ids::{FiscalYearId, TenantId};
 
+use crate::fixed_assets;
 use crate::ports::Ledger;
 use crate::principal::Principal;
 use crate::trial_balance::{GetBalancesError, chart_rows};
@@ -15,8 +16,11 @@ pub async fn get_blue_return<L: Ledger>(
     use GetBalancesError as E;
     let access = principal.require_member(tenant_id).map_err(E::NotAMember)?;
     let books = ledger.open(&access).await.map_err(E::Storage)?;
-    let (rows, _, _) = chart_rows(&books, &year).await?;
-    Ok(blue_return::blue_return(&rows))
+    let (rows, _, period) = chart_rows(&books, &year).await?;
+    let depreciation = fixed_assets::rows(&books, period)
+        .await
+        .map_err(E::Storage)?;
+    Ok(blue_return::blue_return(&rows, depreciation))
 }
 
 #[cfg(test)]
@@ -27,9 +31,10 @@ mod tests {
     use super::*;
     use crate::change_fiscal_year::FiscalYearNotFoundError;
     use crate::fakes::InMemoryLedger;
+    use crate::fixed_assets::tests::{machine, register};
     use crate::fixtures::{TENANT_A, TENANT_B, account_title, member_of, tenant, year_id};
     use crate::principal::NotAMemberError;
-    use crate::record_transaction::tests::alice;
+    use crate::record_transaction::tests::{alice, day};
     use crate::trial_balance::tests::two_years;
 
     async fn get(ledger: &InMemoryLedger, year: i32) -> BlueReturn {
@@ -62,6 +67,24 @@ mod tests {
         assert_eq!(sheet.income, columns(0, 5_000));
         assert_eq!(sheet.assets_total(), columns(7_000, 12_000));
         assert_eq!(sheet.liabilities_and_capital_total(), sheet.assets_total());
+    }
+
+    #[tokio::test]
+    async fn computes_the_depreciation_of_each_year_from_the_fixed_asset_register() {
+        let ledger = two_years().await;
+        register(&ledger, machine(1, day(2026, 10, 1)))
+            .await
+            .unwrap();
+
+        let before = get(&ledger, 2025).await;
+        let first = get(&ledger, 2026).await;
+
+        assert_eq!(before.depreciation, []);
+        let row = &first.depreciation[0];
+        assert_eq!(
+            (row.asset.id.clone(), row.amount),
+            (machine(1, day(2026, 10, 1)).id, 37_500)
+        );
     }
 
     #[tokio::test]

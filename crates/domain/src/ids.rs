@@ -209,6 +209,28 @@ impl FiscalYearId {
     }
 }
 
+/// A fixed asset. The server issues it as a UUID v4 when the asset is
+/// registered, spelled in canonical form, lowercase and hyphenated.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FixedAssetId(String);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FixedAssetIdFormatError;
+
+impl FixedAssetId {
+    pub fn new(value: impl Into<String>) -> Result<Self, FixedAssetIdFormatError> {
+        let value = value.into();
+        if !is_canonical_uuid(&value) {
+            return Err(FixedAssetIdFormatError);
+        }
+        Ok(Self(value))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// A revision's place in its transaction's history, counting from 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RevisionNumber(NonZeroU64);

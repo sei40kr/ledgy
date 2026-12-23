@@ -458,10 +458,14 @@ pub(super) fn write_refusal(
                 "取引「{}」は家事按分の振替のため、変更も削除もできません。事業割合を見直して apportion_household_share を実行し直してください。",
                 error.id.as_str()
             ),
+            TransactionOrigin::Depreciation => format!(
+                "取引「{}」は減価償却の仕訳のため、変更も削除もできません。固定資産台帳を見直して book_depreciation を実行し直してください。",
+                error.id.as_str()
+            ),
         },
         E::FiscalYearNotFound(error) => fiscal_years::not_found(&error.id),
         E::AmountOutOfRange(error) => format!(
-            "家事分の金額（{}円）が大きすぎるため、振替を記録できません。",
+            "自動で作る取引の金額（{}円）が大きすぎるため、記録できません。",
             error.value
         ),
         E::AccountTitleNotFound(error) => format!("勘定科目「{}」はありません。", error.id),

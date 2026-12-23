@@ -6,21 +6,20 @@ use chrono::{DateTime, Utc};
 use domain::account_title::{AccountTitle, Expense};
 use domain::fiscal_year::FiscalYearClosedError;
 use domain::household_apportionment::{
-    Apportionment, BusinessShare, BusinessShares, HouseholdTransferError, apportion,
-    household_transfer, household_transfer_id,
+    Apportionment, BusinessShare, BusinessShares, apportion, household_transfer,
+    household_transfer_id,
 };
-use domain::ids::{AccountTitleId, ExpenseAccountTitleId, FiscalYearId, TenantId, TransactionId};
+use domain::ids::{AccountTitleId, ExpenseAccountTitleId, FiscalYearId, TenantId};
 use domain::standard_account_titles::standard_account_titles;
-use domain::transaction::{LiveTransaction, Transaction, TransactionOrigin};
+use domain::transaction::{Transaction, TransactionOrigin};
 
 use crate::change_account_title::AccountTitleNotFoundError;
 use crate::change_fiscal_year::FiscalYearNotFoundError;
+use crate::generated_transaction::{converge, require_open, slot};
 use crate::names::Names;
 use crate::ports::{Books, ConflictError, Ledger, OwnItems, StorageError, UpdateError};
 use crate::principal::{NotAMemberError, Principal};
-use crate::record_transaction::{
-    TransactionIdTakenError, WriteTransactionError, change, commit, open,
-};
+use crate::record_transaction::{WriteTransactionError, open};
 
 /// A fiscal year's business shares, with the names of their account titles.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,16 +137,9 @@ pub async fn apportion_household_share<L: Ledger>(
 ) -> Result<HouseholdApportionment, WriteTransactionError> {
     use WriteTransactionError as E;
     let books = open(ledger, principal, tenant_id).await?;
-    let year = books
-        .fiscal_year(&year)
-        .await
-        .map_err(E::Storage)?
-        .ok_or(E::FiscalYearNotFound(FiscalYearNotFoundError { id: year }))?
-        .into_open()
-        .map_err(E::FiscalYearClosed)?;
-    // Read before the summaries: a write that moves the transfer after this
-    // read makes this run's write stale instead of wrong.
-    let transfer = transfer(&books, year.id()).await?;
+    let year = require_open(&books, year).await?;
+    let origin = TransactionOrigin::HouseholdApportionment;
+    let slot = slot(&books, origin, |n| household_transfer_id(year.id(), n)).await?;
     let own = books.own_items().await.map_err(E::Storage)?;
     let expenses = books
         .business_shares(year.id())
@@ -163,87 +155,16 @@ pub async fn apportion_household_share<L: Ledger>(
         })
         .collect::<Result<Vec<_>, E>>()?;
     let summaries = books.monthly_summaries().await.map_err(E::Storage)?;
-    let live = match &transfer {
-        Slot::Live(live) => Some(&live.current.content),
-        Slot::Free(_) => None,
-    };
-    let apportionments = apportion(year.period(), expenses, &summaries, live);
-    let content =
-        household_transfer(year.period(), &apportionments).map_err(|error| match error {
-            HouseholdTransferError::AmountOutOfRange(error) => E::AmountOutOfRange(error),
-            HouseholdTransferError::Invalid(error) => E::Invalid(error),
-        })?;
-    let (by, names) = (principal.user_id().clone(), Names::new(&own));
-    let write = match (transfer, content) {
-        (Slot::Live(live), Some(content)) if live.current.content == content => {
-            let transfer = Some(live.into());
-            return Ok(HouseholdApportionment {
-                apportionments,
-                transfer,
-                names,
-            });
-        }
-        (Slot::Live(live), Some(content)) => {
-            change(Some(&live), live.update(content, by, at).into(), vec![year])
-        }
-        (Slot::Live(live), None) => change(Some(&live), live.delete(by, at).into(), vec![year]),
-        (Slot::Free(id), Some(content)) => {
-            let created = LiveTransaction {
-                origin: TransactionOrigin::HouseholdApportionment,
-                ..LiveTransaction::create(id, content, by, at)
-            };
-            change(None, created.into(), vec![year])
-        }
-        (Slot::Free(_), None) => {
-            return Ok(HouseholdApportionment {
-                apportionments,
-                transfer: None,
-                names,
-            });
-        }
-    };
-    let written = commit(&books, write, names)
-        .await
-        .map_err(|error| match error {
-            // Another run wrote the transfer after this one read it.
-            E::IdTaken(_) | E::StaleRevision(_) | E::Deleted(_) => E::Conflict(ConflictError),
-            error => error,
-        })?;
+    let apportionments = apportion(year.period(), expenses, &summaries, slot.content());
+    let content = household_transfer(year.period(), &apportionments);
+    let by = (principal.user_id().clone(), at);
+    let (transfer, names) =
+        converge(&books, slot, origin, content, year, by, Names::new(&own)).await?;
     Ok(HouseholdApportionment {
         apportionments,
-        transfer: Some(written.transaction),
-        names: written.names,
+        transfer,
+        names,
     })
-}
-
-/// Where a fiscal year's transfer stands: live, or not yet created under the
-/// ID the next one takes.
-enum Slot {
-    Live(LiveTransaction),
-    Free(TransactionId),
-}
-
-/// The live transfer of `year`, else the ID of the first generation that has
-/// no transfer: a deleted one stays deleted, so the next takes a new ID.
-async fn transfer<B: Books>(books: &B, year: &FiscalYearId) -> Result<Slot, WriteTransactionError> {
-    let mut generation = 0;
-    loop {
-        let id = household_transfer_id(year, generation);
-        match books
-            .transaction(&id)
-            .await
-            .map_err(WriteTransactionError::Storage)?
-        {
-            None => return Ok(Slot::Free(id)),
-            Some(stored) if stored.origin() != TransactionOrigin::HouseholdApportionment => {
-                return Err(WriteTransactionError::IdTaken(TransactionIdTakenError {
-                    id,
-                }));
-            }
-            Some(Transaction::Live(live)) => return Ok(Slot::Live(live)),
-            Some(Transaction::Deleted(_)) => generation += 1,
-        }
-    }
 }
 
 /// Expense account title `id`, standard or the tenant's own, a deleted one
@@ -265,17 +186,17 @@ fn expense(own: &OwnItems, id: &ExpenseAccountTitleId, deleted: bool) -> Option<
 
 #[cfg(test)]
 mod tests {
-    use domain::ids::{AccountTitleIdSuffix, RevisionNumber, UserId};
+    use domain::ids::{AccountTitleIdSuffix, RevisionNumber, TransactionId, UserId};
     use domain::monthly_summary::{Month, SideTotals};
 
     use super::*;
     use crate::change_transaction::{delete_transaction, update_transaction};
     use crate::fakes::InMemoryLedger;
     use crate::fixtures::{TENANT_A, TENANT_B, open_year, tenant, year_id};
-    use crate::record_transaction::TransactionNotManualError;
     use crate::record_transaction::tests::{
         alice, at, day, id_of, input, journal, ledger, record_as, stored, supplies, transaction_id,
     };
+    use crate::record_transaction::{TransactionIdTakenError, TransactionNotManualError};
 
     use BusinessSharesError as S;
     use WriteTransactionError as W;

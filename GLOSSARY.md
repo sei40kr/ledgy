@@ -41,7 +41,7 @@ An **Account Title**'s debits minus its credits up to a point in time, negative 
 _Avoid_: Amount, total, net
 
 **Blue Return**:
-The 青色申告決算書 (一般用) of a **Fiscal Year**: its 損益計算書 and its 貸借対照表, each line the sum of the **Balances** of the **Account Titles** reported on it. The 貸借対照表's 期首 column comes from the Fiscal Year's derived opening balances. Ledgy stops at 青色申告特別控除前の所得金額 and computes no deduction or tax.
+The 青色申告決算書 (一般用) of a **Fiscal Year**: its 損益計算書 and its 貸借対照表, each line the sum of the **Balances** of the **Account Titles** reported on it, and its 減価償却費の計算, the **Depreciation** of each **Fixed Asset**. The 貸借対照表's 期首 column comes from the Fiscal Year's derived opening balances. Ledgy stops at 青色申告特別控除前の所得金額 and computes no deduction or tax.
 _Avoid_: Tax return, financial statements, 確定申告書
 
 **Monthly Trends**:
@@ -57,7 +57,7 @@ A label a **Member** defines to group **Transactions** across **Account Titles**
 _Avoid_: Category, label, department
 
 **Origin**:
-What writes a **Transaction**: a **Member** recording it by hand, or the **Household Apportionment** writing a **Household Transfer**. It never changes, and only a manual Transaction can be updated or deleted by a Member.
+What writes a **Transaction**: a **Member** recording it by hand, the **Household Apportionment** writing a **Household Transfer**, or booking **Depreciation** writing a **Depreciation Entry**. It never changes, and only a manual Transaction can be updated or deleted by a Member.
 _Avoid_: Source, kind, type
 
 **Household Apportionment**:
@@ -65,12 +65,28 @@ Splitting expenses a business pays partly for the household (家事按分): the 
 _Avoid_: Allocation, proration, split
 
 **Business Share**:
-The whole percent of an expense **Account Title**'s **Balance** a **Fiscal Year** counts as business. An expense Account Title with none is wholly business, and the household part is what remains after the business part is rounded down.
+The whole percent counted as business: of an expense **Account Title**'s **Balance** for a **Fiscal Year**, or of a **Fixed Asset**'s use (事業専用割合). An expense Account Title with none is wholly business. The household part is what remains after the business part is rounded down for a Balance and up for **Depreciation**.
 _Avoid_: Ratio, rate, business percentage
 
 **Household Transfer**:
 The **Transaction** that books a **Fiscal Year**'s **Household Apportionment**, dated its last day. A Fiscal Year has at most one live Household Transfer.
 _Avoid_: Adjustment entry, apportionment entry
+
+**Fixed Asset**:
+An asset the business uses over several years and expenses by **Depreciation** (固定資産), entered in its **Tenant**'s register with the asset **Account Title** it is booked on, its cost, the day it entered business use, its **Depreciation Method**, and its **Business Share**. Disposing of it records the day; it stays in the register.
+_Avoid_: Equipment, property, item
+
+**Depreciation Method**:
+How a **Fixed Asset**'s cost becomes expense: 定額法 or 定率法 over its useful life, as an 一括償却資産 by thirds over three years, or under the 少額減価償却資産 rule at once in the year it enters business use.
+_Avoid_: Schedule, plan
+
+**Depreciation**:
+The part of a **Fixed Asset**'s cost a **Fiscal Year** expenses (減価償却費), computed from the register alone by calendar year and the months of the year the asset was in business use.
+_Avoid_: Amortization, write-down
+
+**Depreciation Entry**:
+The **Transaction** that books a **Fiscal Year**'s **Depreciation**, dated its last day. A Fiscal Year has at most one live Depreciation Entry.
+_Avoid_: Depreciation journal, adjustment entry
 
 **Revision**:
 The full content of a **Transaction** at one point in its history. A Revision never changes once recorded, and editing or deleting a Transaction adds a new one.

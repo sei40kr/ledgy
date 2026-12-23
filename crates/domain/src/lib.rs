@@ -4,6 +4,7 @@ pub mod account_title;
 pub mod balances;
 pub mod blue_return;
 pub mod fiscal_year;
+pub mod fixed_asset;
 pub mod household_apportionment;
 pub mod ids;
 pub mod money;

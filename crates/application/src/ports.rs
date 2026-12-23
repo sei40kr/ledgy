@@ -4,6 +4,7 @@ use std::future::Future;
 use chrono::{DateTime, NaiveDate, Utc};
 use domain::account_title::AccountTitle;
 use domain::fiscal_year::{FiscalYear, OpenFiscalYear};
+use domain::fixed_asset::FixedAsset;
 use domain::household_apportionment::{BusinessShare, BusinessShares};
 use domain::ids::{
     AccountTitleId, ExpenseAccountTitleId, FiscalYearId, PartnerId, RevisionNumber,
@@ -78,6 +79,19 @@ pub trait Books: Send + Sync {
         year: &OpenFiscalYear,
         account_title_id: &ExpenseAccountTitleId,
         share: BusinessShare,
+    ) -> impl Future<Output = Result<(), UpdateError>> + Send;
+
+    /// The tenant's fixed assets that are not deleted, in no particular order,
+    /// and the version of the register they were read at.
+    fn fixed_assets(&self)
+    -> impl Future<Output = Result<FixedAssetRegister, StorageError>> + Send;
+
+    /// Applies `write` only if the register is still at the version it was
+    /// based on and each of its fiscal years is unchanged since it was read
+    /// open, so writes to the register never interleave.
+    fn write_fixed_asset(
+        &self,
+        write: &FixedAssetWrite,
     ) -> impl Future<Output = Result<(), UpdateError>> + Send;
 
     /// The tenant's own account titles that are not deleted, in no particular
@@ -255,6 +269,29 @@ pub trait Books: Send + Sync {
         id: &SupportingDocumentId,
         at: DateTime<Utc>,
     ) -> impl Future<Output = Result<SignedRequest, StorageError>> + Send;
+}
+
+/// The fixed assets of the register that are not deleted, as of one version
+/// of it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FixedAssetRegister {
+    /// How many writes the register has had, 0 before the first.
+    pub version: u64,
+    pub assets: Vec<FixedAsset>,
+}
+
+/// One write to the fixed asset register: registering, correcting, or
+/// soft-deleting one asset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FixedAssetWrite {
+    /// The version of the register the write was computed from.
+    pub based_on: u64,
+    /// The asset as the write leaves it.
+    pub asset: FixedAsset,
+    pub deleted: bool,
+    /// The open fiscal years whose depreciation the write changes, each as
+    /// read open. The write is refused if any changed since.
+    pub years: Vec<OpenFiscalYear>,
 }
 
 /// An HTTP request signed for the client to send as is.
