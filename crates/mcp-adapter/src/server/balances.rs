@@ -1,4 +1,5 @@
 use application::general_ledger::{self, GeneralLedger};
+use application::monthly_trends::{self, MonthlyTrends};
 use application::ports::{Ledger, TenantDirectory};
 use application::trial_balance::{self, GetBalancesError, TrialBalance};
 use http::request::Parts;
@@ -43,6 +44,24 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
         match trial_balance::get_trial_balance(&*self.ledger, &principal, &tenant_id, year).await {
             Ok(trial_balance) => answer(trial_balance_value(&trial_balance)),
             Err(error) => refusal("get_trial_balance", error),
+        }
+    }
+
+    #[tool(
+        description = "Get the monthly trends of a fiscal year: each month of its period, oldest first, as YYYY-MM, with a row for each account title with an opening balance or bookings in the year giving the month's debit and credit totals and its closing balance, all in yen, then the month's revenue (credits minus debits of revenue account titles), expense (debits minus credits of expense account titles), and profit (revenue minus expense). A balance is debits minus credits, negative when credits are larger. The first month opens with the year's opening balances, derived from every earlier fiscal year as the trial balance derives them, so a revenue's or expense's balance runs on from the start of the year."
+    )]
+    async fn get_monthly_trends(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(params): Parameters<FiscalYearParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let principal = principal(&parts)?;
+        let tenant_id = tenant_id(params.tenant_id)?;
+        let year = fiscal_year_id(params.fiscal_year_id)?;
+        match monthly_trends::get_monthly_trends(&*self.ledger, &principal, &tenant_id, year).await
+        {
+            Ok(trends) => answer(monthly_trends_value(&trends)),
+            Err(error) => refusal("get_monthly_trends", error),
         }
     }
 
@@ -99,6 +118,36 @@ fn trial_balance_value(trial_balance: &TrialBalance) -> Value {
         "rows": rows,
         "totals": { "debit": trial_balance.totals.debit, "credit": trial_balance.totals.credit },
     })
+}
+
+fn monthly_trends_value(trends: &MonthlyTrends) -> Value {
+    let months: Vec<Value> = trends
+        .months
+        .iter()
+        .map(|trend| {
+            let rows: Vec<Value> = trend
+                .rows
+                .iter()
+                .map(|row| {
+                    json!({
+                        "accountTitleId": row.account_title_id.to_string(),
+                        "name": trends.names.account_titles.get(&row.account_title_id),
+                        "debit": row.debit,
+                        "credit": row.credit,
+                        "closing": row.closing.value(),
+                    })
+                })
+                .collect();
+            json!({
+                "month": format!("{:04}-{:02}", trend.month.year(), trend.month.month()),
+                "rows": rows,
+                "revenue": trend.revenue(),
+                "expense": trend.expense(),
+                "profit": trend.profit(),
+            })
+        })
+        .collect();
+    json!({ "months": months })
 }
 
 fn general_ledger_value(ledger: &GeneralLedger) -> Value {
@@ -202,6 +251,44 @@ mod tests {
                 ],
                 "totals": { "debit": 1_100, "credit": 1_100 },
             })
+        );
+    }
+
+    #[tokio::test]
+    async fn answers_the_monthly_trends_of_a_year() {
+        let ledger = ledger().await;
+
+        let response = call(
+            &ledger,
+            "get_monthly_trends",
+            json!({ "tenantId": TENANT_A, "fiscalYearId": YEAR_2026 }),
+        )
+        .await;
+
+        let months = answer(&response)["months"].as_array().unwrap().clone();
+        let month = |month: &str, cash: [i64; 3], supplies: [i64; 3], flows: [i64; 3]| {
+            let row = |id: &str, name: &str, [debit, credit, closing]: [i64; 3]| json!({ "accountTitleId": id, "name": name, "debit": debit, "credit": credit, "closing": closing });
+            json!({
+                "month": month,
+                "rows": [row("asset_cash", "現金", cash), row("expense_supplies", "消耗品費", supplies)],
+                "revenue": flows[0],
+                "expense": flows[1],
+                "profit": flows[2],
+            })
+        };
+        assert_eq!(months.len(), 12);
+        assert_eq!(
+            months[0],
+            month(
+                "2026-01",
+                [0, 1_100, -1_100],
+                [1_100, 0, 1_100],
+                [0, 1_100, -1_100]
+            )
+        );
+        assert_eq!(
+            months[11],
+            month("2026-12", [0, 0, -1_100], [0, 0, 1_100], [0, 0, 0])
         );
     }
 

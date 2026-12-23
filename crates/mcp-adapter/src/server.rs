@@ -203,6 +203,7 @@ mod tests {
                 "delete_tag",
                 "delete_transaction",
                 "get_general_ledger",
+                "get_monthly_trends",
                 "get_supporting_document_download_url",
                 "get_transaction",
                 "get_trial_balance",

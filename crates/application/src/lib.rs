@@ -20,6 +20,7 @@ pub mod list_supporting_documents;
 pub mod list_tags;
 pub mod list_tenants;
 pub mod list_transactions;
+pub mod monthly_trends;
 pub mod names;
 pub mod ports;
 pub mod principal;
