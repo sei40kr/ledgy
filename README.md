@@ -16,4 +16,5 @@ Ledgy uses a Nix dev shell for its toolchain.
 
 - `CLAUDE.md`: the crate layers, the commands, and the invariants every change keeps.
 - `GLOSSARY.md`: the domain terms.
+- `docs/mcp-tools.md`: the MCP tools and their arguments, generated from the code.
 - `docs/adr/`: the architecture decisions.

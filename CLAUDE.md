@@ -13,6 +13,7 @@ Run every command inside `nix develop`, which provides the Rust toolchain.
 |---|---|
 | `cargo build --workspace` | Builds every crate |
 | `cargo test --workspace` | Runs every test |
+| `UPDATE_DOCS=1 cargo test -p mcp-adapter tool_reference` | Regenerates `docs/mcp-tools.md` from the MCP tools' definitions. Run it after changing a tool; `cargo test` fails while the file is out of date. |
 | `cargo clippy --workspace --all-targets -- -D warnings` | Lints every crate, including the ban on floating-point arithmetic |
 | `cargo fmt --all` | Formats the Rust code; `nix fmt` formats Rust and Nix together |
 | `cargo lambda build --release --x86-64 --output-format zip -p mcp-app-aws-lambda` | Builds the Lambda zip. The function is x86_64 because the Nix toolchain has no aarch64 standard library. |

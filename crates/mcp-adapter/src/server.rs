@@ -4,6 +4,8 @@ mod fiscal_years;
 mod partners;
 mod supporting_documents;
 mod tags;
+#[cfg(test)]
+mod tool_reference;
 mod transactions;
 
 use std::sync::Arc;
