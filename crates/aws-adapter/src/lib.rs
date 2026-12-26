@@ -15,10 +15,8 @@ use application::ports::{
 };
 use application::principal::TenantAccess;
 use aws_sdk_dynamodb::config::Credentials;
-use aws_sdk_dynamodb::error::{DisplayErrorContext, SdkError};
-use aws_sdk_dynamodb::operation::put_item::PutItemError;
-use aws_sdk_dynamodb::operation::update_item::UpdateItemError;
-use aws_sdk_dynamodb::types::AttributeValue;
+use aws_sdk_dynamodb::error::DisplayErrorContext;
+use aws_sdk_dynamodb::types::{AttributeValue, Put, TransactWriteItem, Update};
 use aws_sdk_sts::types::Tag as SessionTag;
 use aws_types::SdkConfig;
 use chrono::{DateTime, Utc};
@@ -146,22 +144,15 @@ impl Books for DynamoDbBooks {
         read: &FiscalYear,
         updated: &FiscalYear,
     ) -> Result<(), UpdateError> {
-        self.dynamodb
-            .put_item()
+        let put = Put::builder()
             .table_name(&self.table_name)
             .set_item(Some(fiscal_years::item(&self.tenant_id, updated)))
             .condition_expression(fiscal_years::UNCHANGED)
             .set_expression_attribute_values(Some(fiscal_years::values(read)))
-            .send()
+            .build()
+            .map_err(|error| UpdateError::Storage(storage_error(error)))?;
+        self.update_one(TransactWriteItem::builder().put(put).build())
             .await
-            .map(|_| ())
-            .map_err(|error| {
-                if put_condition_failed(&error) {
-                    UpdateError::Conflict
-                } else {
-                    UpdateError::Storage(storage_error(error))
-                }
-            })
     }
 
     async fn account_titles(&self) -> Result<Vec<AccountTitle>, StorageError> {
@@ -345,8 +336,7 @@ impl Books for DynamoDbBooks {
         &self,
         read: &LiveSupportingDocument,
     ) -> Result<(), UpdateError> {
-        self.dynamodb
-            .update_item()
+        let update = Update::builder()
             .table_name(&self.table_name)
             .set_key(Some(self.key(documents::sk(read.id()))))
             .update_expression("SET deleted = :true")
@@ -354,19 +344,10 @@ impl Books for DynamoDbBooks {
             .expression_attribute_values(":true", AttributeValue::Bool(true))
             .expression_attribute_values(":false", AttributeValue::Bool(false))
             .expression_attribute_values(":zero", AttributeValue::N("0".to_owned()))
-            .send()
+            .build()
+            .map_err(|error| UpdateError::Storage(storage_error(error)))?;
+        self.update_one(TransactWriteItem::builder().update(update).build())
             .await
-            .map(|_| ())
-            .map_err(|error| {
-                let failed = error
-                    .as_service_error()
-                    .is_some_and(UpdateItemError::is_conditional_check_failed_exception);
-                if failed {
-                    UpdateError::Conflict
-                } else {
-                    UpdateError::Storage(storage_error(error))
-                }
-            })
     }
 
     async fn download_request(
@@ -387,22 +368,37 @@ impl DynamoDbBooks {
     }
 
     /// Puts `item` only if the tenant has no item with its sort key.
+    ///
+    /// A conflict with a write in progress is a storage error, not
+    /// [`CreateError::Exists`]: that write may yet fail and leave no item.
     async fn put_new(&self, item: Item) -> Result<(), CreateError> {
-        self.dynamodb
-            .put_item()
+        let put = Put::builder()
             .table_name(&self.table_name)
             .set_item(Some(item))
             .condition_expression("attribute_not_exists(sk)")
-            .send()
+            .build()
+            .map_err(|error| CreateError::Storage(storage_error(error)))?;
+        self.transact(vec![TransactWriteItem::builder().put(put).build()])
             .await
-            .map(|_| ())
             .map_err(|error| {
-                if put_condition_failed(&error) {
+                if own::condition_failed(&error, 0) {
                     CreateError::Exists
                 } else {
                     CreateError::Storage(storage_error(error))
                 }
             })
+    }
+
+    /// Applies `action`, which changes one item on condition that it is as it
+    /// was read.
+    async fn update_one(&self, action: TransactWriteItem) -> Result<(), UpdateError> {
+        self.transact(vec![action]).await.map_err(|error| {
+            if own::condition_failed(&error, 0) || own::conflicted(&error, 0) {
+                UpdateError::Conflict
+            } else {
+                UpdateError::Storage(storage_error(error))
+            }
+        })
     }
 
     /// The item with sort key `sk`, read strongly consistent so a request
@@ -446,12 +442,6 @@ impl DynamoDbBooks {
     }
 }
 
-fn put_condition_failed(error: &SdkError<PutItemError, impl std::fmt::Debug>) -> bool {
-    error
-        .as_service_error()
-        .is_some_and(PutItemError::is_conditional_check_failed_exception)
-}
-
 /// The STS role session name for a user, which CloudTrail records: the user ID
 /// with every character outside `[\w+=,.@-]` replaced by `-`, cut to 64
 /// characters, and padded with `-` to the minimum of 2.
@@ -483,7 +473,7 @@ fn storage_error(error: impl std::error::Error) -> StorageError {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::sync::{Arc, Mutex};
 
     use application::principal::Principal;
@@ -491,16 +481,12 @@ mod tests {
     use aws_sdk_dynamodb::config::{ConfigBag, Intercept, RuntimeComponents};
     use aws_sdk_dynamodb::error::BoxError;
     use aws_sdk_dynamodb::operation::get_item::GetItemOutput;
-    use aws_sdk_dynamodb::operation::put_item::{PutItemError, PutItemInput, PutItemOutput};
     use aws_sdk_dynamodb::operation::query::QueryOutput;
     use aws_sdk_dynamodb::operation::transact_write_items::{
         TransactWriteItemsError, TransactWriteItemsInput, TransactWriteItemsOutput,
     };
-    use aws_sdk_dynamodb::types::error::TransactionCanceledException;
-    use aws_sdk_dynamodb::types::error::{
-        ConditionalCheckFailedException, ResourceNotFoundException,
-    };
-    use aws_sdk_dynamodb::types::{AttributeValue, CancellationReason, TransactWriteItem, Update};
+    use aws_sdk_dynamodb::types::CancellationReason;
+    use aws_sdk_dynamodb::types::error::{ResourceNotFoundException, TransactionCanceledException};
     use aws_sdk_sts::error::ErrorMetadata;
     use aws_sdk_sts::operation::assume_role::{AssumeRoleError, AssumeRoleOutput};
     use aws_smithy_mocks::{
@@ -512,6 +498,7 @@ mod tests {
     use domain::fiscal_year::ConsumptionTaxMethod;
     use domain::ids::AccountTitleIdSuffix;
     use domain::name::Name;
+    use domain::supporting_document::ContentType;
 
     use application::ports::OwnItem;
 
@@ -579,8 +566,11 @@ mod tests {
         };
         DynamoDbLedger {
             sts: mock_client!(aws_sdk_sts, assume_roles),
+            // Not the test defaults, which give every call the same
+            // ClientRequestToken.
             dynamodb: aws_sdk_dynamodb::Config::builder()
-                .with_test_defaults_v2()
+                .behavior_version_latest()
+                .region(aws_sdk_dynamodb::config::Region::new("ap-northeast-1"))
                 .http_client(create_mock_http_client())
                 .interceptor(sequence(dynamodb))
                 .interceptor(tokens.clone())
@@ -624,17 +614,22 @@ mod tests {
             })
     }
 
-    /// A conditional PutItem into `tenant_id`'s partition.
-    fn put_into(tenant_id: &'static str) -> RuleBuilder<PutItemInput, PutItemOutput, PutItemError> {
-        mock!(aws_sdk_dynamodb::Client::put_item).match_requests(move |req| {
-            req.table_name() == Some("ledgy-dev")
-                && req.condition_expression() == Some("attribute_not_exists(sk)")
-                && req.item().and_then(|item| item.get("tenant_id")) == Some(&s(tenant_id))
+    /// A TransactWriteItems of one conditional put into `tenant_id`'s
+    /// partition.
+    fn put_into(
+        tenant_id: &'static str,
+    ) -> RuleBuilder<TransactWriteItemsInput, TransactWriteItemsOutput, TransactWriteItemsError>
+    {
+        mock!(aws_sdk_dynamodb::Client::transact_write_items).match_requests(move |req| {
+            let [action] = req.transact_items() else {
+                return false;
+            };
+            action.put().is_some_and(|put| {
+                put.table_name() == "ledgy-dev"
+                    && put.condition_expression() == Some("attribute_not_exists(sk)")
+                    && put.item().get("tenant_id") == Some(&s(tenant_id))
+            })
         })
-    }
-
-    fn written() -> PutItemOutput {
-        PutItemOutput::builder().build()
     }
 
     fn access(tenant_id: &str) -> TenantAccess {
@@ -647,14 +642,10 @@ mod tests {
     #[tokio::test]
     async fn writes_a_year_once_with_the_tenant_roles_credentials() {
         let tokens = SessionTokens::default();
-        let exists = put_into(TENANT_A).then_error(|| {
-            PutItemError::ConditionalCheckFailedException(
-                ConditionalCheckFailedException::builder().build(),
-            )
-        });
+        let exists = put_into(TENANT_A).then_error(canceled(&["ConditionalCheckFailed"]));
         let ledger = ledger(
             &[&assume_tenant_role(TENANT_A, "tenant-a-session")],
-            &[&put_into(TENANT_A).then_output(written), &exists],
+            &[&put_into(TENANT_A).then_output(committed), &exists],
             &[],
             &tokens,
         );
@@ -681,8 +672,8 @@ mod tests {
                 &assume_tenant_role(TENANT_B, "tenant-b-session"),
             ],
             &[
-                &put_into(TENANT_A).then_output(written),
-                &put_into(TENANT_B).then_output(written),
+                &put_into(TENANT_A).then_output(committed),
+                &put_into(TENANT_B).then_output(committed),
             ],
             &[],
             &tokens,
@@ -722,8 +713,8 @@ mod tests {
             error.message
         );
 
-        let missing = mock!(aws_sdk_dynamodb::Client::put_item).then_error(|| {
-            PutItemError::ResourceNotFoundException(
+        let missing = mock!(aws_sdk_dynamodb::Client::transact_write_items).then_error(|| {
+            TransactWriteItemsError::ResourceNotFoundException(
                 ResourceNotFoundException::builder()
                     .message("Requested resource not found")
                     .build(),
@@ -859,33 +850,142 @@ mod tests {
                 DateTime::from_timestamp(2, 0).unwrap(),
             )
             .into();
-        let updated_item = fiscal_year_item(&updated);
-        let put =
-            || {
-                let updated_item = updated_item.clone();
-                mock!(aws_sdk_dynamodb::Client::put_item).match_requests(move |req| {
-            req.item() == Some(&updated_item)
-                && req.condition_expression()
-                    == Some("size(closing_records) = :count AND consumption_tax_method = :method")
-                && req.expression_attribute_values()
-                    == Some(&Item::from([
-                        (":count".to_owned(), AttributeValue::N("1".to_owned())),
-                        (":method".to_owned(), s("simplified")),
-                    ]))
-            })
-            };
-        let changed = put().then_error(|| {
-            PutItemError::ConditionalCheckFailedException(
-                ConditionalCheckFailedException::builder().build(),
-            )
-        });
-        let books = books(&[&put().then_output(written), &changed]).await;
+        let sent = Transactions::default();
+        let books = books(&[
+            &transact(&sent).then_output(committed),
+            &transact(&sent).then_error(canceled(&["ConditionalCheckFailed"])),
+            &transact(&sent).then_error(canceled(&["TransactionConflict"])),
+            &transact(&sent).then_error(canceled(&["ThrottlingError"])),
+        ])
+        .await;
 
         assert_eq!(books.update_fiscal_year(&read, &updated).await, Ok(()));
-        assert_eq!(
+        for _ in 0..2 {
+            assert_eq!(
+                books.update_fiscal_year(&read, &updated).await,
+                Err(UpdateError::Conflict)
+            );
+        }
+        assert!(matches!(
             books.update_fiscal_year(&read, &updated).await,
-            Err(UpdateError::Conflict)
+            Err(UpdateError::Storage(_))
+        ));
+
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 4);
+        for actions in sent.iter() {
+            let [action] = actions.as_slice() else {
+                panic!("one action per write, got {actions:?}");
+            };
+            let put = action.put().unwrap();
+            assert_eq!(put.item(), &fiscal_year_item(&updated));
+            assert_eq!(
+                put.condition_expression(),
+                Some("size(closing_records) = :count AND consumption_tax_method = :method")
+            );
+            assert_eq!(
+                put.expression_attribute_values(),
+                Some(&values(&[
+                    (":count", AttributeValue::N("1".to_owned())),
+                    (":method", s("simplified")),
+                ]))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn does_not_report_a_year_as_existing_when_its_creation_only_conflicted() {
+        let books = books(&[
+            &transact(&Transactions::default()).then_error(canceled(&["TransactionConflict"]))
+        ])
+        .await;
+
+        assert!(matches!(
+            books
+                .create_fiscal_year(&year(2026, ConsumptionTaxMethod::Exempt))
+                .await,
+            Err(CreateError::Storage(_))
+        ));
+    }
+
+    /// Records the `ClientRequestToken` in the body of each attempt.
+    #[derive(Debug, Clone, Default)]
+    struct RequestTokens(Arc<Mutex<Vec<String>>>);
+
+    impl Intercept for RequestTokens {
+        fn name(&self) -> &'static str {
+            "RequestTokens"
+        }
+
+        fn read_before_transmit(
+            &self,
+            context: &BeforeTransmitInterceptorContextRef<'_>,
+            _: &RuntimeComponents,
+            _: &mut ConfigBag,
+        ) -> Result<(), BoxError> {
+            let body = context.request().body().bytes().unwrap_or_default();
+            let body = std::str::from_utf8(body)?;
+            let token = body
+                .split_once(r#""ClientRequestToken":""#)
+                .and_then(|(_, rest)| rest.split_once('"'))
+                .map(|(token, _)| token.to_owned())
+                .ok_or("the request has no ClientRequestToken")?;
+            self.0.lock().unwrap().push(token);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn resends_every_single_item_write_with_the_token_of_its_first_attempt() {
+        let resent = || {
+            mock!(aws_sdk_dynamodb::Client::transact_write_items)
+                .sequence()
+                .http_status(500, None)
+                .output(committed)
+                .build()
+        };
+        let rules = [resent(), resent(), resent(), resent(), resent()];
+        let tokens = RequestTokens::default();
+        let mut ledger = ledger(
+            &[&assume_tenant_role(TENANT_A, "tenant-a-session")],
+            &rules.iter().collect::<Vec<_>>(),
+            &[],
+            &SessionTokens::default(),
         );
+        ledger.dynamodb = ledger
+            .dynamodb
+            .to_builder()
+            .interceptor(tokens.clone())
+            .build();
+        let books = ledger.open(&access(TENANT_A)).await.unwrap();
+        let open = year(2026, ConsumptionTaxMethod::Exempt);
+        let closed = open.clone().close(
+            UserId::new("u-1").unwrap(),
+            DateTime::from_timestamp(1, 0).unwrap(),
+        );
+        let document = LiveSupportingDocument::new(
+            SupportingDocumentId::new("d-1").unwrap(),
+            "領収書.pdf".to_owned(),
+            ContentType::Pdf,
+            1_000,
+            UserId::new("u-1").unwrap(),
+            DateTime::from_timestamp(0, 0).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(books.create_fiscal_year(&open).await, Ok(()));
+        assert_eq!(
+            books.update_fiscal_year(&open.into(), &closed.into()).await,
+            Ok(())
+        );
+        assert_eq!(books.add_upload(&document).await, Ok(()));
+        assert_eq!(books.add_supporting_document(&document).await, Ok(()));
+        assert_eq!(books.delete_supporting_document(&document).await, Ok(()));
+
+        let tokens = tokens.0.lock().unwrap();
+        assert_eq!(tokens.len(), 10);
+        assert!(tokens.chunks(2).all(|call| call[0] == call[1]));
+        assert_eq!(tokens.iter().collect::<HashSet<_>>().len(), 5);
     }
 
     pub(crate) type Transactions = Arc<Mutex<Vec<Vec<TransactWriteItem>>>>;

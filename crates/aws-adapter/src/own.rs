@@ -270,6 +270,15 @@ impl DynamoDbBooks {
         Ok(TransactWriteItem::builder().update(update).build())
     }
 
+    /// Applies `actions` all at once, or none of them.
+    ///
+    /// Every write goes through here, even one of a single item. The SDK
+    /// resends a call that failed with a 5xx or a timeout, though DynamoDB may
+    /// have applied it. It gives each `TransactWriteItems` call one
+    /// `ClientRequestToken` for all its attempts, so DynamoDB answers the
+    /// resend with success. `PutItem` and `UpdateItem` take no token: their
+    /// resend would fail the very condition the first attempt made false, and
+    /// report a write that was applied as refused.
     pub(crate) async fn transact(
         &self,
         actions: Vec<TransactWriteItem>,
@@ -292,17 +301,29 @@ fn deleted(item: &Item) -> Result<bool, StorageError> {
 
 /// Whether the transaction was canceled because action `index` failed its
 /// condition.
-fn condition_failed<R>(error: &SdkError<TransactWriteItemsError, R>, index: usize) -> bool {
+pub(crate) fn condition_failed<R>(
+    error: &SdkError<TransactWriteItemsError, R>,
+    index: usize,
+) -> bool {
+    cancellation_code(error, index) == Some("ConditionalCheckFailed")
+}
+
+/// Whether the transaction was canceled because another write to the item of
+/// action `index` was in progress.
+pub(crate) fn conflicted<R>(error: &SdkError<TransactWriteItemsError, R>, index: usize) -> bool {
+    cancellation_code(error, index) == Some("TransactionConflict")
+}
+
+fn cancellation_code<R>(
+    error: &SdkError<TransactWriteItemsError, R>,
+    index: usize,
+) -> Option<&str> {
     let Some(TransactWriteItemsError::TransactionCanceledException(canceled)) =
         error.as_service_error()
     else {
-        return false;
+        return None;
     };
-    canceled
-        .cancellation_reasons()
-        .get(index)
-        .and_then(|reason| reason.code())
-        == Some("ConditionalCheckFailed")
+    canceled.cancellation_reasons().get(index)?.code()
 }
 
 pub(crate) fn name(item: &Item) -> Result<Name, StorageError> {
