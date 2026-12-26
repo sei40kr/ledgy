@@ -9,7 +9,7 @@ use domain::account_title::{AccountTitle, PurchaseTaxCategory, SalesTaxCategory,
 use domain::fiscal_year::{FiscalYearClosedError, OpenFiscalYear};
 use domain::ids::{
     AccountTitleId, FiscalYearId, PartnerId, RevisionNumber, SupportingDocumentId, TagId, TenantId,
-    TransactionId,
+    TransactionId, UserId,
 };
 use domain::money::PositiveMonetaryAmount;
 use domain::monthly_summary::summary_deltas;
@@ -124,7 +124,8 @@ use WriteTransactionError as E;
 
 /// Records a new transaction under `id`, which the client chose. A retry, the
 /// same content under the same ID from the same user, returns the stored
-/// transaction instead of a refusal.
+/// transaction instead of a refusal, whatever became of its fiscal year and
+/// of what it names since.
 pub async fn record_transaction<L: Ledger>(
     ledger: &L,
     principal: &Principal,
@@ -134,43 +135,73 @@ pub async fn record_transaction<L: Ledger>(
     at: DateTime<Utc>,
 ) -> Result<NamedTransaction, WriteTransactionError> {
     let books = open(ledger, principal, tenant_id).await?;
-    let own = books.own_items().await.map_err(E::Storage)?;
-    let content = content(input, &own)?;
-    let year = open_year(&books, FiscalYearId::of(content.date())).await?;
-    let recorded: Transaction =
-        LiveTransaction::create(id, content, principal.user_id().clone(), at).into();
-    let names = Names::new(&own);
-    match commit(
-        &books,
-        change(None, recorded.clone(), vec![year]),
-        names.clone(),
-    )
-    .await
-    {
-        Err(E::IdTaken(_)) => Ok(NamedTransaction {
-            transaction: retried(&books, &recorded).await?,
-            names,
-        }),
-        result => result,
+    let user_id = principal.user_id();
+    match create(&books, user_id, id.clone(), input.clone(), at).await {
+        Err(E::Storage(error)) => Err(E::Storage(error)),
+        // Only a check after the refusal finds a transaction that the same request, sent twice, stored meanwhile.
+        Err(refusal) => match retried(&books, user_id, id, input).await? {
+            Some(stored) => Ok(stored),
+            None => Err(refusal),
+        },
+        recorded => recorded,
     }
 }
 
-/// The stored transaction `recorded` retries: one whose first revision has
-/// the same content and was recorded by the same user.
-async fn retried<B: Books>(books: &B, recorded: &Transaction) -> Result<Transaction, E> {
-    let id = recorded.id();
-    let taken = || E::IdTaken(TransactionIdTakenError { id: id.clone() });
-    let revisions = books.revisions(id).await.map_err(E::Storage)?;
-    let first = revisions.first().ok_or_else(taken)?;
-    let mine = recorded.current();
-    if first.content != mine.content || first.recorded_by != mine.recorded_by {
-        return Err(taken());
+async fn create<B: Books>(
+    books: &B,
+    user_id: &UserId,
+    id: TransactionId,
+    input: ContentInput,
+    at: DateTime<Utc>,
+) -> Result<NamedTransaction, E> {
+    let own = books.own_items().await.map_err(E::Storage)?;
+    let content = content(input, &own)?;
+    let year = open_year(books, FiscalYearId::of(content.date())).await?;
+    let recorded = LiveTransaction::create(id, content, user_id.clone(), at);
+    commit(
+        books,
+        change(None, recorded.into(), vec![year]),
+        Names::new(&own),
+    )
+    .await
+}
+
+/// The stored transaction `id`, if there is one. Refuses it as taken unless
+/// `user_id` recorded its first revision with the content `input` describes.
+async fn retried<B: Books>(
+    books: &B,
+    user_id: &UserId,
+    id: TransactionId,
+    input: ContentInput,
+) -> Result<Option<NamedTransaction>, E> {
+    let revisions = books.revisions(&id).await.map_err(E::Storage)?;
+    let stored = books.transaction(&id).await.map_err(E::Storage)?;
+    let (Some(first), Some(transaction)) = (revisions.first(), stored) else {
+        return Ok(None);
+    };
+    // Read after the transaction, so that it holds everything the transaction names.
+    let own = books.own_items().await.map_err(E::Storage)?;
+    if first.recorded_by != *user_id || !describes(input, &first.content, &own) {
+        return Err(E::IdTaken(TransactionIdTakenError { id }));
     }
-    books
-        .transaction(id)
-        .await
-        .map_err(E::Storage)?
-        .ok_or_else(taken)
+    Ok(Some(NamedTransaction {
+        transaction,
+        names: Names::new(&own),
+    }))
+}
+
+/// Whether `input` describes `content`, which may name items deleted since.
+fn describes(input: ContentInput, content: &TransactionContent, own: &OwnItems) -> bool {
+    let standard = standard_account_titles();
+    let own_titles = own.account_titles.iter().map(|t| &t.value);
+    let account_titles: Vec<&AccountTitle> = standard.iter().chain(own_titles).collect();
+    lines(input.lines, &account_titles).is_ok_and(|lines| {
+        lines == content.lines()
+            && input.date == content.date()
+            && input.partners == *content.partners()
+            && input.tags == *content.tags()
+            && input.supporting_documents == *content.supporting_documents()
+    })
 }
 
 /// The tenant's books, opened only for a member.
@@ -197,28 +228,7 @@ pub(crate) fn content(input: ContentInput, own: &OwnItems) -> Result<Transaction
                 .map(|t| &t.value),
         )
         .collect();
-    let side = |input: SideInput| {
-        let account_title = account_titles
-            .iter()
-            .find(|account_title| account_title.id() == input.account_title_id)
-            .ok_or_else(|| {
-                E::AccountTitleNotFound(AccountTitleNotFoundError {
-                    id: input.account_title_id.clone(),
-                })
-            })?;
-        parse_side(account_title, input.amount, input.tax_category)
-            .map_err(E::TaxCategoryNotAllowed)
-    };
-    let lines = input
-        .lines
-        .into_iter()
-        .map(|line| {
-            Ok(Line {
-                sides: line.sides.try_map(&side)?,
-                memo: line.memo,
-            })
-        })
-        .collect::<Result<Vec<_>, E>>()?;
+    let lines = lines(input.lines, &account_titles)?;
     let live_partner = |id: &&PartnerId| {
         own.partners
             .iter()
@@ -253,6 +263,33 @@ pub(crate) fn content(input: ContentInput, own: &OwnItems) -> Result<Transaction
         input.supporting_documents,
     )
     .map_err(E::Invalid)
+}
+
+/// Each line of `lines` with its sides' tax categories parsed or taken from
+/// their account titles' defaults. Refuses an account title missing from
+/// `account_titles`.
+fn lines(lines: Vec<Line<SideInput>>, account_titles: &[&AccountTitle]) -> Result<Vec<Line>, E> {
+    let side = |input: SideInput| {
+        let account_title = account_titles
+            .iter()
+            .find(|account_title| account_title.id() == input.account_title_id)
+            .ok_or_else(|| {
+                E::AccountTitleNotFound(AccountTitleNotFoundError {
+                    id: input.account_title_id.clone(),
+                })
+            })?;
+        parse_side(account_title, input.amount, input.tax_category)
+            .map_err(E::TaxCategoryNotAllowed)
+    };
+    lines
+        .into_iter()
+        .map(|line| {
+            Ok(Line {
+                sides: line.sides.try_map(&side)?,
+                memo: line.memo,
+            })
+        })
+        .collect()
 }
 
 /// Fiscal year `id`, if the tenant has it and it is open.
@@ -435,7 +472,7 @@ pub(crate) mod tests {
 
     use domain::account_title::Category;
     use domain::fiscal_year::{ConsumptionTaxMethod, FiscalYear};
-    use domain::ids::{AccountTitleIdSuffix, UserId};
+    use domain::ids::AccountTitleIdSuffix;
     use domain::money::MonetaryAmount;
     use domain::monthly_summary::{Month, SideTotals};
     use domain::name::Name;
@@ -446,6 +483,7 @@ pub(crate) mod tests {
     use crate::add_account_title::add_account_title;
     use crate::change_account_title::{ChangeAccountTitleError, delete_account_title};
     use crate::change_tag::delete_tag;
+    use crate::change_transaction::delete_transaction;
     use crate::create_partner::create_partner;
     use crate::create_tag::create_tag;
     use crate::fakes::InMemoryLedger;
@@ -669,8 +707,9 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
-        let forbidden = record(
+        let forbidden = record_as(
             &ledger,
+            transaction_id(2),
             input(
                 day(2026, 1, 15),
                 vec![line(
@@ -900,6 +939,57 @@ pub(crate) mod tests {
                 credit: 1_000
             }
         );
+    }
+
+    #[tokio::test]
+    async fn answers_a_retry_the_same_after_the_transaction_changed_and_its_year_closed() {
+        let ledger = ledger();
+        let bob = Principal::new(UserId::new("bob").unwrap(), vec![tenant(TENANT_A)]);
+        let books = add_books(&ledger).await;
+        let content = |amount| {
+            let line = journal(books.clone(), id_of("現金"), amount);
+            input(day(2026, 1, 15), vec![line])
+        };
+        record(&ledger, content(1_000)).await.unwrap();
+        delete_transaction(
+            &ledger,
+            &alice(),
+            &tenant(TENANT_A),
+            transaction_id(1),
+            RevisionNumber::FIRST,
+            at(2),
+        )
+        .await
+        .unwrap();
+        delete_account_title(&ledger, &alice(), &tenant(TENANT_A), books.clone())
+            .await
+            .unwrap();
+        let closed = OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt)
+            .close(UserId::new("alice").unwrap(), at(3));
+        ledger.put_fiscal_year(&tenant(TENANT_A), closed.into());
+
+        let retry = record(&ledger, content(1_000)).await.unwrap();
+        let other_content = record(&ledger, content(1_200)).await;
+        let other_user = record_transaction(
+            &ledger,
+            &bob,
+            &tenant(TENANT_A),
+            transaction_id(1),
+            content(1_000),
+            at(4),
+        )
+        .await;
+
+        assert_eq!(
+            Some(retry.transaction),
+            stored(&ledger, &transaction_id(1)).await
+        );
+        assert_eq!(retry.names.account_titles[&books], "書籍代");
+        let taken = Err(E::IdTaken(TransactionIdTakenError {
+            id: transaction_id(1),
+        }));
+        assert_eq!(other_content, taken);
+        assert_eq!(other_user, taken);
     }
 
     #[tokio::test]

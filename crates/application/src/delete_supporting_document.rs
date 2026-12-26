@@ -67,7 +67,7 @@ mod tests {
     use crate::list_supporting_documents::list_supporting_documents;
     use crate::record_transaction::ContentInput;
     use crate::record_transaction::tests::{
-        alice, at, day, ledger, record, supplies, transaction_id,
+        alice, at, day, ledger, record, record_as, supplies, transaction_id,
     };
     use crate::upload_supporting_document::tests::{add_document, document_id};
 
@@ -131,7 +131,7 @@ mod tests {
             download_supporting_document(&ledger, &alice(), &tenant(TENANT_A), id.clone(), at(3))
                 .await;
         assert!(download.is_ok(), "{download:?}");
-        let named = record(&ledger, evidenced(&[&id])).await;
+        let named = record_as(&ledger, transaction_id(2), evidenced(&[&id])).await;
         assert!(named.is_err(), "{named:?}");
     }
 
