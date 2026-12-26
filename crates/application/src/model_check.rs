@@ -13,13 +13,15 @@ use std::pin::pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
+use domain::account_title::TaxCategory;
 use domain::fiscal_year::{ConsumptionTaxMethod, FiscalYear, OpenFiscalYear};
-use domain::ids::{FiscalYearId, PartnerId, RevisionNumber, TransactionId};
+use domain::ids::{AccountTitleId, FiscalYearId, PartnerId, RevisionNumber, TransactionId};
 use domain::monthly_summary::{AccountTitleTotals, Month, SideTotals, summary_deltas};
 use domain::name::Name;
 use domain::partner::Partner;
 use domain::transaction::{Revision, Transaction};
 
+use crate::add_account_title::add_account_title;
 use crate::change_account_title::delete_account_title;
 use crate::change_fiscal_year::{close_fiscal_year, reopen_fiscal_year};
 use crate::change_partner::{ChangePartnerError, delete_partner, rename_partner};
@@ -29,6 +31,7 @@ use crate::create_partner::{CreatePartnerError, create_partner};
 use crate::delete_supporting_document::delete_supporting_document;
 use crate::fakes::{InMemoryBooks, InMemoryLedger};
 use crate::fixtures::{TENANT_A, tenant};
+use crate::general_ledger::get_general_ledger;
 use crate::ports::{Books, Ledger, Stored};
 use crate::record_transaction::tests::{
     add_books, add_partner, add_tag, alice, at, day, id_of, input, journal, ledger, record,
@@ -37,6 +40,7 @@ use crate::record_transaction::tests::{
 use crate::record_transaction::{
     ContentInput, NamedTransaction, WriteTransactionError, record_transaction,
 };
+use crate::trial_balance::get_trial_balance;
 use crate::upload_supporting_document::tests::add_document;
 use explorer::{Run, Task, Verdict, Violation, explore};
 use stepped_ledger::{Mutation, SteppedLedger};
@@ -624,4 +628,58 @@ fn resend_while_deleting<F: Future<Output = Verdict> + 'static>(
             }),
         ],
     }
+}
+
+/// Reads balances with `read` while an account title is added and booked to.
+fn balances_while_an_account_title_is_added<F: Future<Output = Verdict> + 'static>(
+    read: impl FnOnce(SteppedLedger) -> F,
+) -> Run {
+    let ledger = stepped(ledger(), None);
+    Run {
+        invariant: sound_books(&ledger.ledger),
+        tasks: vec![
+            task("read", &ledger, read),
+            task("write", &ledger, |ledger| async move {
+                let id: AccountTitleId = "expense_own-1".parse().unwrap();
+                let name = Name::new("書籍代").unwrap();
+                let (line, tax) = ("otherExpenses", Some(TaxCategory::Taxable10));
+                let (alice, tenant) = (alice(), tenant(TENANT_A));
+                accept(
+                    add_account_title(&ledger, &alice, &tenant, id.clone(), name, line, tax).await,
+                    |_| false,
+                )?;
+                let line = journal(id, id_of("現金"), 7);
+                let content = input(day(2026, 1, 15), vec![line]);
+                accept(send(&ledger, transaction_id(1), content).await, |_| false)
+            }),
+        ],
+    }
+}
+
+#[test]
+fn a_trial_balance_is_read_while_an_account_title_is_added_and_booked_to() {
+    assert_holds(|| {
+        balances_while_an_account_title_is_added(|ledger| async move {
+            let read = get_trial_balance(&ledger, &alice(), &tenant(TENANT_A), year(2026)).await;
+            if let Ok(balance) = &read
+                && balance.totals.debit != balance.totals.credit
+            {
+                return Err(format!("the trial balance does not balance: {balance:?}"));
+            }
+            accept(read, |_| false)
+        })
+    });
+}
+
+#[test]
+fn a_general_ledger_is_read_while_an_account_title_is_added_and_booked_to() {
+    assert_holds(|| {
+        balances_while_an_account_title_is_added(|ledger| async move {
+            let (alice, tenant, cash) = (alice(), tenant(TENANT_A), id_of("現金"));
+            accept(
+                get_general_ledger(&ledger, &alice, &tenant, year(2026), cash).await,
+                |_| false,
+            )
+        })
+    });
 }
