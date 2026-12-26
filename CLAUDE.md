@@ -17,6 +17,7 @@ Run every command inside `nix develop`, which provides the Rust toolchain.
 | `cargo fmt --all` | Formats the Rust code; `nix fmt` formats Rust and Nix together |
 | `cargo lambda build --release --x86-64 --output-format zip -p mcp-app-aws-lambda` | Builds the Lambda zip. The function is x86_64 because the Nix toolchain has no aarch64 standard library. |
 | `cd infra/terraform/environments/<env> && terraform apply` | Deploys the `dev` or `prd` stack to `ap-northeast-1`. Both call the module `infra/terraform/modules/ledgy`, which names every resource `ledgy-<env>`. Each environment's state is local to its directory and gitignored. |
+| `crates/aws-adapter/tla/check.sh` | Checks the TLA+ model of the DynamoDB condition expressions with TLC, in about a minute. CI does not run it: run it when you change a condition expression, and change the model with it. |
 | `infra/terraform/check-tenant-isolation.sh [<env>]` | Evaluates the tenant role's policy in `dev` (the default) or `prd` with the IAM policy simulator: own tenant allowed, other tenants and deletes denied |
 
 ## Architecture (Clean Architecture)
