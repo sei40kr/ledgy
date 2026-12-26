@@ -29,3 +29,5 @@ pub mod upload_supporting_document;
 
 #[cfg(test)]
 mod fixtures;
+#[cfg(test)]
+mod model_check;
