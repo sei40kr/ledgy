@@ -20,19 +20,24 @@ use domain::name::Name;
 use domain::partner::Partner;
 use domain::transaction::{Revision, Transaction};
 
+use crate::change_account_title::delete_account_title;
 use crate::change_fiscal_year::{close_fiscal_year, reopen_fiscal_year};
 use crate::change_partner::{ChangePartnerError, delete_partner, rename_partner};
+use crate::change_tag::delete_tag;
 use crate::change_transaction::{delete_transaction, update_transaction};
 use crate::create_partner::{CreatePartnerError, create_partner};
+use crate::delete_supporting_document::delete_supporting_document;
 use crate::fakes::{InMemoryBooks, InMemoryLedger};
 use crate::fixtures::{TENANT_A, tenant};
 use crate::ports::{Books, Ledger, Stored};
 use crate::record_transaction::tests::{
-    add_partner, alice, at, day, ledger, record, supplies, transaction_id,
+    add_books, add_partner, add_tag, alice, at, day, id_of, input, journal, ledger, record,
+    supplies, transaction_id,
 };
 use crate::record_transaction::{
     ContentInput, NamedTransaction, WriteTransactionError, record_transaction,
 };
+use crate::upload_supporting_document::tests::add_document;
 use explorer::{Run, Task, Verdict, Violation, explore};
 use stepped_ledger::{Mutation, SteppedLedger};
 
@@ -371,6 +376,38 @@ fn a_reference_while_its_partner_changes(mutation: Option<Mutation>) -> Run {
     }
 }
 
+/// Judges sending transaction 1 again: refusing it is wrong once it is
+/// stored, and an answer names everything the transaction does.
+fn judge_resend(
+    ledger: &InMemoryLedger,
+    result: Result<NamedTransaction, WriteTransactionError>,
+) -> Verdict {
+    let NamedTransaction { transaction, names } = match result {
+        Ok(named) => named,
+        Err(refusal) => {
+            let stored = now(books(ledger).transaction(&transaction_id(1))).unwrap();
+            return match stored {
+                Some(_) => Err(format!("refused though stored: {refusal:?}")),
+                None => Ok(()),
+            };
+        }
+    };
+    let references = transaction.current().content.own_references();
+    let named = references
+        .account_titles
+        .iter()
+        .all(|id| names.account_titles.contains_key(id))
+        && references
+            .partners
+            .iter()
+            .all(|id| names.partners.contains_key(id));
+    if named {
+        Ok(())
+    } else {
+        Err("the answer leaves a reference unnamed".to_owned())
+    }
+}
+
 #[test]
 fn concurrent_writes_and_a_closing_keep_the_books_sound() {
     assert_holds(|| {
@@ -472,4 +509,119 @@ fn only_one_of_two_changes_based_on_one_revision_is_written() {
             ],
         }
     });
+}
+
+#[test]
+fn a_transaction_sent_twice_is_never_refused_once_stored_while_its_year_closes() {
+    assert_holds(|| {
+        let ledger = stepped(ledger(), None);
+        let send = |name| {
+            task(name, &ledger, |ledger| async move {
+                let content = supplies(day(2026, 1, 15), 7);
+                let sent = send(&ledger, transaction_id(1), content).await;
+                judge_resend(&ledger.ledger, sent)
+            })
+        };
+        Run {
+            invariant: sound_books(&ledger.ledger),
+            tasks: vec![send("send"), send("resend"), closing(&ledger)],
+        }
+    });
+}
+
+#[test]
+fn a_stored_transaction_sent_again_is_returned_while_its_account_title_is_deleted() {
+    assert_holds(|| {
+        let ledger = ledger();
+        let title = now(add_books(&ledger));
+        let line = journal(title.clone(), id_of("現金"), 7);
+        let content = input(day(2026, 1, 15), vec![line]);
+        resend_while_deleting(ledger, content, |ledger| async move {
+            let (alice, tenant) = (alice(), tenant(TENANT_A));
+            accept(
+                delete_account_title(&ledger, &alice, &tenant, title).await,
+                |_| false,
+            )
+        })
+    });
+}
+
+#[test]
+fn a_stored_transaction_sent_again_is_returned_while_its_partner_is_deleted() {
+    assert_holds(|| {
+        let ledger = ledger();
+        let id = now(add_partner(&ledger, "p-1"));
+        let content = naming(&["p-1"], supplies(day(2026, 1, 15), 7));
+        resend_while_deleting(ledger, content, |ledger| async move {
+            let (alice, tenant) = (alice(), tenant(TENANT_A));
+            accept(delete_partner(&ledger, &alice, &tenant, id).await, |_| {
+                false
+            })
+        })
+    });
+}
+
+#[test]
+fn a_stored_transaction_sent_again_is_returned_while_its_tag_is_deleted() {
+    assert_holds(|| {
+        let ledger = ledger();
+        let id = now(add_tag(&ledger, "g-1"));
+        let content = ContentInput {
+            tags: BTreeSet::from([id.clone()]),
+            ..supplies(day(2026, 1, 15), 7)
+        };
+        resend_while_deleting(ledger, content, |ledger| async move {
+            let (alice, tenant) = (alice(), tenant(TENANT_A));
+            accept(delete_tag(&ledger, &alice, &tenant, id).await, |_| false)
+        })
+    });
+}
+
+#[test]
+fn a_stored_transaction_sent_again_is_returned_while_its_supporting_document_is_deleted() {
+    assert_holds(|| {
+        let ledger = ledger();
+        let id = now(add_document(&ledger, "d-1"));
+        let content = ContentInput {
+            supporting_documents: BTreeSet::from([id.clone()]),
+            ..supplies(day(2026, 1, 15), 7)
+        };
+        resend_while_deleting(ledger, content, |ledger| async move {
+            let (alice, tenant) = (alice(), tenant(TENANT_A));
+            accept(
+                delete_supporting_document(&ledger, &alice, &tenant, id).await,
+                |_| false,
+            )
+        })
+    });
+}
+
+/// Sends transaction 1, already stored with `content`, again while an update
+/// drops what it names and `delete` then deletes that.
+fn resend_while_deleting<F: Future<Output = Verdict> + 'static>(
+    ledger: InMemoryLedger,
+    content: ContentInput,
+    delete: impl FnOnce(SteppedLedger) -> F + 'static,
+) -> Run {
+    now(record(&ledger, content.clone())).unwrap();
+    let ledger = stepped(ledger, None);
+    Run {
+        invariant: sound_books(&ledger.ledger),
+        tasks: vec![
+            task("resend", &ledger, |ledger| async move {
+                let sent = send(&ledger, transaction_id(1), content).await;
+                judge_resend(&ledger.ledger, sent)
+            }),
+            task("delete", &ledger, |ledger| async move {
+                let (alice, tenant) = (alice(), tenant(TENANT_A));
+                let (id, base) = (transaction_id(1), RevisionNumber::FIRST);
+                let other = supplies(day(2026, 1, 15), 8);
+                accept(
+                    update_transaction(&ledger, &alice, &tenant, id, base, other, at(2)).await,
+                    |_| false,
+                )?;
+                delete(ledger).await
+            }),
+        ],
+    }
 }
