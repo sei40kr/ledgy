@@ -1,24 +1,4 @@
 ------------------------- MODULE ConditionalWrites -------------------------
-(* The condition expressions of aws-adapter. Each action is one
-   TransactWriteItems call:
-
-     AddOwnItem, RenameOwnItem, DeleteOwnItem   own.rs add, rename, delete
-       LockFree (CheckLock)                     LOCK_FREE
-       Unused (CheckName, CheckRefs)            UNCHANGED_AND_UNUSED
-     WriteTransaction                           transactions.rs write
-       Based (CheckBase)                        revision = :base, and
-                                                attribute_not_exists(sk) on
-                                                the revision's item
-       YearUnchanged (CheckYear)                fiscal_years::UNCHANGED
-       Live                                     deleted = :false in count
-     Send "createYear", "register"              lib.rs put_new
-     Send "closeOrReopen"                       lib.rs update_fiscal_year
-     Send "deleteDoc" (CheckRefs)               lib.rs delete_supporting_document
-     Resend (ResendsCarryToken)                 own.rs transact
-
-   There are no reads: a write may carry any value that was ever current,
-   which covers every stale read. Left out are amounts, the consumption tax
-   method, and uploads. *)
 EXTENDS Integers, Sequences, FiniteSets, TLC
 
 CONSTANTS
@@ -84,7 +64,7 @@ Release(l, n) ==
 
 LockFree(n) == IF ~CheckLock \/ lock[n] = None THEN TRUE ELSE lock[n].released
 
-Unused(i, name) ==
+UnchangedAndUnused(i, name) ==
   /\ Live(i)
   /\ CheckName => item[i].name = name
   /\ CheckRefs => refs[i] = 0
@@ -98,14 +78,14 @@ AddOwnItem(i, name) ==
 
 RenameOwnItem(i, old, new) ==
   /\ old # new
-  /\ Unused(i, old)
+  /\ UnchangedAndUnused(i, old)
   /\ LockFree(new)
   /\ item' = [item EXCEPT ![i].name = new]
   /\ lock' = Release([lock EXCEPT ![new] = Held(i)], old)
   /\ UNCHANGED <<doc, refs, hist, dead, closings, sums, sdk>>
 
 DeleteOwnItem(i, name) ==
-  /\ Unused(i, name)
+  /\ UnchangedAndUnused(i, name)
   /\ item' = [item EXCEPT ![i].deleted = TRUE]
   /\ lock' = Release(lock, name)
   /\ UNCHANGED <<doc, refs, hist, dead, closings, sums, sdk>>
@@ -144,25 +124,25 @@ WriteTransaction(t, base, next, delete) ==
 
 -----------------------------------------------------------------------------
 Calls ==
-  [do : {"createYear"}, key : Years, read : {0}]
-  \cup [do : {"closeOrReopen"}, key : Years, read : 0..(MaxClosings - 1)]
-  \cup [do : {"register", "deleteDoc"}, key : Docs, read : {0}]
+  [do : {"create_fiscal_year"}, key : Years, read : {0}]
+  \cup [do : {"update_fiscal_year"}, key : Years, read : 0..(MaxClosings - 1)]
+  \cup [do : {"add_supporting_document", "delete_supporting_document"}, key : Docs, read : {0}]
 
 Holds(call) ==
-  CASE call.do = "createYear" -> closings[call.key] = Absent
-    [] call.do = "closeOrReopen" -> closings[call.key] = call.read
-    [] call.do = "register" -> doc[call.key] = "unregistered"
-    [] call.do = "deleteDoc" ->
+  CASE call.do = "create_fiscal_year" -> closings[call.key] = Absent
+    [] call.do = "update_fiscal_year" -> closings[call.key] = call.read
+    [] call.do = "add_supporting_document" -> doc[call.key] = "unregistered"
+    [] call.do = "delete_supporting_document" ->
          Live(call.key) /\ (CheckRefs => refs[call.key] = 0)
 
 Apply(call) ==
-  /\ CASE call.do = "createYear" ->
+  /\ CASE call.do = "create_fiscal_year" ->
             closings' = [closings EXCEPT ![call.key] = 0] /\ UNCHANGED doc
-       [] call.do = "closeOrReopen" ->
+       [] call.do = "update_fiscal_year" ->
             closings' = [closings EXCEPT ![call.key] = @ + 1] /\ UNCHANGED doc
-       [] call.do = "register" ->
+       [] call.do = "add_supporting_document" ->
             doc' = [doc EXCEPT ![call.key] = "live"] /\ UNCHANGED closings
-       [] call.do = "deleteDoc" ->
+       [] call.do = "delete_supporting_document" ->
             doc' = [doc EXCEPT ![call.key] = "deleted"] /\ UNCHANGED closings
   /\ UNCHANGED <<item, refs, lock, hist, dead, sums>>
 
