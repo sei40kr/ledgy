@@ -10,7 +10,6 @@ pkgs.mkShell {
     rustfmt
     cargo-lambda
     terraform
-    tlaplus
   ];
 
   shellHook = ''
