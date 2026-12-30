@@ -18,6 +18,8 @@
 //! its current revision's attributes and adds:
 //!
 //! - `deleted` (boolean).
+//! - `system_origin` (string, its spelling): the feature that made the
+//!   transaction, absent when a user did.
 //! - `account_title_ids` (string set): every account title its lines book
 //!   to, which a listing filters on.
 //! - `live_date_id` (string), `<YYYY-MM-DD>#<transaction ID>`, only while the
@@ -68,8 +70,8 @@ use domain::ids::{
 use domain::money::{MonetaryAmount, PositiveMonetaryAmount};
 use domain::monthly_summary::{AccountTitleTotals, Month, MonthlySummary, SideTotals};
 use domain::transaction::{
-    DeletedTransaction, Line, LineSides, LiveTransaction, Revision, Side, Transaction,
-    TransactionContent,
+    DeletedTransaction, Line, LineSides, LiveTransaction, Origin, Revision, Side, SystemOrigin,
+    Transaction, TransactionContent,
 };
 
 use crate::item::{Item, list, malformed, number, s, string};
@@ -206,6 +208,9 @@ impl DynamoDbBooks {
                 AttributeValue::Ss(account_title_ids),
             ),
         ]);
+        if let Some(origin) = transaction.origin().system() {
+            item.insert("system_origin".to_owned(), s(origin.spelling()));
+        }
         if let Transaction::Live(_) = transaction {
             item.insert(
                 "live_date_id".to_owned(),
@@ -497,15 +502,35 @@ pub(crate) fn transaction(item: &Item) -> Result<Transaction, StorageError> {
         .and_then(|id| TransactionId::new(id).ok())
         .ok_or_else(|| malformed(item, "the sort key holds no transaction ID"))?;
     let current = revision(item)?;
+    let origin = origin(item)?;
     let deleted = item
         .get("deleted")
         .and_then(|deleted| deleted.as_bool().ok())
         .ok_or_else(|| malformed(item, "no boolean attribute deleted"))?;
     Ok(if *deleted {
-        DeletedTransaction { id, current }.into()
+        DeletedTransaction {
+            id,
+            origin,
+            current,
+        }
+        .into()
     } else {
-        LiveTransaction { id, current }.into()
+        LiveTransaction {
+            id,
+            origin,
+            current,
+        }
+        .into()
     })
+}
+
+fn origin(item: &Item) -> Result<Origin, StorageError> {
+    if !item.contains_key("system_origin") {
+        return Ok(Origin::User);
+    }
+    SystemOrigin::from_spelling(string(item, "system_origin")?)
+        .map(Origin::System)
+        .ok_or_else(|| malformed(item, "unknown system origin"))
 }
 
 pub(crate) fn revision(item: &Item) -> Result<Revision, StorageError> {
@@ -683,6 +708,7 @@ mod tests {
     fn recorded(n: u8, date: NaiveDate) -> LiveTransaction {
         LiveTransaction::create(
             transaction_id(n),
+            Origin::User,
             content(date),
             UserId::new("u-1").unwrap(),
             DateTime::from_timestamp(1_767_225_600, 0).unwrap(),
@@ -710,7 +736,7 @@ mod tests {
     fn deletion() -> TransactionWrite {
         let recorded = recorded(1, date(1, 15));
         let previous = Some(&recorded.current.content);
-        let deleted = recorded.delete(
+        let deleted = recorded.clone().by_user().unwrap().delete(
             UserId::new("u-2").unwrap(),
             DateTime::from_timestamp(1_767_225_601, 500_000_000).unwrap(),
         );
@@ -1002,6 +1028,7 @@ mod tests {
         .unwrap();
         let recorded = LiveTransaction::create(
             transaction_id(1),
+            Origin::User,
             content,
             UserId::new("u-1").unwrap(),
             DateTime::from_timestamp(1_767_225_600, 0).unwrap(),
@@ -1125,6 +1152,45 @@ mod tests {
                 write.transaction.current().clone()
             ])
         );
+    }
+
+    #[tokio::test]
+    async fn keeps_which_feature_made_a_transaction_through_its_deletion() {
+        let live = LiveTransaction::create(
+            transaction_id(1),
+            SystemOrigin::Test,
+            content(date(1, 15)),
+            UserId::new("u-1").unwrap(),
+            DateTime::from_timestamp(1_767_225_600, 0).unwrap(),
+        );
+        let deleted = live.delete(
+            UserId::new("u-2").unwrap(),
+            DateTime::from_timestamp(1_767_225_601, 0).unwrap(),
+        );
+        let books = books(&[]).await;
+
+        for written in [Transaction::from(live), deleted.into()] {
+            let item = books.transaction_item(&written);
+            assert_eq!(item["system_origin"], s("test"));
+            assert_eq!(transaction(&item), Ok(written));
+        }
+    }
+
+    #[tokio::test]
+    async fn reads_a_transaction_that_names_no_origin_as_a_users() {
+        let item = indexed(1, date(1, 15)).await;
+
+        assert!(!item.contains_key("system_origin"));
+        assert_eq!(transaction(&item).unwrap().origin(), Origin::User);
+    }
+
+    #[tokio::test]
+    async fn refuses_an_origin_it_does_not_know_instead_of_reading_a_users_transaction() {
+        let mut item = indexed(1, date(1, 15)).await;
+        for unknown in [s("unknown"), AttributeValue::Bool(true)] {
+            item.insert("system_origin".to_owned(), unknown);
+            assert!(transaction(&item).is_err());
+        }
     }
 
     /// The item of live transaction `n`, dated `date`.

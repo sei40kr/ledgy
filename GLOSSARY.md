@@ -24,6 +24,10 @@ _Avoid_: Locking, finalizing
 One business event in a **Tenant**'s books, written as **Lines** whose debits and credits balance.
 _Avoid_: Journal entry, voucher, draft
 
+**System Transaction**:
+A **Transaction** a feature of Ledgy made on its own. It keeps which feature made it, and only that feature updates or deletes it: no **Member** changes anything about it, its **Partners**, **Tags**, and **Supporting Documents** included. In every other way it is a Transaction like any other.
+_Avoid_: Automatic journal entry, generated transaction, locked transaction
+
 **Line**:
 One row of a **Transaction**: a debit side, a credit side, or both, plus one memo. A side names an account title, a positive amount, and a tax category its account title allows.
 _Avoid_: Posting, entry, split

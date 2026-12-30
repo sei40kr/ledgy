@@ -210,6 +210,7 @@ mod tests {
     use super::*;
     use crate::fixtures::*;
     use crate::transaction::Line;
+    use crate::transaction::Origin;
 
     fn activity(
         account_title: AccountTitle,
@@ -324,8 +325,15 @@ mod tests {
 
     #[test]
     fn runs_the_balance_of_one_account_title_by_date_then_id() {
-        let transaction =
-            |n, content| LiveTransaction::create(transaction_id(n), content, user("alice"), at(0));
+        let transaction = |n, content| {
+            LiveTransaction::create(
+                transaction_id(n),
+                Origin::User,
+                content,
+                user("alice"),
+                at(0),
+            )
+        };
         let cash = cash();
         let late = transaction(
             1,

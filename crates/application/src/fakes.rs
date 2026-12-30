@@ -16,7 +16,7 @@ use domain::monthly_summary::{AccountTitleTotals, Month, MonthlySummary, SideTot
 use domain::partner::Partner;
 use domain::supporting_document::{LiveSupportingDocument, SupportingDocument};
 use domain::tag::Tag;
-use domain::transaction::{LiveTransaction, OwnReferences, Revision, Transaction};
+use domain::transaction::{LiveTransaction, Origin, OwnReferences, Revision, Transaction};
 
 use crate::ports::{
     AddError, Books, CreateError, Ledger, OwnItem, OwnItems, Position, RenameError, SignedRequest,
@@ -38,6 +38,7 @@ struct State {
     transactions: BTreeMap<(TenantId, TransactionId), Vec<Revision>>,
     /// Whether each stored transaction is deleted.
     deleted: BTreeMap<(TenantId, TransactionId), bool>,
+    origins: BTreeMap<(TenantId, TransactionId), Origin>,
     summaries: BTreeMap<(TenantId, Month), AccountTitleTotals>,
     uploads: BTreeMap<(TenantId, SupportingDocumentId), LiveSupportingDocument>,
     supporting_documents: Own<SupportingDocumentId, LiveSupportingDocument>,
@@ -209,14 +210,17 @@ impl State {
     fn current(&self, key: &(TenantId, TransactionId)) -> Option<Transaction> {
         let revision = self.transactions.get(key)?.last()?.clone();
         let id = key.1.clone();
+        let origin = self.origins[key];
         Some(if self.deleted[key] {
             Transaction::Deleted(domain::transaction::DeletedTransaction {
                 id,
+                origin,
                 current: revision,
             })
         } else {
             Transaction::Live(LiveTransaction {
                 id,
+                origin,
                 current: revision,
             })
         })
@@ -351,6 +355,16 @@ impl InMemoryLedger {
         state
             .fiscal_years
             .insert((tenant_id.clone(), year.id()), year);
+    }
+
+    /// Stores `transaction` alone: it counts toward no summary and references
+    /// nothing.
+    pub fn put_transaction(&self, tenant_id: &TenantId, transaction: LiveTransaction) {
+        let mut state = self.state.lock().unwrap();
+        let key = (tenant_id.clone(), transaction.id);
+        state.origins.insert(key.clone(), transaction.origin);
+        state.deleted.insert(key.clone(), false);
+        state.transactions.insert(key, vec![transaction.current]);
     }
 }
 
@@ -665,6 +679,9 @@ impl Books for InMemoryBooks {
         let key = (tenant_id.clone(), write.transaction.id().clone());
         let deleted = matches!(write.transaction, Transaction::Deleted(_));
         state.deleted.insert(key.clone(), deleted);
+        state
+            .origins
+            .insert(key.clone(), write.transaction.origin());
         state
             .transactions
             .entry(key)

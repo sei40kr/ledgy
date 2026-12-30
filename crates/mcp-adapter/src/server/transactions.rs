@@ -12,7 +12,8 @@ use chrono::{NaiveDate, SecondsFormat, Utc};
 use domain::ids::{RevisionNumber, TransactionId};
 use domain::money::{MAX_SAFE_YEN, MonetaryAmount, PositiveMonetaryAmount};
 use domain::transaction::{
-    Line, LineSides, MAX_LINES, Side, Transaction, TransactionContent, TransactionContentError,
+    Line, LineSides, MAX_LINES, Side, SystemOrigin, Transaction, TransactionContent,
+    TransactionContentError,
 };
 use http::request::Parts;
 use rmcp::{
@@ -175,7 +176,7 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
     }
 
     #[tool(
-        description = "Correct a transaction by replacing its date, lines, partners, tags, and supporting documents. The change is recorded as the next revision, and the earlier revisions stay readable. Both the date it had and the new date must fall in open fiscal years."
+        description = "Correct a transaction by replacing its date, lines, partners, tags, and supporting documents. The change is recorded as the next revision, and the earlier revisions stay readable. Both the date it had and the new date must fall in open fiscal years. A transaction with a systemOrigin is refused."
     )]
     async fn update_transaction(
         &self,
@@ -200,7 +201,7 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
     }
 
     #[tool(
-        description = "Delete a transaction. Nothing is erased: the deletion is recorded as the next revision, and the transaction stops counting toward the books. Its date must fall in an open fiscal year."
+        description = "Delete a transaction. Nothing is erased: the deletion is recorded as the next revision, and the transaction stops counting toward the books. Its date must fall in an open fiscal year. A transaction with a systemOrigin is refused."
     )]
     async fn delete_transaction(
         &self,
@@ -223,7 +224,7 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
     }
 
     #[tool(
-        description = "Get a transaction, live or deleted, with every revision: what each recorded, who recorded it and when, and whether it recorded, updated, or deleted the transaction."
+        description = "Get a transaction, live or deleted, with every revision: what each recorded, who recorded it and when, and whether it recorded, updated, or deleted the transaction. systemOrigin names the feature that made the transaction automatically, which no user can update or delete, and is null when a user made it."
     )]
     async fn get_transaction(
         &self,
@@ -244,7 +245,7 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
     }
 
     #[tool(
-        description = "List live transactions by date and then ID, optionally only those between two dates or with a side on an account title, naming a partner, or naming a tag. When more remain, nextCursor continues the list. A transaction just written may take a moment to appear."
+        description = "List live transactions by date and then ID, optionally only those between two dates or with a side on an account title, naming a partner, or naming a tag. When more remain, nextCursor continues the list. A transaction just written may take a moment to appear. systemOrigin names the feature that made a transaction automatically, which no user can update or delete, and is null when a user made it."
     )]
     async fn list_transactions(
         &self,
@@ -437,6 +438,10 @@ fn written(
             "取引「{}」は削除されているため、変更できません。",
             error.id.as_str()
         ),
+        E::SystemTransaction(error) => format!(
+            "取引「{}」はシステムが自動で作成した取引のため、変更も削除もできません。",
+            error.id.as_str()
+        ),
         E::StaleRevision(error) => format!(
             "取引「{}」のリビジョン{}は最新ではありません。最新のリビジョン{}を確認してから、もう一度お試しください。",
             error.id.as_str(),
@@ -484,6 +489,7 @@ fn transaction(transaction: &Transaction, names: &Names) -> Value {
     let mut value = content_value(&current.content, names);
     value["id"] = json!(transaction.id().as_str());
     value["revision"] = json!(current.number.get());
+    value["systemOrigin"] = json!(transaction.origin().system().map(SystemOrigin::spelling));
     value["deleted"] = json!(matches!(transaction, Transaction::Deleted(_)));
     value
 }
@@ -560,9 +566,13 @@ fn side_value(side: &Side, names: &Names) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use application::fakes::InMemoryLedger;
+    use domain::account_title::TaxCategory;
     use domain::fiscal_year::{ConsumptionTaxMethod, OpenFiscalYear};
-    use domain::ids::{FiscalYearId, TenantId};
+    use domain::ids::{FiscalYearId, TenantId, UserId};
+    use domain::transaction::{LiveTransaction, Origin};
 
     use crate::server::supporting_documents::tests::uploaded;
     use crate::testing::{INVALID_PARAMS, TENANT_A, TENANT_B, answer, call, error, refusal};
@@ -612,6 +622,7 @@ mod tests {
         let expected = json!({
             "id": ID,
             "revision": 1,
+            "systemOrigin": null,
             "deleted": false,
             "date": "2026-01-15",
             "lines": [{
@@ -768,6 +779,74 @@ mod tests {
         assert_eq!(revisions[0]["lines"], found["lines"]);
         let at = revisions[1]["recordedAt"].as_str().unwrap();
         assert!(chrono::DateTime::parse_from_rfc3339(at).is_ok(), "{at}");
+    }
+
+    fn system_transaction() -> LiveTransaction {
+        let yen = |n| PositiveMonetaryAmount::new(MonetaryAmount::new(n).unwrap()).unwrap();
+        let side = |id: &str| {
+            record_transaction::side(id.parse().unwrap(), yen(1_000), TaxCategory::OutOfScope)
+                .unwrap()
+        };
+        let line = Line {
+            sides: LineSides::Both {
+                debit: side("expense_supplies"),
+                credit: side("asset_cash"),
+            },
+            memo: String::new(),
+        };
+        let content = TransactionContent::new(
+            date("2026-01-15").unwrap(),
+            vec![line],
+            BTreeSet::new(),
+            BTreeSet::new(),
+            BTreeSet::new(),
+        )
+        .unwrap();
+        LiveTransaction::create(
+            transaction_id(ID.to_owned()).unwrap(),
+            Origin::System(SystemOrigin::Test),
+            content,
+            UserId::new("u-1").unwrap(),
+            Utc::now(),
+        )
+    }
+
+    #[tokio::test]
+    async fn shows_a_system_transaction_as_one_and_refuses_to_change_it_as_a_tool_error() {
+        let ledger = ledger();
+        ledger.put_transaction(&TenantId::new(TENANT_A).unwrap(), system_transaction());
+        let key = json!({ "tenantId": TENANT_A, "transactionId": ID });
+        let mut correction = supplies(1_200);
+        correction["baseRevision"] = json!(1);
+        let mut deletion = key.clone();
+        deletion["baseRevision"] = json!(1);
+
+        let updated = call(&ledger, "update_transaction", correction).await;
+        let deleted = call(&ledger, "delete_transaction", deletion).await;
+        let found = answer(&call(&ledger, "get_transaction", key).await);
+        let listed = call(
+            &ledger,
+            "list_transactions",
+            json!({ "tenantId": TENANT_A }),
+        )
+        .await;
+
+        let message =
+            format!("取引「{ID}」はシステムが自動で作成した取引のため、変更も削除もできません。");
+        assert_eq!(refusal(&updated), message);
+        assert_eq!(refusal(&deleted), message);
+        assert_eq!(
+            (
+                &found["revision"],
+                &found["deleted"],
+                &found["systemOrigin"]
+            ),
+            (&json!(1), &json!(false), &json!("test"))
+        );
+        assert_eq!(
+            answer(&listed)["transactions"][0]["systemOrigin"],
+            json!("test")
+        );
     }
 
     #[tokio::test]

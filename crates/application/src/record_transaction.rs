@@ -16,8 +16,8 @@ use domain::monthly_summary::summary_deltas;
 use domain::standard_account_titles::standard_account_titles;
 use domain::supporting_document::SupportingDocument;
 use domain::transaction::{
-    Line, LiveTransaction, Side, Transaction, TransactionContent, TransactionContentError,
-    reference_changes,
+    Line, LiveTransaction, Revision, Side, Transaction, TransactionContent,
+    TransactionContentError, UserOrigin, reference_changes,
 };
 
 use crate::change_account_title::AccountTitleNotFoundError;
@@ -88,16 +88,23 @@ pub struct StaleRevisionError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TooManyChangesError;
 
+/// The system made the transaction, so no user updates or deletes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemTransactionError {
+    pub id: TransactionId,
+}
+
 /// Why a write to a transaction was refused. Only recording refuses with
-/// `IdTaken`, and only updating and deleting with `NotFound`, `Deleted`, and
-/// `StaleRevision`. Deleting parses no content, so it refuses with none of
-/// `AccountTitleNotFound` to `Invalid`.
+/// `IdTaken`, and only updating and deleting with `NotFound`, `Deleted`,
+/// `SystemTransaction`, and `StaleRevision`. Deleting parses no content, so it
+/// refuses with none of `AccountTitleNotFound` to `Invalid`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteTransactionError {
     NotAMember(NotAMemberError),
     IdTaken(TransactionIdTakenError),
     NotFound(TransactionNotFoundError),
     Deleted(TransactionDeletedError),
+    SystemTransaction(SystemTransactionError),
     StaleRevision(StaleRevisionError),
     AccountTitleNotFound(AccountTitleNotFoundError),
     TaxCategoryNotAllowed(TaxCategoryNotAllowedError),
@@ -136,27 +143,26 @@ pub async fn record_transaction<L: Ledger>(
     let books = open(ledger, principal, tenant_id).await?;
     let own = books.own_items().await.map_err(E::Storage)?;
     let content = content(input, &own)?;
-    let year = open_year(&books, FiscalYearId::of(content.date())).await?;
-    let recorded: Transaction =
-        LiveTransaction::create(id, content, principal.user_id().clone(), at).into();
-    let names = Names::new(&own);
-    match commit(
-        &books,
-        change(None, recorded.clone(), vec![year]),
-        names.clone(),
-    )
-    .await
-    {
-        Err(E::IdTaken(_)) => Ok(NamedTransaction {
-            transaction: retried(&books, &recorded).await?,
-            names,
-        }),
+    let recorded =
+        LiveTransaction::create(id, UserOrigin, content, principal.user_id().clone(), at);
+    Ok(NamedTransaction {
+        transaction: create(&books, recorded.into()).await?,
+        names: Names::new(&own),
+    })
+}
+
+/// Writes `recorded`, a new transaction dated in an open fiscal year, or
+/// returns the stored one it retries.
+pub(crate) async fn create<B: Books>(books: &B, recorded: Transaction) -> Result<Transaction, E> {
+    let year = open_year(books, FiscalYearId::of(recorded.current().content.date())).await?;
+    match commit(books, change(None, recorded.clone(), vec![year])).await {
+        Err(E::IdTaken(_)) => retried(books, &recorded).await,
         result => result,
     }
 }
 
-/// The stored transaction `recorded` retries: one whose first revision has
-/// the same content and was recorded by the same user.
+/// The stored transaction `recorded` retries: one of the same origin whose
+/// first revision has the same content and was recorded by the same user.
 async fn retried<B: Books>(books: &B, recorded: &Transaction) -> Result<Transaction, E> {
     let id = recorded.id();
     let taken = || E::IdTaken(TransactionIdTakenError { id: id.clone() });
@@ -170,6 +176,7 @@ async fn retried<B: Books>(books: &B, recorded: &Transaction) -> Result<Transact
         .transaction(id)
         .await
         .map_err(E::Storage)?
+        .filter(|stored| stored.origin() == recorded.origin())
         .ok_or_else(taken)
 }
 
@@ -266,37 +273,52 @@ pub(crate) async fn open_year<B: Books>(books: &B, id: FiscalYearId) -> Result<O
         .map_err(E::FiscalYearClosed)
 }
 
-/// The live transaction `id`, if `base` is its current revision.
+/// The live transaction `id`, if a user made it and `base` is its current
+/// revision.
 pub(crate) async fn current<B: Books>(
     books: &B,
     id: &TransactionId,
     base: RevisionNumber,
-) -> Result<LiveTransaction, E> {
+) -> Result<LiveTransaction<UserOrigin>, E> {
+    let live = live(books, id)
+        .await?
+        .by_user()
+        .ok_or_else(|| E::SystemTransaction(SystemTransactionError { id: id.clone() }))?;
+    require_current(&live, base)?;
+    Ok(live)
+}
+
+async fn live<B: Books>(books: &B, id: &TransactionId) -> Result<LiveTransaction, E> {
     match books.transaction(id).await.map_err(E::Storage)? {
         None => Err(E::NotFound(TransactionNotFoundError { id: id.clone() })),
         Some(Transaction::Deleted(_)) => {
             Err(E::Deleted(TransactionDeletedError { id: id.clone() }))
         }
-        Some(Transaction::Live(live)) if live.current.number != base => {
-            Err(E::StaleRevision(StaleRevisionError {
-                id: id.clone(),
-                base,
-                current: live.current.number,
-            }))
-        }
         Some(Transaction::Live(live)) => Ok(live),
     }
 }
 
-/// The write that makes `transaction` current over `read`, the transaction as
-/// read before (`None` when `transaction` is new), in the fiscal years
-/// `years` of its dates before and after.
+fn require_current<O>(live: &LiveTransaction<O>, base: RevisionNumber) -> Result<(), E> {
+    let current = live.current.number;
+    if current != base {
+        return Err(E::StaleRevision(StaleRevisionError {
+            id: live.id.clone(),
+            base,
+            current,
+        }));
+    }
+    Ok(())
+}
+
+/// The write that makes `transaction` current over `read`, the revision that
+/// was current when read (`None` when `transaction` is new), in the fiscal
+/// years `years` of its dates before and after.
 pub(crate) fn change(
-    read: Option<&LiveTransaction>,
+    read: Option<&Revision>,
     transaction: Transaction,
     years: Vec<OpenFiscalYear>,
 ) -> TransactionWrite {
-    let previous = read.map(|read| &read.current.content);
+    let previous = read.map(|read| &read.content);
     let next = match &transaction {
         Transaction::Live(live) => Some(&live.current.content),
         Transaction::Deleted(_) => None,
@@ -304,7 +326,7 @@ pub(crate) fn change(
     let summary_deltas = summary_deltas(previous, next);
     let references = reference_changes(previous, next);
     TransactionWrite {
-        based_on: read.map(|read| read.current.number),
+        based_on: read.map(|read| read.number),
         transaction,
         years,
         summary_deltas,
@@ -312,17 +334,10 @@ pub(crate) fn change(
     }
 }
 
-/// Applies `write`, returning its transaction with `names`.
-pub(crate) async fn commit<B: Books>(
-    books: &B,
-    write: TransactionWrite,
-    names: Names,
-) -> Result<NamedTransaction, E> {
+/// Applies `write`, returning its transaction.
+pub(crate) async fn commit<B: Books>(books: &B, write: TransactionWrite) -> Result<Transaction, E> {
     match books.write_transaction(&write).await {
-        Ok(()) => Ok(NamedTransaction {
-            transaction: write.transaction,
-            names,
-        }),
+        Ok(()) => Ok(write.transaction),
         Err(error) => Err(refusal(books, &write, error).await),
     }
 }
@@ -336,7 +351,11 @@ async fn refusal<B: Books>(books: &B, write: &TransactionWrite, error: WriteErro
             id: write.transaction.id().clone(),
         }),
         WriteError::Stale => match write.based_on {
-            Some(base) => or_conflict(current(books, write.transaction.id(), base).await),
+            Some(base) => or_conflict(
+                live(books, write.transaction.id())
+                    .await
+                    .and_then(|live| require_current(&live, base)),
+            ),
             None => E::Conflict(ConflictError),
         },
         WriteError::FiscalYearChanged(id) => or_conflict(open_year(books, id).await),
@@ -452,6 +471,7 @@ pub(crate) mod tests {
     use crate::fixtures::{TENANT_A, TENANT_B, account_title, chart, member_of, tenant};
     use crate::upload_supporting_document::tests::{add_document, document_id};
     use crate::upload_supporting_document::{FileInput, request_supporting_document_upload};
+    use domain::transaction::Origin;
 
     pub(crate) fn yen(amount: i64) -> PositiveMonetaryAmount {
         PositiveMonetaryAmount::new(MonetaryAmount::new(amount).unwrap()).unwrap()
@@ -597,6 +617,7 @@ pub(crate) mod tests {
 
         let side = |name: &str| parse_side(&account_title(name), yen(1_000), None).unwrap();
         let expected = Transaction::Live(LiveTransaction {
+            origin: Origin::User,
             id: transaction_id(1),
             current: Revision {
                 number: RevisionNumber::FIRST,
@@ -1049,9 +1070,10 @@ pub(crate) mod tests {
         let Transaction::Live(read) = recorded.transaction else {
             unreachable!()
         };
+        let read = read.by_user().unwrap();
         let year = OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt);
         let write = change(
-            Some(&read),
+            Some(&read.current),
             read.update(
                 read.current.content.clone(),
                 read.current.recorded_by.clone(),

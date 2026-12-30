@@ -319,11 +319,66 @@ pub struct Revision {
     pub recorded_at: DateTime<Utc>,
 }
 
+/// The origin of a transaction a user made, which any user of the tenant may
+/// update and delete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UserOrigin;
+
+/// The Ledgy feature that made a transaction on its own. Only that feature
+/// updates or deletes the transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemOrigin {
+    #[cfg(any(test, feature = "fakes"))]
+    Test,
+}
+
+spellings!(SystemOrigin {
+    #[cfg(any(test, feature = "fakes"))]
+    Test => "test",
+});
+
+/// What made a transaction. It never changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    User,
+    System(SystemOrigin),
+}
+
+impl Origin {
+    pub fn system(self) -> Option<SystemOrigin> {
+        match self {
+            Self::User => None,
+            Self::System(origin) => Some(origin),
+        }
+    }
+}
+
+impl From<UserOrigin> for Origin {
+    fn from(_: UserOrigin) -> Self {
+        Self::User
+    }
+}
+
+impl From<SystemOrigin> for Origin {
+    fn from(origin: SystemOrigin) -> Self {
+        Self::System(origin)
+    }
+}
+
+/// An origin whose type tells a user's transaction from the system's.
+/// [`Origin`] is not one, so a transaction as read from storage can be neither
+/// updated nor deleted before its origin is checked.
+pub trait KnownOrigin: Copy + Into<Origin> {}
+
+impl KnownOrigin for UserOrigin {}
+impl KnownOrigin for SystemOrigin {}
+
 /// A transaction as of its current revision, which counts toward the
 /// summaries, the ledgers, and the trial balance.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LiveTransaction {
+pub struct LiveTransaction<O = Origin> {
     pub id: TransactionId,
+    pub origin: O,
     pub current: Revision,
 }
 
@@ -332,6 +387,7 @@ pub struct LiveTransaction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeletedTransaction {
     pub id: TransactionId,
+    pub origin: Origin,
     pub current: Revision,
 }
 
@@ -364,6 +420,13 @@ impl Transaction {
         }
     }
 
+    pub fn origin(&self) -> Origin {
+        match self {
+            Self::Live(live) => live.origin,
+            Self::Deleted(deleted) => deleted.origin,
+        }
+    }
+
     pub fn current(&self) -> &Revision {
         match self {
             Self::Live(live) => &live.current,
@@ -383,9 +446,13 @@ impl Transaction {
     }
 }
 
-impl From<LiveTransaction> for Transaction {
-    fn from(live: LiveTransaction) -> Self {
-        Self::Live(live)
+impl<O: Into<Origin>> From<LiveTransaction<O>> for Transaction {
+    fn from(live: LiveTransaction<O>) -> Self {
+        Self::Live(LiveTransaction {
+            id: live.id,
+            origin: live.origin.into(),
+            current: live.current,
+        })
     }
 }
 
@@ -396,15 +463,37 @@ impl From<DeletedTransaction> for Transaction {
 }
 
 impl LiveTransaction {
+    /// The transaction, if a user made it.
+    pub fn by_user(self) -> Option<LiveTransaction<UserOrigin>> {
+        self.by(UserOrigin)
+    }
+
+    /// The transaction, if the feature `origin` names made it.
+    pub fn by_system(self, origin: SystemOrigin) -> Option<LiveTransaction<SystemOrigin>> {
+        self.by(origin)
+    }
+
+    fn by<O: KnownOrigin>(self, origin: O) -> Option<LiveTransaction<O>> {
+        (self.origin == origin.into()).then_some(LiveTransaction {
+            id: self.id,
+            origin,
+            current: self.current,
+        })
+    }
+}
+
+impl<O> LiveTransaction<O> {
     /// A new transaction, at its first revision.
     pub fn create(
         id: TransactionId,
+        origin: O,
         content: TransactionContent,
         recorded_by: UserId,
         recorded_at: DateTime<Utc>,
     ) -> Self {
         Self {
             id,
+            origin,
             current: Revision {
                 number: RevisionNumber::FIRST,
                 content,
@@ -413,7 +502,9 @@ impl LiveTransaction {
             },
         }
     }
+}
 
+impl<O: KnownOrigin> LiveTransaction<O> {
     /// The transaction with `content` recorded as its next revision.
     pub fn update(
         &self,
@@ -423,6 +514,7 @@ impl LiveTransaction {
     ) -> Self {
         Self {
             id: self.id.clone(),
+            origin: self.origin,
             current: Revision {
                 number: self.current.number.next(),
                 content,
@@ -435,9 +527,16 @@ impl LiveTransaction {
     /// The transaction with a copy of its content recorded as its next
     /// revision, which deletes it.
     pub fn delete(&self, recorded_by: UserId, recorded_at: DateTime<Utc>) -> DeletedTransaction {
-        let Self { id, current } =
-            self.update(self.current.content.clone(), recorded_by, recorded_at);
-        DeletedTransaction { id, current }
+        let Self {
+            id,
+            origin,
+            current,
+        } = self.update(self.current.content.clone(), recorded_by, recorded_at);
+        DeletedTransaction {
+            id,
+            origin: origin.into(),
+            current,
+        }
     }
 }
 
@@ -664,6 +763,7 @@ mod tests {
     fn tells_what_each_revision_did() {
         let created = LiveTransaction::create(
             transaction_id(1),
+            UserOrigin,
             content(date(2026, 1, 15), vec![journal(&supplies(), &cash(), 1)]),
             user("alice"),
             at(1),
@@ -684,6 +784,7 @@ mod tests {
     fn records_each_change_as_the_next_revision() {
         let created = LiveTransaction::create(
             transaction_id(1),
+            UserOrigin,
             content(
                 date(2026, 1, 15),
                 vec![journal(&supplies(), &cash(), 1_000)],
