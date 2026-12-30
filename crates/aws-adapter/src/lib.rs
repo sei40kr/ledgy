@@ -931,7 +931,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resends_every_single_item_write_with_the_token_of_its_first_attempt() {
+    async fn keeps_the_same_token_when_the_sdk_resends_a_single_item_write() {
         let resent = || {
             mock!(aws_sdk_dynamodb::Client::transact_write_items)
                 .sequence()
