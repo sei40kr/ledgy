@@ -14,3 +14,6 @@ result-*
 *.tfstate
 *.tfstate.*
 terraform.tfvars
+
+# TLC
+/crates/aws-adapter/tla/states/
