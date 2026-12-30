@@ -151,7 +151,7 @@ impl Books for DynamoDbBooks {
             .set_expression_attribute_values(Some(fiscal_years::values(read)))
             .build()
             .map_err(|error| UpdateError::Storage(storage_error(error)))?;
-        self.update_one(TransactWriteItem::builder().put(put).build())
+        self.update_if_unchanged(TransactWriteItem::builder().put(put).build())
             .await
     }
 
@@ -346,7 +346,7 @@ impl Books for DynamoDbBooks {
             .expression_attribute_values(":zero", AttributeValue::N("0".to_owned()))
             .build()
             .map_err(|error| UpdateError::Storage(storage_error(error)))?;
-        self.update_one(TransactWriteItem::builder().update(update).build())
+        self.update_if_unchanged(TransactWriteItem::builder().update(update).build())
             .await
     }
 
@@ -389,9 +389,7 @@ impl DynamoDbBooks {
             })
     }
 
-    /// Applies `action`, which changes one item on condition that it is as it
-    /// was read.
-    async fn update_one(&self, action: TransactWriteItem) -> Result<(), UpdateError> {
+    async fn update_if_unchanged(&self, action: TransactWriteItem) -> Result<(), UpdateError> {
         self.transact(vec![action]).await.map_err(|error| {
             if own::condition_failed(&error, 0) || own::conflicted(&error, 0) {
                 UpdateError::Conflict
@@ -614,8 +612,6 @@ mod tests {
             })
     }
 
-    /// A TransactWriteItems of one conditional put into `tenant_id`'s
-    /// partition.
     fn put_into(
         tenant_id: &'static str,
     ) -> RuleBuilder<TransactWriteItemsInput, TransactWriteItemsOutput, TransactWriteItemsError>
@@ -908,7 +904,6 @@ mod tests {
         ));
     }
 
-    /// Records the `ClientRequestToken` in the body of each attempt.
     #[derive(Debug, Clone, Default)]
     struct RequestTokens(Arc<Mutex<Vec<String>>>);
 

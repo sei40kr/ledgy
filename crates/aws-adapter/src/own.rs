@@ -270,8 +270,6 @@ impl DynamoDbBooks {
         Ok(TransactWriteItem::builder().update(update).build())
     }
 
-    /// Applies `actions` all at once, or none of them.
-    ///
     /// Every write goes through here, even one of a single item. The SDK
     /// resends a call that failed with a 5xx or a timeout, though DynamoDB may
     /// have applied it. It gives each `TransactWriteItems` call one
@@ -308,8 +306,6 @@ pub(crate) fn condition_failed<R>(
     cancellation_code(error, index) == Some("ConditionalCheckFailed")
 }
 
-/// Whether the transaction was canceled because another write to the item of
-/// action `index` was in progress.
 pub(crate) fn conflicted<R>(error: &SdkError<TransactWriteItemsError, R>, index: usize) -> bool {
     cancellation_code(error, index) == Some("TransactionConflict")
 }
