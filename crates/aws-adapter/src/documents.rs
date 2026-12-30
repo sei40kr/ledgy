@@ -252,15 +252,14 @@ mod tests {
 
     use application::ports::{Books, CreateError, Stored, UpdateError};
     use aws_sdk_dynamodb::operation::get_item::GetItemOutput;
-    use aws_sdk_dynamodb::operation::put_item::{PutItemError, PutItemOutput};
     use aws_sdk_dynamodb::operation::query::QueryOutput;
-    use aws_sdk_dynamodb::operation::update_item::{UpdateItemError, UpdateItemOutput};
-    use aws_sdk_dynamodb::types::error::ConditionalCheckFailedException;
     use aws_sdk_s3::operation::head_object::HeadObjectOutput;
     use aws_smithy_mocks::{Rule, mock};
 
     use super::*;
-    use crate::tests::{TENANT_A, books, books_and_files, key};
+    use crate::tests::{
+        TENANT_A, Transactions, books, books_and_files, canceled, committed, key, transact,
+    };
 
     fn at() -> DateTime<Utc> {
         DateTime::from_timestamp(1_767_225_600, 0).unwrap()
@@ -440,12 +439,6 @@ mod tests {
 
     #[tokio::test]
     async fn puts_an_upload_and_its_registration_once_each() {
-        let put = |expected: Item| {
-            mock!(aws_sdk_dynamodb::Client::put_item).match_requests(move |req| {
-                req.item() == Some(&expected)
-                    && req.condition_expression() == Some("attribute_not_exists(sk)")
-            })
-        };
         let upload = stored("UP#d-1", &[]);
         let document = stored(
             "SD#d-1",
@@ -454,14 +447,11 @@ mod tests {
                 ("deleted", AttributeValue::Bool(false)),
             ],
         );
+        let sent = Transactions::default();
         let books = books(&[
-            &put(upload).then_output(|| PutItemOutput::builder().build()),
-            &put(document.clone()).then_output(|| PutItemOutput::builder().build()),
-            &put(document).then_error(|| {
-                PutItemError::ConditionalCheckFailedException(
-                    ConditionalCheckFailedException::builder().build(),
-                )
-            }),
+            &transact(&sent).then_output(committed),
+            &transact(&sent).then_output(committed),
+            &transact(&sent).then_error(canceled(&["ConditionalCheckFailed"])),
         ])
         .await;
 
@@ -471,36 +461,51 @@ mod tests {
             books.add_supporting_document(&receipt()).await,
             Err(CreateError::Exists)
         );
+
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 3);
+        for (actions, item) in sent.iter().zip([&upload, &document, &document]) {
+            assert_eq!(actions.len(), 1);
+            let put = actions[0].put().unwrap();
+            assert_eq!(put.item(), item);
+            assert_eq!(put.condition_expression(), Some("attribute_not_exists(sk)"));
+        }
     }
 
     #[tokio::test]
     async fn deletes_a_document_by_marking_it_only_while_it_is_live_and_unreferenced() {
-        let update = || {
-            mock!(aws_sdk_dynamodb::Client::update_item).match_requests(|req| {
-                let values = req.expression_attribute_values().unwrap();
-                req.key() == Some(&key("SD#d-1"))
-                    && req.update_expression() == Some("SET deleted = :true")
-                    && req.condition_expression() == Some("deleted = :false AND refs = :zero")
-                    && values[":true"] == AttributeValue::Bool(true)
-                    && values[":false"] == AttributeValue::Bool(false)
-                    && values[":zero"] == AttributeValue::N("0".to_owned())
-            })
-        };
+        let sent = Transactions::default();
         let books = books(&[
-            &update().then_output(|| UpdateItemOutput::builder().build()),
-            &update().then_error(|| {
-                UpdateItemError::ConditionalCheckFailedException(
-                    ConditionalCheckFailedException::builder().build(),
-                )
-            }),
+            &transact(&sent).then_output(committed),
+            &transact(&sent).then_error(canceled(&["ConditionalCheckFailed"])),
+            &transact(&sent).then_error(canceled(&["TransactionConflict"])),
         ])
         .await;
 
         assert_eq!(books.delete_supporting_document(&receipt()).await, Ok(()));
-        assert_eq!(
-            books.delete_supporting_document(&receipt()).await,
-            Err(UpdateError::Conflict)
-        );
+        for _ in 0..2 {
+            assert_eq!(
+                books.delete_supporting_document(&receipt()).await,
+                Err(UpdateError::Conflict)
+            );
+        }
+
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 3);
+        for actions in sent.iter() {
+            assert_eq!(actions.len(), 1);
+            let update = actions[0].update().unwrap();
+            assert_eq!(update.key(), &key("SD#d-1"));
+            assert_eq!(update.update_expression(), "SET deleted = :true");
+            assert_eq!(
+                update.condition_expression(),
+                Some("deleted = :false AND refs = :zero")
+            );
+            let values = update.expression_attribute_values().unwrap();
+            assert_eq!(values[":true"], AttributeValue::Bool(true));
+            assert_eq!(values[":false"], AttributeValue::Bool(false));
+            assert_eq!(values[":zero"], AttributeValue::N("0".to_owned()));
+        }
     }
 
     #[tokio::test]
