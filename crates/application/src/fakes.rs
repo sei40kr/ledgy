@@ -551,18 +551,41 @@ impl Books for InMemoryBooks {
         delete(&mut state.tags, &self.tenant_id, &read.id, read)
     }
 
-    async fn own_items(&self) -> Result<OwnItems, StorageError> {
+    async fn account_titles_including_deleted(
+        &self,
+    ) -> Result<Vec<OwnItem<AccountTitle>>, StorageError> {
         let state = self.state.lock().unwrap();
+        Ok(every(&state.account_titles, &self.tenant_id))
+    }
+
+    async fn partners_including_deleted(&self) -> Result<Vec<OwnItem<Partner>>, StorageError> {
+        let state = self.state.lock().unwrap();
+        Ok(every(&state.partners, &self.tenant_id))
+    }
+
+    async fn tags_including_deleted(&self) -> Result<Vec<OwnItem<Tag>>, StorageError> {
+        let state = self.state.lock().unwrap();
+        Ok(every(&state.tags, &self.tenant_id))
+    }
+
+    async fn supporting_documents_including_deleted(
+        &self,
+    ) -> Result<Vec<SupportingDocument>, StorageError> {
+        let state = self.state.lock().unwrap();
+        Ok(state
+            .supporting_documents
+            .iter()
+            .filter(|((tenant, _), _)| *tenant == self.tenant_id)
+            .map(|(_, item)| document(item))
+            .collect())
+    }
+
+    async fn own_items(&self) -> Result<OwnItems, StorageError> {
         Ok(OwnItems {
-            account_titles: every(&state.account_titles, &self.tenant_id),
-            partners: every(&state.partners, &self.tenant_id),
-            tags: every(&state.tags, &self.tenant_id),
-            supporting_documents: state
-                .supporting_documents
-                .iter()
-                .filter(|((tenant_id, _), _)| *tenant_id == self.tenant_id)
-                .map(|(_, item)| document(item))
-                .collect(),
+            account_titles: self.account_titles_including_deleted().await?,
+            partners: self.partners_including_deleted().await?,
+            tags: self.tags_including_deleted().await?,
+            supporting_documents: self.supporting_documents_including_deleted().await?,
         })
     }
 

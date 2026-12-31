@@ -8,7 +8,7 @@ mod transactions;
 
 use std::sync::Arc;
 
-use application::get_item_names::GetItemNamesError;
+use application::get_account_title_names::GetNamesError;
 use application::list_tenants;
 use application::ports::{Ledger, StorageError, TenantDirectory};
 use application::principal::{NotAMemberError, Principal};
@@ -146,10 +146,10 @@ fn read_failure(tool: &str, error: StorageError) -> Result<CallToolResult, Error
     ))
 }
 
-fn item_names_refusal(tool: &str, error: GetItemNamesError) -> Result<CallToolResult, ErrorData> {
+fn names_refusal(tool: &str, error: GetNamesError) -> Result<CallToolResult, ErrorData> {
     match error {
-        GetItemNamesError::NotAMember(error) => not_a_member(error),
-        GetItemNamesError::Storage(error) => read_failure(tool, error),
+        GetNamesError::NotAMember(error) => not_a_member(error),
+        GetNamesError::Storage(error) => read_failure(tool, error),
     }
 }
 

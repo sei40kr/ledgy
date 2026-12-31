@@ -18,6 +18,7 @@ serde_json = "1.0.157"
 base64 = "0.23.1"
 schemars = "1"
 http = "1.6.0"
+tokio = { version = "1.55.0", features = ["macros"] }
 
 [dev-dependencies]
 application = { workspace = true, features = ["fakes"] }
