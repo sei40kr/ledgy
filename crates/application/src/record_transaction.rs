@@ -16,8 +16,8 @@ use domain::monthly_summary::summary_deltas;
 use domain::standard_account_titles::standard_account_titles;
 use domain::supporting_document::SupportingDocument;
 use domain::transaction::{
-    AnyTransaction, Line, LiveTransaction, Side, Transaction, TransactionContent,
-    TransactionContentError, reference_changes,
+    Line, LiveTransaction, Side, Transaction, TransactionContent, TransactionContentError,
+    UserTransaction, reference_changes,
 };
 
 use crate::change_account_title::AccountTitleNotFoundError;
@@ -123,7 +123,7 @@ pub enum WriteTransactionError {
 /// supporting documents it names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NamedTransaction {
-    pub transaction: Transaction,
+    pub transaction: UserTransaction,
     pub names: Names,
 }
 
@@ -144,7 +144,7 @@ pub async fn record_transaction<L: Ledger>(
     let own = books.own_items().await.map_err(E::Storage)?;
     let content = content(input, &own)?;
     let year = open_year(&books, FiscalYearId::of(content.date())).await?;
-    let recorded: Transaction =
+    let recorded: UserTransaction =
         LiveTransaction::create(id, content, principal.user_id().clone(), at).into();
     let names = Names::new(&own);
     match commit(
@@ -164,7 +164,7 @@ pub async fn record_transaction<L: Ledger>(
 
 /// The stored transaction `recorded` retries: one whose first revision has
 /// the same content and was recorded by the same user.
-async fn retried<B: Books>(books: &B, recorded: &Transaction) -> Result<Transaction, E> {
+async fn retried<B: Books>(books: &B, recorded: &UserTransaction) -> Result<UserTransaction, E> {
     let id = recorded.id();
     let taken = || E::IdTaken(TransactionIdTakenError { id: id.clone() });
     let revisions = books.revisions(id).await.map_err(E::Storage)?;
@@ -174,8 +174,8 @@ async fn retried<B: Books>(books: &B, recorded: &Transaction) -> Result<Transact
         return Err(taken());
     }
     match books.transaction(id).await.map_err(E::Storage)? {
-        Some(AnyTransaction::User(stored)) => Ok(stored),
-        Some(AnyTransaction::System(_)) | None => Err(taken()),
+        Some(Transaction::User(stored)) => Ok(stored),
+        Some(Transaction::System(_)) | None => Err(taken()),
     }
 }
 
@@ -281,20 +281,20 @@ pub(crate) async fn current<B: Books>(
 ) -> Result<LiveTransaction, E> {
     match books.transaction(id).await.map_err(E::Storage)? {
         None => Err(E::NotFound(TransactionNotFoundError { id: id.clone() })),
-        Some(AnyTransaction::System(_)) => Err(E::SystemTransaction(SystemTransactionError {
+        Some(Transaction::System(_)) => Err(E::SystemTransaction(SystemTransactionError {
             id: id.clone(),
         })),
-        Some(AnyTransaction::User(Transaction::Deleted(_))) => {
+        Some(Transaction::User(UserTransaction::Deleted(_))) => {
             Err(E::Deleted(TransactionDeletedError { id: id.clone() }))
         }
-        Some(AnyTransaction::User(Transaction::Live(live))) if live.current.number != base => {
+        Some(Transaction::User(UserTransaction::Live(live))) if live.current.number != base => {
             Err(E::StaleRevision(StaleRevisionError {
                 id: id.clone(),
                 base,
                 current: live.current.number,
             }))
         }
-        Some(AnyTransaction::User(Transaction::Live(live))) => Ok(live),
+        Some(Transaction::User(UserTransaction::Live(live))) => Ok(live),
     }
 }
 
@@ -303,13 +303,13 @@ pub(crate) async fn current<B: Books>(
 /// `years` of its dates before and after.
 pub(crate) fn change(
     read: Option<&LiveTransaction>,
-    transaction: Transaction,
+    transaction: UserTransaction,
     years: Vec<OpenFiscalYear>,
 ) -> TransactionWrite {
     let previous = read.map(|read| &read.current.content);
     let next = match &transaction {
-        Transaction::Live(live) => Some(&live.current.content),
-        Transaction::Deleted(_) => None,
+        UserTransaction::Live(live) => Some(&live.current.content),
+        UserTransaction::Deleted(_) => None,
     };
     let summary_deltas = summary_deltas(previous, next);
     let references = reference_changes(previous, next);
@@ -556,12 +556,15 @@ pub(crate) mod tests {
         record_transaction(ledger, &alice(), &tenant(TENANT_A), id, input, at(1)).await
     }
 
-    pub(crate) async fn stored(ledger: &InMemoryLedger, id: &TransactionId) -> Option<Transaction> {
+    pub(crate) async fn stored(
+        ledger: &InMemoryLedger,
+        id: &TransactionId,
+    ) -> Option<UserTransaction> {
         let access = alice().require_member(&tenant(TENANT_A)).unwrap();
         let books = ledger.open(&access).await.unwrap();
         match books.transaction(id).await.unwrap()? {
-            AnyTransaction::User(transaction) => Some(transaction),
-            AnyTransaction::System(system) => panic!("{system:?}"),
+            Transaction::User(transaction) => Some(transaction),
+            Transaction::System(system) => panic!("{system:?}"),
         }
     }
 
@@ -613,7 +616,7 @@ pub(crate) mod tests {
             .unwrap();
 
         let side = |name: &str| parse_side(&account_title(name), yen(1_000), None).unwrap();
-        let expected = Transaction::Live(LiveTransaction {
+        let expected = UserTransaction::Live(LiveTransaction {
             id: transaction_id(1),
             current: Revision {
                 number: RevisionNumber::FIRST,
@@ -1063,7 +1066,7 @@ pub(crate) mod tests {
         let recorded = record(&ledger, supplies(day(2026, 1, 15), 1))
             .await
             .unwrap();
-        let Transaction::Live(read) = recorded.transaction else {
+        let UserTransaction::Live(read) = recorded.transaction else {
             unreachable!()
         };
         let year = OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt);

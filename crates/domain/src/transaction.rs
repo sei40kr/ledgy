@@ -319,7 +319,7 @@ pub struct Revision {
     pub recorded_at: DateTime<Utc>,
 }
 
-/// A transaction as of its current revision, which counts toward the
+/// A user transaction as of its current revision, which counts toward the
 /// summaries, the ledgers, and the trial balance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveTransaction {
@@ -327,7 +327,7 @@ pub struct LiveTransaction {
     pub current: Revision,
 }
 
-/// A soft-deleted transaction. Its current revision is the deletion, carrying
+/// A soft-deleted user transaction. Its current revision is the deletion, carrying
 /// the content it had, and it counts toward nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeletedTransaction {
@@ -335,9 +335,9 @@ pub struct DeletedTransaction {
     pub current: Revision,
 }
 
-/// A stored transaction, live or deleted.
+/// A transaction a user made, live or deleted.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Transaction {
+pub enum UserTransaction {
     Live(LiveTransaction),
     Deleted(DeletedTransaction),
 }
@@ -356,7 +356,7 @@ spellings!(RevisionAction {
     Delete => "delete",
 });
 
-impl Transaction {
+impl UserTransaction {
     pub fn id(&self) -> &TransactionId {
         match self {
             Self::Live(live) => &live.id,
@@ -383,13 +383,13 @@ impl Transaction {
     }
 }
 
-impl From<LiveTransaction> for Transaction {
+impl From<LiveTransaction> for UserTransaction {
     fn from(live: LiveTransaction) -> Self {
         Self::Live(live)
     }
 }
 
-impl From<DeletedTransaction> for Transaction {
+impl From<DeletedTransaction> for UserTransaction {
     fn from(deleted: DeletedTransaction) -> Self {
         Self::Deleted(deleted)
     }
@@ -449,21 +449,20 @@ pub struct SystemTransaction {
     pub content: TransactionContent,
 }
 
-/// A transaction a user made, or one the system made.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AnyTransaction {
-    User(Transaction),
+pub enum Transaction {
+    User(UserTransaction),
     System(SystemTransaction),
 }
 
-/// Like [`AnyTransaction`], but live.
+/// A transaction that counts toward the books.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AnyLiveTransaction {
+pub enum BookedTransaction {
     User(LiveTransaction),
     System(SystemTransaction),
 }
 
-impl AnyLiveTransaction {
+impl BookedTransaction {
     pub fn id(&self) -> &TransactionId {
         match self {
             Self::User(live) => &live.id,
@@ -707,8 +706,8 @@ mod tests {
             at(1),
         );
         let updated = created.update(created.current.content.clone(), user("alice"), at(2));
-        let deleted = Transaction::from(updated.delete(user("alice"), at(3)));
-        let live = Transaction::from(updated);
+        let deleted = UserTransaction::from(updated.delete(user("alice"), at(3)));
+        let live = UserTransaction::from(updated);
         let number = |n| RevisionNumber::new(std::num::NonZeroU64::new(n).unwrap());
 
         assert_eq!(live.action(number(1)), RevisionAction::Record);

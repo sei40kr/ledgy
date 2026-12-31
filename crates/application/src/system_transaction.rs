@@ -1,8 +1,6 @@
 use domain::ids::TransactionId;
 use domain::monthly_summary::summary_deltas;
-use domain::transaction::{
-    AnyTransaction, SystemTransaction, TransactionContent, reference_changes,
-};
+use domain::transaction::{SystemTransaction, Transaction, TransactionContent, reference_changes};
 
 use crate::change_transaction::years;
 use crate::ports::{Books, ConflictError, SystemTransactionChange, SystemTransactionWrite};
@@ -40,10 +38,8 @@ async fn system_transaction<B: Books>(
 ) -> Result<Option<SystemTransaction>, E> {
     match books.transaction(id).await.map_err(E::Storage)? {
         None => Ok(None),
-        Some(AnyTransaction::System(system)) => Ok(Some(system)),
-        Some(AnyTransaction::User(_)) => {
-            Err(E::IdTaken(TransactionIdTakenError { id: id.clone() }))
-        }
+        Some(Transaction::System(system)) => Ok(Some(system)),
+        Some(Transaction::User(_)) => Err(E::IdTaken(TransactionIdTakenError { id: id.clone() })),
     }
 }
 
@@ -71,7 +67,7 @@ mod tests {
     use domain::fiscal_year::{ConsumptionTaxMethod, OpenFiscalYear};
     use domain::ids::{FiscalYearId, RevisionNumber, UserId};
     use domain::monthly_summary::Month;
-    use domain::transaction::AnyLiveTransaction;
+    use domain::transaction::BookedTransaction;
 
     use super::*;
     use crate::change_transaction::{delete_transaction, update_transaction};
@@ -151,7 +147,7 @@ mod tests {
         assert_eq!(deleted, refused);
         assert_eq!(
             books.transaction(&transaction_id(1)).await.unwrap(),
-            Some(AnyTransaction::System(saved))
+            Some(Transaction::System(saved))
         );
     }
 
@@ -208,8 +204,8 @@ mod tests {
             .unwrap();
 
         assert!(matches!(found, FoundTransaction::System(found) if found.transaction == system));
-        assert_eq!(listed[0], AnyLiveTransaction::System(system));
-        assert!(matches!(listed[1], AnyLiveTransaction::User(_)));
+        assert_eq!(listed[0], BookedTransaction::System(system));
+        assert!(matches!(listed[1], BookedTransaction::User(_)));
         let debits: Vec<_> = entered.entries.iter().map(|entry| entry.debit).collect();
         assert_eq!(debits, [1_000, 300]);
     }

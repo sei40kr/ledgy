@@ -91,7 +91,7 @@ mod tests {
     use domain::fiscal_year::{ConsumptionTaxMethod, FiscalYearClosedError};
     use domain::ids::{SupportingDocumentId, UserId};
     use domain::monthly_summary::{Month, SideTotals};
-    use domain::transaction::{RevisionAction, Transaction};
+    use domain::transaction::{RevisionAction, UserTransaction};
 
     use super::*;
     use crate::change_account_title::delete_account_title;
@@ -260,7 +260,7 @@ mod tests {
 
         let deleted = delete(&ledger, 1).await.unwrap();
 
-        let Transaction::Deleted(deleted) = deleted.transaction else {
+        let UserTransaction::Deleted(deleted) = deleted.transaction else {
             panic!("{deleted:?}");
         };
         assert_eq!(deleted.current.number, revision(2));

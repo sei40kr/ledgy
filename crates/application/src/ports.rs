@@ -13,7 +13,7 @@ use domain::partner::Partner;
 use domain::supporting_document::{LiveSupportingDocument, SupportingDocument};
 use domain::tag::Tag;
 use domain::transaction::{
-    AnyLiveTransaction, AnyTransaction, ReferenceChanges, Revision, SystemTransaction, Transaction,
+    BookedTransaction, ReferenceChanges, Revision, SystemTransaction, Transaction, UserTransaction,
 };
 
 use crate::principal::TenantAccess;
@@ -154,7 +154,7 @@ pub trait Books: Send + Sync {
     fn transaction(
         &self,
         id: &TransactionId,
-    ) -> impl Future<Output = Result<Option<AnyTransaction>, StorageError>> + Send;
+    ) -> impl Future<Output = Result<Option<Transaction>, StorageError>> + Send;
 
     /// Every revision of the transaction with this ID, oldest first. A system
     /// transaction has none.
@@ -324,7 +324,7 @@ pub struct Position {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransactionPage {
-    pub transactions: Vec<AnyLiveTransaction>,
+    pub transactions: Vec<BookedTransaction>,
     /// Where the next page starts, if more transactions may follow.
     pub next: Option<Position>,
 }
@@ -337,7 +337,7 @@ pub struct TransactionWrite {
     /// the transaction.
     pub based_on: Option<RevisionNumber>,
     /// The transaction after the write, its new revision current.
-    pub transaction: Transaction,
+    pub transaction: UserTransaction,
     /// The fiscal years the transaction's dates fall in before and after the
     /// write, each as read open. The write is refused if any changed since.
     pub years: Vec<OpenFiscalYear>,

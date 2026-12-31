@@ -17,8 +17,8 @@ use domain::partner::Partner;
 use domain::supporting_document::{LiveSupportingDocument, SupportingDocument};
 use domain::tag::Tag;
 use domain::transaction::{
-    AnyLiveTransaction, AnyTransaction, LiveTransaction, OwnReferences, ReferenceChanges, Revision,
-    SystemTransaction, Transaction,
+    BookedTransaction, LiveTransaction, OwnReferences, ReferenceChanges, Revision,
+    SystemTransaction, Transaction, UserTransaction,
 };
 
 use crate::ports::{
@@ -255,26 +255,26 @@ impl State {
         }
     }
 
-    fn current(&self, key: &(TenantId, TransactionId)) -> Option<Transaction> {
+    fn current(&self, key: &(TenantId, TransactionId)) -> Option<UserTransaction> {
         let revision = self.transactions.get(key)?.last()?.clone();
         let id = key.1.clone();
         Some(if self.deleted[key] {
-            Transaction::Deleted(domain::transaction::DeletedTransaction {
+            UserTransaction::Deleted(domain::transaction::DeletedTransaction {
                 id,
                 current: revision,
             })
         } else {
-            Transaction::Live(LiveTransaction {
+            UserTransaction::Live(LiveTransaction {
                 id,
                 current: revision,
             })
         })
     }
 
-    fn any(&self, key: &(TenantId, TransactionId)) -> Option<AnyTransaction> {
+    fn any(&self, key: &(TenantId, TransactionId)) -> Option<Transaction> {
         match self.system_transactions.get(key) {
-            Some(system) => system.clone().map(AnyTransaction::System),
-            None => self.current(key).map(AnyTransaction::User),
+            Some(system) => system.clone().map(Transaction::System),
+            None => self.current(key).map(Transaction::User),
         }
     }
 
@@ -290,7 +290,7 @@ impl State {
             (None, None) if self.system_transactions.contains_key(&key) => {
                 return Some(WriteError::Exists);
             }
-            (Some(base), Some(AnyTransaction::User(Transaction::Live(live))))
+            (Some(base), Some(Transaction::User(UserTransaction::Live(live))))
                 if live.current.number == base => {}
             (Some(_), _) => return Some(WriteError::Stale),
             (None, None) => {}
@@ -309,7 +309,7 @@ impl State {
         let stored = self.any(&(tenant_id.clone(), write.change.id().clone()));
         match write.change.transition().0 {
             None if stored.is_some() => return Some(WriteError::Exists),
-            Some(read) if stored != Some(AnyTransaction::System(read.clone())) => {
+            Some(read) if stored != Some(Transaction::System(read.clone())) => {
                 return Some(WriteError::Stale);
             }
             _ => {}
@@ -640,10 +640,7 @@ impl Books for InMemoryBooks {
         })
     }
 
-    async fn transaction(
-        &self,
-        id: &TransactionId,
-    ) -> Result<Option<AnyTransaction>, StorageError> {
+    async fn transaction(&self, id: &TransactionId) -> Result<Option<Transaction>, StorageError> {
         let state = self.state.lock().unwrap();
         Ok(state.any(&(self.tenant_id.clone(), id.clone())))
     }
@@ -659,17 +656,17 @@ impl Books for InMemoryBooks {
         query: &TransactionQuery,
     ) -> Result<TransactionPage, StorageError> {
         let state = self.state.lock().unwrap();
-        let mut live: Vec<AnyLiveTransaction> = state
+        let mut live: Vec<BookedTransaction> = state
             .transactions
             .keys()
             .chain(state.system_transactions.keys())
             .filter(|(tenant_id, _)| *tenant_id == self.tenant_id)
             .filter_map(|key| match state.any(key)? {
-                AnyTransaction::User(Transaction::Live(live)) => {
-                    Some(AnyLiveTransaction::User(live))
+                Transaction::User(UserTransaction::Live(live)) => {
+                    Some(BookedTransaction::User(live))
                 }
-                AnyTransaction::System(system) => Some(AnyLiveTransaction::System(system)),
-                AnyTransaction::User(Transaction::Deleted(_)) => None,
+                Transaction::System(system) => Some(BookedTransaction::System(system)),
+                Transaction::User(UserTransaction::Deleted(_)) => None,
             })
             .filter(|live| {
                 let content = live.content();
@@ -689,7 +686,7 @@ impl Books for InMemoryBooks {
                         .is_none_or(|id| content.tags().contains(id))
             })
             .collect();
-        let position = |live: &AnyLiveTransaction| (live.content().date(), live.id().clone());
+        let position = |live: &BookedTransaction| (live.content().date(), live.id().clone());
         live.sort_by_key(position);
         if let Some(after) = &query.after {
             live.retain(|live| position(live) > (after.date, after.id.clone()));
@@ -732,7 +729,7 @@ impl Books for InMemoryBooks {
         let state = &mut *state;
         state.apply(tenant_id, &write.references, &write.summary_deltas);
         let key = (tenant_id.clone(), write.transaction.id().clone());
-        let deleted = matches!(write.transaction, Transaction::Deleted(_));
+        let deleted = matches!(write.transaction, UserTransaction::Deleted(_));
         state.deleted.insert(key.clone(), deleted);
         state
             .transactions

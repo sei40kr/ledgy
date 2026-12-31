@@ -6,7 +6,7 @@ use crate::account_title::{AccountTitle, AssetLine, LiabilityLine};
 use crate::ids::{AccountTitleId, EquityAccountTitleId, FiscalYearId, TransactionId};
 use crate::money::Balance;
 use crate::monthly_summary::{Month, SideTotals};
-use crate::transaction::{AnyLiveTransaction, Side};
+use crate::transaction::{BookedTransaction, Side};
 
 /// Each account title's balance. An account title with a zero balance is
 /// absent.
@@ -142,7 +142,7 @@ pub struct LedgerEntry {
 pub fn general_ledger(
     account_title_id: &AccountTitleId,
     opening: Balance,
-    transactions: &[AnyLiveTransaction],
+    transactions: &[BookedTransaction],
 ) -> Vec<LedgerEntry> {
     let mut transactions: Vec<_> = transactions.iter().collect();
     transactions.sort_by_key(|t| (t.content().date(), t.id()));
@@ -325,7 +325,7 @@ mod tests {
     #[test]
     fn runs_the_balance_of_one_account_title_by_date_then_id() {
         let transaction = |n, content| {
-            AnyLiveTransaction::User(LiveTransaction::create(
+            BookedTransaction::User(LiveTransaction::create(
                 transaction_id(n),
                 content,
                 user("alice"),
@@ -343,7 +343,7 @@ mod tests {
                 }],
             ),
         );
-        let early = AnyLiveTransaction::System(SystemTransaction {
+        let early = BookedTransaction::System(SystemTransaction {
             id: transaction_id(3),
             content: content(date(2026, 1, 5), vec![journal(&cash, &sales(), 5_000)]),
         });

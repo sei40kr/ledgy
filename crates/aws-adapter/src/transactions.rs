@@ -80,8 +80,8 @@ use domain::ids::{
 use domain::money::{MonetaryAmount, PositiveMonetaryAmount};
 use domain::monthly_summary::{AccountTitleTotals, Month, MonthlySummary, SideTotals};
 use domain::transaction::{
-    AnyLiveTransaction, AnyTransaction, DeletedTransaction, Line, LineSides, LiveTransaction,
-    ReferenceChanges, Revision, Side, SystemTransaction, Transaction, TransactionContent,
+    BookedTransaction, DeletedTransaction, Line, LineSides, LiveTransaction, ReferenceChanges,
+    Revision, Side, SystemTransaction, Transaction, TransactionContent, UserTransaction,
 };
 
 use crate::item::{Item, list, malformed, number, s, string};
@@ -260,11 +260,11 @@ impl DynamoDbBooks {
         item
     }
 
-    fn transaction_item(&self, transaction: &Transaction) -> Item {
+    fn transaction_item(&self, transaction: &UserTransaction) -> Item {
         let (id, current) = (transaction.id(), transaction.current());
         let mut item = self.key(sk(id));
         item.extend(revision_attributes(current));
-        let live = matches!(transaction, Transaction::Live(_));
+        let live = matches!(transaction, UserTransaction::Live(_));
         item.extend(standing_attributes(id, &current.content, live));
         item
     }
@@ -508,7 +508,7 @@ impl DynamoDbBooks {
         }
         let filter = (!conditions.is_empty()).then(|| conditions.join(" AND "));
         let mut start = query.after.as_ref().map(|after| self.index_key(after));
-        let mut transactions: Vec<AnyLiveTransaction> = Vec::new();
+        let mut transactions: Vec<BookedTransaction> = Vec::new();
         loop {
             let output = self
                 .dynamodb
@@ -538,13 +538,13 @@ impl DynamoDbBooks {
                     });
                 }
                 match transaction(&item)? {
-                    Some(AnyTransaction::User(Transaction::Live(live))) => {
-                        transactions.push(AnyLiveTransaction::User(live));
+                    Some(Transaction::User(UserTransaction::Live(live))) => {
+                        transactions.push(BookedTransaction::User(live));
                     }
-                    Some(AnyTransaction::System(system)) => {
-                        transactions.push(AnyLiveTransaction::System(system));
+                    Some(Transaction::System(system)) => {
+                        transactions.push(BookedTransaction::System(system));
                     }
-                    Some(AnyTransaction::User(Transaction::Deleted(_))) | None => {
+                    Some(Transaction::User(UserTransaction::Deleted(_))) | None => {
                         return Err(malformed(
                             &item,
                             "a deleted transaction is in the live index",
@@ -598,7 +598,7 @@ fn refusal<R>(
 
 /// The transaction of a transaction's item, or `None` when it is a deleted
 /// system transaction's.
-pub(crate) fn transaction(item: &Item) -> Result<Option<AnyTransaction>, StorageError> {
+pub(crate) fn transaction(item: &Item) -> Result<Option<Transaction>, StorageError> {
     let id = string(item, "sk")?
         .strip_prefix(PREFIX)
         .and_then(|id| TransactionId::new(id).ok())
@@ -606,11 +606,11 @@ pub(crate) fn transaction(item: &Item) -> Result<Option<AnyTransaction>, Storage
     let deleted = boolean(item, "deleted")?;
     if item.contains_key("system") && boolean(item, "system")? {
         let content = content(item)?;
-        let system = AnyTransaction::System(SystemTransaction { id, content });
+        let system = Transaction::System(SystemTransaction { id, content });
         return Ok((!deleted).then_some(system));
     }
     let current = revision(item)?;
-    Ok(Some(AnyTransaction::User(if deleted {
+    Ok(Some(Transaction::User(if deleted {
         DeletedTransaction { id, current }.into()
     } else {
         LiveTransaction { id, current }.into()
@@ -1232,7 +1232,7 @@ mod tests {
         let id = transaction_id(1);
         assert_eq!(
             reader.transaction(&id).await,
-            Ok(Some(AnyTransaction::User(write.transaction.clone())))
+            Ok(Some(Transaction::User(write.transaction.clone())))
         );
         assert_eq!(
             reader.revisions(&id).await,
@@ -1281,7 +1281,7 @@ mod tests {
         assert!(!put.item().contains_key("revision"));
         assert_eq!(
             transaction(put.item()),
-            Ok(Some(AnyTransaction::System(saved)))
+            Ok(Some(Transaction::System(saved)))
         );
     }
 
@@ -1380,7 +1380,7 @@ mod tests {
 
         assert_eq!(
             page.transactions,
-            [recorded(2, date(1, 15)), recorded(3, date(1, 20))].map(AnyLiveTransaction::User)
+            [recorded(2, date(1, 15)), recorded(3, date(1, 20))].map(BookedTransaction::User)
         );
         assert_eq!(
             page.next,
@@ -1430,7 +1430,7 @@ mod tests {
 
         assert_eq!(
             page.transactions,
-            [recorded(1, date(3, 1)), recorded(2, date(3, 2))].map(AnyLiveTransaction::User)
+            [recorded(1, date(3, 1)), recorded(2, date(3, 2))].map(BookedTransaction::User)
         );
         assert_eq!(page.next, None);
     }

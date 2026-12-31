@@ -30,7 +30,7 @@ use domain::monthly_summary::MonthlySummary;
 use domain::partner::Partner;
 use domain::supporting_document::{LiveSupportingDocument, SupportingDocument};
 use domain::tag::Tag;
-use domain::transaction::{AnyTransaction, Revision};
+use domain::transaction::{Revision, Transaction};
 
 use crate::item::{Item, number, s};
 use crate::own::{ACCOUNT_TITLES, PARTNERS, TAGS};
@@ -249,10 +249,7 @@ impl Books for DynamoDbBooks {
         })
     }
 
-    async fn transaction(
-        &self,
-        id: &TransactionId,
-    ) -> Result<Option<AnyTransaction>, StorageError> {
+    async fn transaction(&self, id: &TransactionId) -> Result<Option<Transaction>, StorageError> {
         let item = self.get(transactions::sk(id)).await?;
         item.as_ref().map_or(Ok(None), transactions::transaction)
     }

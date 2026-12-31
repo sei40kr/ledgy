@@ -14,8 +14,8 @@ use chrono::{NaiveDate, SecondsFormat, Utc};
 use domain::ids::{RevisionNumber, TransactionId};
 use domain::money::{MAX_SAFE_YEN, MonetaryAmount, PositiveMonetaryAmount};
 use domain::transaction::{
-    AnyLiveTransaction, Line, LineSides, MAX_LINES, Side, SystemTransaction, Transaction,
-    TransactionContent, TransactionContentError,
+    BookedTransaction, Line, LineSides, MAX_LINES, Side, SystemTransaction, TransactionContent,
+    TransactionContentError, UserTransaction,
 };
 use http::request::Parts;
 use rmcp::{
@@ -284,8 +284,8 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
                     .transactions
                     .into_iter()
                     .map(|live| match live {
-                        AnyLiveTransaction::User(live) => transaction(&live.into(), &list.names),
-                        AnyLiveTransaction::System(system) => {
+                        BookedTransaction::User(live) => transaction(&live.into(), &list.names),
+                        BookedTransaction::System(system) => {
                             system_transaction(&system, &list.names)
                         }
                     })
@@ -494,12 +494,12 @@ fn written(
     })
 }
 
-fn transaction(transaction: &Transaction, names: &Names) -> Value {
+fn transaction(transaction: &UserTransaction, names: &Names) -> Value {
     let current = transaction.current();
     let mut value = content_value(&current.content, names);
     value["id"] = json!(transaction.id().as_str());
     value["revision"] = json!(current.number.get());
-    value["deleted"] = json!(matches!(transaction, Transaction::Deleted(_)));
+    value["deleted"] = json!(matches!(transaction, UserTransaction::Deleted(_)));
     value["system"] = json!(false);
     value
 }

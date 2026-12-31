@@ -1,5 +1,5 @@
 use domain::ids::{TenantId, TransactionId};
-use domain::transaction::{AnyTransaction, Revision, SystemTransaction, Transaction};
+use domain::transaction::{Revision, SystemTransaction, Transaction, UserTransaction};
 
 use crate::names::Names;
 use crate::ports::{Books, Ledger, StorageError};
@@ -16,7 +16,7 @@ pub enum GetTransactionError {
 /// A transaction with every revision up to its current one, oldest first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransactionHistory {
-    pub transaction: Transaction,
+    pub transaction: UserTransaction,
     pub revisions: Vec<Revision>,
     pub names: Names,
 }
@@ -50,8 +50,8 @@ pub async fn get_transaction<L: Ledger>(
         .map_err(E::Storage)?
         .ok_or(E::NotFound(TransactionNotFoundError { id: id.clone() }))?;
     let transaction = match found {
-        AnyTransaction::User(transaction) => transaction,
-        AnyTransaction::System(transaction) => {
+        Transaction::User(transaction) => transaction,
+        Transaction::System(transaction) => {
             let names = Names::new(&books.own_items().await.map_err(E::Storage)?);
             return Ok(FoundTransaction::System(NamedSystemTransaction {
                 transaction,
@@ -123,7 +123,7 @@ mod tests {
 
         let history = get(&ledger).await.unwrap();
 
-        assert!(matches!(history.transaction, Transaction::Deleted(_)));
+        assert!(matches!(history.transaction, UserTransaction::Deleted(_)));
         let done: Vec<_> = history
             .revisions
             .iter()
