@@ -28,8 +28,8 @@
 //! A system transaction's item, at the same sort key, holds the attributes of
 //! its content (`date` to `supporting_document_ids`), those a transaction's item
 //! adds, and `system` (boolean, true), which no user's transaction has. It has
-//! no revision items. Its ID is derived from its fiscal year and source, which is how it is
-//! found again ([`system_transaction_id`]).
+//! no revision items. Its ID is derived from its tenant, fiscal year, and
+//! source, which is how it is found again ([`system_transaction_id`]).
 //!
 //! A month's summary, at sort key `MS#<YYYY-MM>`, holds one number attribute
 //! per account title and side, `debit#<account title ID>` and
@@ -75,7 +75,7 @@ use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use domain::account_title::TaxCategory;
 use domain::fiscal_year::OpenFiscalYear;
 use domain::ids::{
-    EmptyIdError, FiscalYearId, PartnerId, RevisionNumber, SupportingDocumentId, TagId,
+    EmptyIdError, FiscalYearId, PartnerId, RevisionNumber, SupportingDocumentId, TagId, TenantId,
     TransactionId, UserId,
 };
 use domain::money::{MonetaryAmount, PositiveMonetaryAmount};
@@ -107,13 +107,17 @@ const PREFIX: &str = "TX#";
 /// The namespace of the IDs of system transactions.
 const SYSTEM_TRANSACTIONS: Uuid = Uuid::from_u128(0x5d1b_3c0e_7f42_4a6b_9e58_c2a7_146f_d093);
 
-/// The ID of the system transaction made from `source` in `year`. A stored one
-/// is found by it, so what these derive never changes.
-fn system_transaction_id(year: FiscalYearId, source: &SystemTransactionSource) -> TransactionId {
+/// The ID of the system transaction tenant `tenant_id` has from `source` in
+/// `year`. A stored one is found by it, so what these derive never changes.
+fn system_transaction_id(
+    tenant_id: &TenantId,
+    year: FiscalYearId,
+    source: &SystemTransactionSource,
+) -> TransactionId {
     let source = match source {
         SystemTransactionSource::HouseholdApportionment => "householdApportionment",
     };
-    let name = format!("{}/{source}", year.year());
+    let name = format!("{}/{}/{source}", tenant_id.as_str(), year.year());
     TransactionId::new(Uuid::new_v5(&SYSTEM_TRANSACTIONS, name.as_bytes()).to_string())
         .expect("the uuid crate spells a UUID lowercase and hyphenated")
 }
@@ -319,7 +323,7 @@ impl DynamoDbBooks {
         source: &SystemTransactionSource,
         content: Option<&TransactionContent>,
     ) -> Result<(), WriteError> {
-        let id = system_transaction_id(year.id(), source);
+        let id = system_transaction_id(&self.tenant_id, year.id(), source);
         let mut attempt = 1;
         loop {
             let read = self
@@ -836,7 +840,7 @@ mod tests {
 
     use super::*;
     use crate::tests::{
-        TENANT_A, Transactions, books, canceled, committed, expense_u, key, transact,
+        TENANT_A, TENANT_B, Transactions, books, canceled, committed, expense_u, key, transact,
     };
 
     fn transaction_id(n: u8) -> TransactionId {
@@ -1329,8 +1333,12 @@ mod tests {
 
     const SOURCE: SystemTransactionSource = SystemTransactionSource::HouseholdApportionment;
 
+    fn tenant(id: &str) -> TenantId {
+        TenantId::new(id).unwrap()
+    }
+
     fn system_id() -> TransactionId {
-        system_transaction_id(FiscalYearId::new(2026), &SOURCE)
+        system_transaction_id(&tenant(TENANT_A), FiscalYearId::new(2026), &SOURCE)
     }
 
     async fn system_item(date: NaiveDate, live: bool) -> Item {
@@ -1435,9 +1443,12 @@ mod tests {
     }
 
     #[test]
-    fn gives_a_source_another_id_in_another_fiscal_year() {
-        let id = |year| system_transaction_id(FiscalYearId::new(year), &SOURCE);
-        assert_ne!(id(2025), id(2026));
+    fn gives_a_source_another_id_in_another_fiscal_year_or_tenant() {
+        let id = |tenant_id, year| {
+            system_transaction_id(&tenant(tenant_id), FiscalYearId::new(year), &SOURCE)
+        };
+        assert_ne!(id(TENANT_A, 2025), id(TENANT_A, 2026));
+        assert_ne!(id(TENANT_A, 2026), id(TENANT_B, 2026));
     }
 
     #[tokio::test]
