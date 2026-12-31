@@ -13,7 +13,7 @@ use domain::partner::Partner;
 use domain::supporting_document::{LiveSupportingDocument, SupportingDocument};
 use domain::tag::Tag;
 use domain::transaction::{
-    BookedTransaction, ReferenceChanges, Revision, SystemTransaction, Transaction, UserTransaction,
+    LiveTransaction, ReferenceChanges, Revision, SystemTransaction, Transaction, UserTransaction,
 };
 
 use crate::principal::TenantAccess;
@@ -324,7 +324,7 @@ pub struct Position {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransactionPage {
-    pub transactions: Vec<BookedTransaction>,
+    pub transactions: Vec<LiveTransaction>,
     /// Where the next page starts, if more transactions may follow.
     pub next: Option<Position>,
 }

@@ -67,7 +67,7 @@ mod tests {
     use domain::fiscal_year::{ConsumptionTaxMethod, OpenFiscalYear};
     use domain::ids::{FiscalYearId, RevisionNumber, UserId};
     use domain::monthly_summary::Month;
-    use domain::transaction::BookedTransaction;
+    use domain::transaction::LiveTransaction;
 
     use super::*;
     use crate::change_transaction::{delete_transaction, update_transaction};
@@ -204,8 +204,8 @@ mod tests {
             .unwrap();
 
         assert!(matches!(found, FoundTransaction::System(found) if found.transaction == system));
-        assert_eq!(listed[0], BookedTransaction::System(system));
-        assert!(matches!(listed[1], BookedTransaction::User(_)));
+        assert_eq!(listed[0], LiveTransaction::System(system));
+        assert!(matches!(listed[1], LiveTransaction::User(_)));
         let debits: Vec<_> = entered.entries.iter().map(|entry| entry.debit).collect();
         assert_eq!(debits, [1_000, 300]);
     }

@@ -17,7 +17,7 @@ use domain::partner::Partner;
 use domain::supporting_document::{LiveSupportingDocument, SupportingDocument};
 use domain::tag::Tag;
 use domain::transaction::{
-    BookedTransaction, LiveTransaction, OwnReferences, ReferenceChanges, Revision,
+    LiveTransaction, LiveUserTransaction, OwnReferences, ReferenceChanges, Revision,
     SystemTransaction, Transaction, UserTransaction,
 };
 
@@ -259,12 +259,12 @@ impl State {
         let revision = self.transactions.get(key)?.last()?.clone();
         let id = key.1.clone();
         Some(if self.deleted[key] {
-            UserTransaction::Deleted(domain::transaction::DeletedTransaction {
+            UserTransaction::Deleted(domain::transaction::DeletedUserTransaction {
                 id,
                 current: revision,
             })
         } else {
-            UserTransaction::Live(LiveTransaction {
+            UserTransaction::Live(LiveUserTransaction {
                 id,
                 current: revision,
             })
@@ -656,16 +656,14 @@ impl Books for InMemoryBooks {
         query: &TransactionQuery,
     ) -> Result<TransactionPage, StorageError> {
         let state = self.state.lock().unwrap();
-        let mut live: Vec<BookedTransaction> = state
+        let mut live: Vec<LiveTransaction> = state
             .transactions
             .keys()
             .chain(state.system_transactions.keys())
             .filter(|(tenant_id, _)| *tenant_id == self.tenant_id)
             .filter_map(|key| match state.any(key)? {
-                Transaction::User(UserTransaction::Live(live)) => {
-                    Some(BookedTransaction::User(live))
-                }
-                Transaction::System(system) => Some(BookedTransaction::System(system)),
+                Transaction::User(UserTransaction::Live(live)) => Some(LiveTransaction::User(live)),
+                Transaction::System(system) => Some(LiveTransaction::System(system)),
                 Transaction::User(UserTransaction::Deleted(_)) => None,
             })
             .filter(|live| {
@@ -686,7 +684,7 @@ impl Books for InMemoryBooks {
                         .is_none_or(|id| content.tags().contains(id))
             })
             .collect();
-        let position = |live: &BookedTransaction| (live.content().date(), live.id().clone());
+        let position = |live: &LiveTransaction| (live.content().date(), live.id().clone());
         live.sort_by_key(position);
         if let Some(after) = &query.after {
             live.retain(|live| position(live) > (after.date, after.id.clone()));

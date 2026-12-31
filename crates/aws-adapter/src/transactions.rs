@@ -80,8 +80,9 @@ use domain::ids::{
 use domain::money::{MonetaryAmount, PositiveMonetaryAmount};
 use domain::monthly_summary::{AccountTitleTotals, Month, MonthlySummary, SideTotals};
 use domain::transaction::{
-    BookedTransaction, DeletedTransaction, Line, LineSides, LiveTransaction, ReferenceChanges,
-    Revision, Side, SystemTransaction, Transaction, TransactionContent, UserTransaction,
+    DeletedUserTransaction, Line, LineSides, LiveTransaction, LiveUserTransaction,
+    ReferenceChanges, Revision, Side, SystemTransaction, Transaction, TransactionContent,
+    UserTransaction,
 };
 
 use crate::item::{Item, list, malformed, number, s, string};
@@ -508,7 +509,7 @@ impl DynamoDbBooks {
         }
         let filter = (!conditions.is_empty()).then(|| conditions.join(" AND "));
         let mut start = query.after.as_ref().map(|after| self.index_key(after));
-        let mut transactions: Vec<BookedTransaction> = Vec::new();
+        let mut transactions: Vec<LiveTransaction> = Vec::new();
         loop {
             let output = self
                 .dynamodb
@@ -539,10 +540,10 @@ impl DynamoDbBooks {
                 }
                 match transaction(&item)? {
                     Some(Transaction::User(UserTransaction::Live(live))) => {
-                        transactions.push(BookedTransaction::User(live));
+                        transactions.push(LiveTransaction::User(live));
                     }
                     Some(Transaction::System(system)) => {
-                        transactions.push(BookedTransaction::System(system));
+                        transactions.push(LiveTransaction::System(system));
                     }
                     Some(Transaction::User(UserTransaction::Deleted(_))) | None => {
                         return Err(malformed(
@@ -611,9 +612,9 @@ pub(crate) fn transaction(item: &Item) -> Result<Option<Transaction>, StorageErr
     }
     let current = revision(item)?;
     Ok(Some(Transaction::User(if deleted {
-        DeletedTransaction { id, current }.into()
+        DeletedUserTransaction { id, current }.into()
     } else {
-        LiveTransaction { id, current }.into()
+        LiveUserTransaction { id, current }.into()
     })))
 }
 
@@ -796,8 +797,8 @@ mod tests {
         .unwrap()
     }
 
-    fn recorded(n: u8, date: NaiveDate) -> LiveTransaction {
-        LiveTransaction::create(
+    fn recorded(n: u8, date: NaiveDate) -> LiveUserTransaction {
+        LiveUserTransaction::create(
             transaction_id(n),
             content(date),
             UserId::new("u-1").unwrap(),
@@ -1116,7 +1117,7 @@ mod tests {
             BTreeSet::from([SupportingDocumentId::new("d-1").unwrap()]),
         )
         .unwrap();
-        let recorded = LiveTransaction::create(
+        let recorded = LiveUserTransaction::create(
             transaction_id(1),
             content,
             UserId::new("u-1").unwrap(),
@@ -1380,7 +1381,7 @@ mod tests {
 
         assert_eq!(
             page.transactions,
-            [recorded(2, date(1, 15)), recorded(3, date(1, 20))].map(BookedTransaction::User)
+            [recorded(2, date(1, 15)), recorded(3, date(1, 20))].map(LiveTransaction::User)
         );
         assert_eq!(
             page.next,
@@ -1430,7 +1431,7 @@ mod tests {
 
         assert_eq!(
             page.transactions,
-            [recorded(1, date(3, 1)), recorded(2, date(3, 2))].map(BookedTransaction::User)
+            [recorded(1, date(3, 1)), recorded(2, date(3, 2))].map(LiveTransaction::User)
         );
         assert_eq!(page.next, None);
     }

@@ -16,7 +16,7 @@ use domain::monthly_summary::summary_deltas;
 use domain::standard_account_titles::standard_account_titles;
 use domain::supporting_document::SupportingDocument;
 use domain::transaction::{
-    Line, LiveTransaction, Side, Transaction, TransactionContent, TransactionContentError,
+    Line, LiveUserTransaction, Side, Transaction, TransactionContent, TransactionContentError,
     UserTransaction, reference_changes,
 };
 
@@ -145,7 +145,7 @@ pub async fn record_transaction<L: Ledger>(
     let content = content(input, &own)?;
     let year = open_year(&books, FiscalYearId::of(content.date())).await?;
     let recorded: UserTransaction =
-        LiveTransaction::create(id, content, principal.user_id().clone(), at).into();
+        LiveUserTransaction::create(id, content, principal.user_id().clone(), at).into();
     let names = Names::new(&own);
     match commit(
         &books,
@@ -278,7 +278,7 @@ pub(crate) async fn current<B: Books>(
     books: &B,
     id: &TransactionId,
     base: RevisionNumber,
-) -> Result<LiveTransaction, E> {
+) -> Result<LiveUserTransaction, E> {
     match books.transaction(id).await.map_err(E::Storage)? {
         None => Err(E::NotFound(TransactionNotFoundError { id: id.clone() })),
         Some(Transaction::System(_)) => Err(E::SystemTransaction(SystemTransactionError {
@@ -302,7 +302,7 @@ pub(crate) async fn current<B: Books>(
 /// read before (`None` when `transaction` is new), in the fiscal years
 /// `years` of its dates before and after.
 pub(crate) fn change(
-    read: Option<&LiveTransaction>,
+    read: Option<&LiveUserTransaction>,
     transaction: UserTransaction,
     years: Vec<OpenFiscalYear>,
 ) -> TransactionWrite {
@@ -616,7 +616,7 @@ pub(crate) mod tests {
             .unwrap();
 
         let side = |name: &str| parse_side(&account_title(name), yen(1_000), None).unwrap();
-        let expected = UserTransaction::Live(LiveTransaction {
+        let expected = UserTransaction::Live(LiveUserTransaction {
             id: transaction_id(1),
             current: Revision {
                 number: RevisionNumber::FIRST,

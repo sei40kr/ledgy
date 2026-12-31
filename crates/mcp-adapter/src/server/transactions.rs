@@ -14,7 +14,7 @@ use chrono::{NaiveDate, SecondsFormat, Utc};
 use domain::ids::{RevisionNumber, TransactionId};
 use domain::money::{MAX_SAFE_YEN, MonetaryAmount, PositiveMonetaryAmount};
 use domain::transaction::{
-    BookedTransaction, Line, LineSides, MAX_LINES, Side, SystemTransaction, TransactionContent,
+    Line, LineSides, LiveTransaction, MAX_LINES, Side, SystemTransaction, TransactionContent,
     TransactionContentError, UserTransaction,
 };
 use http::request::Parts;
@@ -284,8 +284,8 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
                     .transactions
                     .into_iter()
                     .map(|live| match live {
-                        BookedTransaction::User(live) => transaction(&live.into(), &list.names),
-                        BookedTransaction::System(system) => {
+                        LiveTransaction::User(live) => transaction(&live.into(), &list.names),
+                        LiveTransaction::System(system) => {
                             system_transaction(&system, &list.names)
                         }
                     })

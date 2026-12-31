@@ -1,6 +1,6 @@
 use chrono::NaiveDate;
 use domain::ids::{AccountTitleId, PartnerId, TagId, TenantId};
-use domain::transaction::BookedTransaction;
+use domain::transaction::LiveTransaction;
 
 use crate::names::Names;
 use crate::ports::{Books, Ledger, Position, StorageError, TransactionQuery};
@@ -49,7 +49,7 @@ pub enum ListTransactionsError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransactionList {
-    pub transactions: Vec<BookedTransaction>,
+    pub transactions: Vec<LiveTransaction>,
     /// Where the next page starts, if more transactions may follow.
     pub next: Option<Position>,
     pub names: Names,
