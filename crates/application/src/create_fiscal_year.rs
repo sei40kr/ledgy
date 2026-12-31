@@ -1,4 +1,4 @@
-use domain::fiscal_year::{ConsumptionTaxMethod, OpenFiscalYear};
+use domain::fiscal_year::{ConsumptionTaxMethod, FiscalYearOutOfRangeError, OpenFiscalYear};
 use domain::ids::{FiscalYearId, TenantId};
 
 use crate::ports::{Books, CreateError, Ledger, StorageError};
@@ -14,6 +14,7 @@ pub struct FiscalYearExistsError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CreateFiscalYearError {
     NotAMember(NotAMemberError),
+    OutOfRange(FiscalYearOutOfRangeError),
     Exists(FiscalYearExistsError),
     Storage(StorageError),
 }
@@ -30,11 +31,12 @@ pub async fn create_fiscal_year<L: Ledger>(
     let access = principal
         .require_member(tenant_id)
         .map_err(CreateFiscalYearError::NotAMember)?;
+    let fiscal_year = OpenFiscalYear::new(year, consumption_tax_method)
+        .map_err(CreateFiscalYearError::OutOfRange)?;
     let books = ledger
         .open(&access)
         .await
         .map_err(CreateFiscalYearError::Storage)?;
-    let fiscal_year = OpenFiscalYear::new(year, consumption_tax_method);
     books
         .create_fiscal_year(&fiscal_year)
         .await
@@ -131,6 +133,30 @@ mod tests {
         );
         assert!(ledger.opened().is_empty());
         assert_eq!(stored(&ledger, TENANT_B, 2026), None);
+    }
+
+    #[tokio::test]
+    async fn refuses_a_year_out_of_range_without_opening_the_ledger() {
+        let ledger = InMemoryLedger::default();
+
+        let result = create(
+            &ledger,
+            &member_of(&[TENANT_A]),
+            TENANT_A,
+            2101,
+            ConsumptionTaxMethod::Exempt,
+        )
+        .await;
+
+        assert_eq!(
+            result,
+            Err(CreateFiscalYearError::OutOfRange(
+                FiscalYearOutOfRangeError {
+                    id: FiscalYearId::new(2101)
+                }
+            ))
+        );
+        assert!(ledger.opened().is_empty());
     }
 
     #[tokio::test]

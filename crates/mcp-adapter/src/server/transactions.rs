@@ -755,7 +755,8 @@ mod tests {
     /// A ledger where tenant `TENANT_A` has fiscal year 2026, open.
     fn ledger() -> InMemoryLedger {
         let ledger = InMemoryLedger::default();
-        let year = OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt);
+        let year =
+            OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt).unwrap();
         ledger.put_fiscal_year(&TenantId::new(TENANT_A).unwrap(), year.into());
         ledger
     }

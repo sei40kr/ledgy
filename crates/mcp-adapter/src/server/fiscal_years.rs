@@ -3,7 +3,7 @@ use application::create_fiscal_year::{self, CreateFiscalYearError};
 use application::list_fiscal_years::{self, ListFiscalYearsError};
 use application::ports::{Ledger, TenantDirectory};
 use chrono::{SecondsFormat, Utc};
-use domain::fiscal_year::{ConsumptionTaxMethod, FiscalYear};
+use domain::fiscal_year::{ConsumptionTaxMethod, FiscalYear, OpenFiscalYear};
 use domain::ids::FiscalYearId;
 use http::request::Parts;
 use rmcp::{
@@ -66,6 +66,12 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
         match result {
             Ok(year) => answer(fiscal_year(&year.into())),
             Err(CreateFiscalYearError::NotAMember(error)) => not_a_member(error),
+            Err(CreateFiscalYearError::OutOfRange(error)) => refused(format!(
+                "{}年の会計年度は作成できません。{}年から{}年までの年を指定してください。",
+                error.id.year(),
+                OpenFiscalYear::MIN_YEAR,
+                OpenFiscalYear::MAX_YEAR
+            )),
             Err(CreateFiscalYearError::Exists(error)) => refused(format!(
                 "{}年の会計年度はすでに作成されています。",
                 error.id.year()
@@ -289,6 +295,33 @@ mod tests {
             refusal(&response),
             "2026年の会計年度はすでに作成されています。"
         );
+    }
+
+    #[tokio::test]
+    async fn creates_only_a_year_in_range() {
+        let ledger = InMemoryLedger::default();
+        let create = |year: i32| {
+            call(
+                &ledger,
+                "create_fiscal_year",
+                json!({
+                    "tenantId": TENANT_A,
+                    "year": year,
+                    "consumptionTaxMethod": "exempt",
+                }),
+            )
+        };
+
+        assert_eq!(
+            refusal(&create(1949).await),
+            "1949年の会計年度は作成できません。1950年から2100年までの年を指定してください。"
+        );
+        assert_eq!(
+            refusal(&create(2101).await),
+            "2101年の会計年度は作成できません。1950年から2100年までの年を指定してください。"
+        );
+        assert_eq!(answer(&create(1950).await)["fiscalYear"], json!(1950));
+        assert_eq!(answer(&create(2100).await)["fiscalYear"], json!(2100));
     }
 
     #[tokio::test]

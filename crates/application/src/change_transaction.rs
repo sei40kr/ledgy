@@ -198,6 +198,7 @@ mod tests {
 
     fn close(ledger: &InMemoryLedger, year: i32) {
         let closed = OpenFiscalYear::new(FiscalYearId::new(year), ConsumptionTaxMethod::Exempt)
+            .unwrap()
             .close(UserId::new("bob").unwrap(), at(0));
         ledger.put_fiscal_year(&tenant(TENANT_A), closed.into());
     }

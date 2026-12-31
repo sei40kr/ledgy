@@ -534,7 +534,7 @@ mod tests {
     const ROLE_ARN: &str = "arn:aws:iam::123456789012:role/ledgy-dev-tenant";
 
     fn year(year: i32, method: ConsumptionTaxMethod) -> OpenFiscalYear {
-        OpenFiscalYear::new(FiscalYearId::new(year), method)
+        OpenFiscalYear::new(FiscalYearId::new(year), method).unwrap()
     }
 
     #[test]

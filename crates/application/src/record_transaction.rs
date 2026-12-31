@@ -512,7 +512,8 @@ pub(crate) mod tests {
     /// A ledger where tenant `TENANT_A` has fiscal year 2026, open.
     pub(crate) fn ledger() -> InMemoryLedger {
         let ledger = InMemoryLedger::default();
-        let year = OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt);
+        let year =
+            OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt).unwrap();
         ledger.put_fiscal_year(&tenant(TENANT_A), year.into());
         ledger
     }
@@ -823,6 +824,7 @@ pub(crate) mod tests {
     async fn refuses_a_date_in_a_fiscal_year_that_is_missing_or_closed() {
         let ledger = ledger();
         let closed = OpenFiscalYear::new(FiscalYearId::new(2027), ConsumptionTaxMethod::Exempt)
+            .unwrap()
             .close(UserId::new("alice").unwrap(), at(0));
         ledger.put_fiscal_year(&tenant(TENANT_A), closed.into());
 
@@ -892,7 +894,8 @@ pub(crate) mod tests {
         let partner = add_partner(&ledger, "p-1").await;
         let document = add_document(&ledger, "d-1").await;
         let bob = member_of(&[TENANT_B]);
-        let year = OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt);
+        let year =
+            OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt).unwrap();
         ledger.put_fiscal_year(&tenant(TENANT_B), year.into());
         record(&ledger, supplies(day(2026, 1, 15), 1_000))
             .await
@@ -1033,7 +1036,8 @@ pub(crate) mod tests {
         let UserTransaction::Live(read) = recorded else {
             unreachable!()
         };
-        let year = OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt);
+        let year =
+            OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt).unwrap();
         let write = change(
             Some(&read),
             read.update(
@@ -1067,7 +1071,8 @@ pub(crate) mod tests {
         let ledger = ledger();
         let access = alice().require_member(&tenant(TENANT_A)).unwrap();
         let books = ledger.open(&access).await.unwrap();
-        let open = OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt);
+        let open =
+            OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt).unwrap();
         let write = change(
             None,
             record(&ledger, supplies(day(2026, 1, 15), 1))

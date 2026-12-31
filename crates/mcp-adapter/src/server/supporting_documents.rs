@@ -477,7 +477,9 @@ pub(super) mod tests {
         let ledger = InMemoryLedger::default();
         ledger.put_fiscal_year(
             &TenantId::new(TENANT_A).unwrap(),
-            OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt).into(),
+            OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt)
+                .unwrap()
+                .into(),
         );
         let id = uploaded(&ledger).await;
         call(&ledger, "register_supporting_document", key(&id)).await;

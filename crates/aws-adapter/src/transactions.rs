@@ -893,7 +893,7 @@ mod tests {
     }
 
     fn year() -> OpenFiscalYear {
-        OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::General)
+        OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::General).unwrap()
     }
 
     /// The write that records transaction 1 on 2026-01-15.

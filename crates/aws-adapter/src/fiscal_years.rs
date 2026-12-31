@@ -76,7 +76,9 @@ pub(crate) fn parse(item: &Item) -> Result<FiscalYear, StorageError> {
         .ok_or_else(|| malformed(item, "the sort key holds no year"))?;
     let method = ConsumptionTaxMethod::from_spelling(string(item, "consumption_tax_method")?)
         .ok_or_else(|| malformed(item, "unknown consumption tax method"))?;
-    let mut year = FiscalYear::Open(OpenFiscalYear::new(id, method));
+    let mut year = OpenFiscalYear::new(id, method)
+        .map(FiscalYear::Open)
+        .map_err(|_| malformed(item, "the year is out of range"))?;
     for record in list(item, "closing_records")? {
         let record = record
             .as_m()
@@ -122,7 +124,7 @@ mod tests {
     }
 
     fn open(method: ConsumptionTaxMethod) -> OpenFiscalYear {
-        OpenFiscalYear::new(FiscalYearId::new(2026), method)
+        OpenFiscalYear::new(FiscalYearId::new(2026), method).unwrap()
     }
 
     fn record(action: &str, by: &str, at: &str) -> AttributeValue {
@@ -166,6 +168,22 @@ mod tests {
         for year in [open.into(), closed.into(), FiscalYear::from(reopened)] {
             assert_eq!(parse(&item(&tenant_id, &year)), Ok(year));
         }
+    }
+
+    #[test]
+    fn refuses_a_year_out_of_range() {
+        let mut item = item(
+            &TenantId::new(TENANT_A).unwrap(),
+            &open(ConsumptionTaxMethod::Exempt).into(),
+        );
+        item.insert("sk".to_owned(), s("FY#2101"));
+
+        assert_eq!(
+            parse(&item),
+            Err(StorageError {
+                message: "item FY#2101 is malformed: the year is out of range".to_owned()
+            })
+        );
     }
 
     #[test]

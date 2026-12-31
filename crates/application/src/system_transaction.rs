@@ -170,7 +170,7 @@ mod tests {
     async fn keeps_one_transaction_of_a_source_in_each_fiscal_year() {
         let ledger = ledger();
         let last_year = FiscalYearId::new(2025);
-        let open = OpenFiscalYear::new(last_year, ConsumptionTaxMethod::Exempt);
+        let open = OpenFiscalYear::new(last_year, ConsumptionTaxMethod::Exempt).unwrap();
         ledger.put_fiscal_year(&tenant(TENANT_A), open.into());
         let books = books(&ledger).await;
         let own = books.own_items().await.unwrap();
@@ -249,6 +249,7 @@ mod tests {
         let books = books(&ledger).await;
         save(&books, 1, 1_000).await.unwrap();
         let closed = OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt)
+            .unwrap()
             .close(UserId::new("bob").unwrap(), at(2));
         ledger.put_fiscal_year(&tenant(TENANT_A), closed.into());
 
