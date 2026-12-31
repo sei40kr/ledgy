@@ -16,6 +16,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::fixed_assets::not_bookable;
 use super::{
     LedgyServer, TenantParams, answer, conflict, not_a_member, one_of, principal, read_failure,
     refused, tenant_id, write_failure,
@@ -45,7 +46,7 @@ struct ConsumptionTaxMethodParams {
 #[tool_router(router = fiscal_year_router, vis = "pub(super)")]
 impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServer<L, D> {
     #[tool(
-        description = "Create a fiscal year in a tenant's books, open and with the given consumption tax method."
+        description = "Create a fiscal year in a tenant's books, open and with the given consumption tax method. The year's depreciation (減価償却) of the fixed assets already registered is booked with it."
     )]
     async fn create_fiscal_year(
         &self,
@@ -76,6 +77,14 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
                 "{}年の会計年度はすでに作成されています。",
                 error.id.year()
             )),
+            Err(CreateFiscalYearError::DepreciationNotBookable(error)) => {
+                refused(not_bookable(error))
+            }
+            Err(CreateFiscalYearError::AccountTitleNotFound(error)) => refused(format!(
+                "固定資産の勘定科目「{}」が削除されているため、{}年の減価償却を記帳できず、会計年度を作成できません。先に固定資産の勘定科目を変更してください。",
+                error.id, params.year
+            )),
+            Err(CreateFiscalYearError::Conflict(_)) => conflict(),
             Err(CreateFiscalYearError::Storage(error)) => {
                 write_failure("create_fiscal_year", error)
             }

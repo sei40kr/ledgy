@@ -218,7 +218,7 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
     }
 
     #[tool(
-        description = "Book an open fiscal year's depreciation (減価償却), computed from the fixed asset register, as one system transaction dated December 31, which no user updates or deletes. It debits 減価償却費 by the business parts (each asset's depreciation × 事業専用割合, rounded up) and 事業主貸 by the rest, and credits each account title by the whole depreciation of its assets. A year's depreciation is the full-year amount × the months in service / 12, a partial month counting whole, every yen fraction rounded up, leaving 1 yen of a tangible asset under straightLine and decliningBalance. Registering, correcting, and deleting a fixed asset already keep the transaction of every open year up to date, so it is only needed for a fiscal year created after the assets were registered, or to see the figures. Returns the year's 減価償却費の計算, a row per asset, and the content of the transaction, null when there is none."
+        description = "Book an open fiscal year's depreciation (減価償却), computed from the fixed asset register, as one system transaction dated December 31, which no user updates or deletes. It debits 減価償却費 by the business parts (each asset's depreciation × 事業専用割合, rounded up) and 事業主貸 by the rest, and credits each account title by the whole depreciation of its assets. A year's depreciation is the full-year amount × the months in service / 12, a partial month counting whole, every yen fraction rounded up, leaving 1 yen of a tangible asset under straightLine and decliningBalance. Creating a fiscal year and registering, correcting, or deleting a fixed asset already keep the transaction up to date, so run it to see the figures. Returns the year's 減価償却費の計算, a row per asset, and the content of the transaction, null when there is none."
     )]
     async fn book_depreciation(
         &self,
@@ -483,7 +483,7 @@ fn refusal(tool: &str, error: WriteFixedAssetError) -> Result<CallToolResult, Er
     })
 }
 
-fn not_bookable(error: DepreciationNotBookableError) -> String {
+pub(super) fn not_bookable(error: DepreciationNotBookableError) -> String {
     let year = error.year.year();
     match error.error {
         DepreciationEntryError::AmountOutOfRange(error) => format!(
@@ -689,6 +689,40 @@ mod tests {
             format!(
                 "取引「{}」はシステムが自動で作成した取引のため、変更も削除もできません。",
                 stored["id"].as_str().unwrap()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn creates_no_year_while_its_depreciation_names_a_deleted_account_title() {
+        let ledger = with_2026();
+        let title = json!({
+            "tenantId": TENANT_A,
+            "name": "測定機器",
+            "category": "asset",
+            "line": "depreciation",
+            "defaultTaxCategory": "taxable10",
+        });
+        let title = answer(&call(&ledger, "add_account_title", title).await)["id"].clone();
+        let mut asset = machine();
+        asset["accountTitleId"] = title.clone();
+        asset["inServiceOn"] = json!("2027-01-01");
+        call(&ledger, "register_fixed_asset", asset).await;
+        let deletion = json!({ "tenantId": TENANT_A, "accountTitleId": title });
+        answer(&call(&ledger, "delete_account_title", deletion).await);
+
+        let year = json!({
+            "tenantId": TENANT_A,
+            "year": 2027,
+            "consumptionTaxMethod": "exempt",
+        });
+        let refused = call(&ledger, "create_fiscal_year", year).await;
+
+        assert_eq!(
+            refusal(&refused),
+            format!(
+                "固定資産の勘定科目「{}」が削除されているため、2027年の減価償却を記帳できず、会計年度を作成できません。先に固定資産の勘定科目を変更してください。",
+                title.as_str().unwrap()
             )
         );
     }

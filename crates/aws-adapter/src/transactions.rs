@@ -409,6 +409,21 @@ impl DynamoDbBooks {
         Ok((read.as_ref() != content).then_some(SystemChange { id, read, content }))
     }
 
+    /// The change that makes the first transaction made from `source` in
+    /// `year`, a fiscal year still to be created.
+    pub(crate) fn first_system_change<'a>(
+        &self,
+        year: FiscalYearId,
+        source: &SystemTransactionSource,
+        content: &'a TransactionContent,
+    ) -> SystemChange<'a> {
+        SystemChange {
+            id: system_transaction_id(&self.tenant_id, year, source),
+            read: None,
+            content: Some(content),
+        }
+    }
+
     pub(crate) async fn apply(
         &self,
         actions: Result<Vec<Action>, BuildError>,

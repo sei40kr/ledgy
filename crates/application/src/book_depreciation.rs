@@ -70,7 +70,7 @@ pub(crate) fn entries_for(
         .collect()
 }
 
-fn entry_for(
+pub(crate) fn entry_for(
     year: OpenFiscalYear,
     rows: &[Depreciation],
 ) -> Result<DepreciationEntry, DepreciationNotBookableError> {
@@ -212,7 +212,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn books_a_year_created_after_its_assets_were_registered() {
+    async fn books_a_year_that_has_no_entry_yet() {
         let ledger = ledger();
         register(&ledger, 1, car(100)).await.unwrap();
         open_2027(&ledger);

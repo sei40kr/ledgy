@@ -27,10 +27,10 @@ use domain::transaction::{
 };
 
 use crate::ports::{
-    AddError, Books, CreateError, FixedAssetRegister, FixedAssetRegisterWrite, FixedAssetWrite,
-    Ledger, OwnItem, OwnItems, Position, RenameError, SignedRequest, StorageError, Stored,
-    StoredFile, TenantDirectory, TransactionPage, TransactionQuery, TransactionWrite, UpdateError,
-    WriteError,
+    AddError, Books, CreateError, DepreciationEntry, FiscalYearCreation, FixedAssetRegister,
+    FixedAssetRegisterWrite, FixedAssetWrite, Ledger, OwnItem, OwnItems, Position, RenameError,
+    SignedRequest, StorageError, Stored, StoredFile, TenantDirectory, TransactionPage,
+    TransactionQuery, TransactionWrite, UpdateError, WriteError,
 };
 use crate::principal::TenantAccess;
 
@@ -331,6 +331,11 @@ impl State {
         id_refusal.or_else(|| self.effects_refusal(tenant_id, &write.years, &write.references))
     }
 
+    fn register_version(&self, tenant_id: &TenantId) -> u64 {
+        let version = self.register_versions.get(tenant_id).copied();
+        version.unwrap_or_default()
+    }
+
     /// The actions the storage adapter takes to make `content` that of the
     /// system transaction, or what it refuses them for.
     fn check_system_transaction(
@@ -551,18 +556,28 @@ impl TenantDirectory for InMemoryLedger {
 }
 
 impl Books for InMemoryBooks {
-    async fn create_fiscal_year(&self, year: &OpenFiscalYear) -> Result<(), CreateError> {
+    async fn create_fiscal_year(&self, creation: &FiscalYearCreation) -> Result<(), WriteError> {
         let mut state = self.state.lock().unwrap();
-        match state
-            .fiscal_years
-            .entry((self.tenant_id.clone(), year.id()))
-        {
-            Entry::Occupied(_) => Err(CreateError::Exists),
-            Entry::Vacant(entry) => {
-                entry.insert(year.clone().into());
-                Ok(())
-            }
+        let DepreciationEntry { year, content } = &creation.depreciation_entry;
+        let key = (self.tenant_id.clone(), year.id());
+        if state.fiscal_years.contains_key(&key) {
+            return Err(WriteError::Exists);
         }
+        let version = creation.based_on_register_version;
+        if state.register_version(&self.tenant_id) != version {
+            return Err(WriteError::Conflict);
+        }
+        let references = reference_changes(None, content.as_ref());
+        if let Some(refusal) = state.effects_refusal(&self.tenant_id, &[], &references) {
+            return Err(refusal);
+        }
+        state.fiscal_years.insert(key, year.clone().into());
+        state
+            .register_versions
+            .insert(self.tenant_id.clone(), version + 1);
+        let source = SystemTransactionSource::Depreciation;
+        state.apply_system_transaction(&self.tenant_id, year.id(), &source, content.as_ref());
+        Ok(())
     }
 
     async fn fiscal_years(&self) -> Result<Vec<FiscalYear>, StorageError> {
@@ -874,8 +889,7 @@ impl Books for InMemoryBooks {
         write: &FixedAssetRegisterWrite,
     ) -> Result<(), WriteError> {
         let mut state = self.state.lock().unwrap();
-        let version = state.register_versions.get(&self.tenant_id).copied();
-        if version.unwrap_or_default() != write.based_on_version {
+        if state.register_version(&self.tenant_id) != write.based_on_version {
             return Err(WriteError::Conflict);
         }
         let source = SystemTransactionSource::Depreciation;

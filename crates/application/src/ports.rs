@@ -45,11 +45,15 @@ pub trait TenantDirectory: Sync {
 
 /// One tenant's books.
 pub trait Books: Send + Sync {
-    /// Writes the year only if the tenant has no fiscal year with its ID.
+    /// Writes the year with its depreciation entry, or nothing. Refused as
+    /// [`WriteError::Exists`] if the tenant has a fiscal year with its ID, and
+    /// as [`WriteError::Conflict`] unless the register is still at the version
+    /// the creation is based on. The register moves to the next version, so a
+    /// register write that did not see the year is refused.
     fn create_fiscal_year(
         &self,
-        year: &OpenFiscalYear,
-    ) -> impl Future<Output = Result<(), CreateError>> + Send;
+        creation: &FiscalYearCreation,
+    ) -> impl Future<Output = Result<(), WriteError>> + Send;
 
     /// Every fiscal year of the tenant, in no particular order.
     fn fiscal_years(&self) -> impl Future<Output = Result<Vec<FiscalYear>, StorageError>> + Send;
@@ -319,6 +323,12 @@ pub struct FixedAssetWrite {
 pub struct DepreciationEntry {
     pub year: OpenFiscalYear,
     pub content: Option<TransactionContent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FiscalYearCreation {
+    pub based_on_register_version: u64,
+    pub depreciation_entry: DepreciationEntry,
 }
 
 /// An HTTP request signed for the client to send as is.

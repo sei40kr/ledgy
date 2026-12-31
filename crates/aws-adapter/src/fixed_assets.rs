@@ -58,22 +58,7 @@ impl DynamoDbBooks {
         write: &FixedAssetRegisterWrite,
         changes: &[SystemChange],
     ) -> Result<Vec<Action>, BuildError> {
-        let mut version = self.key(REGISTER_VERSION.to_owned());
-        let next = AttributeValue::N((write.based_on_version + 1).to_string());
-        version.insert("version".to_owned(), next);
-        let version = Put::builder()
-            .table_name(&self.table_name)
-            .set_item(Some(version));
-        let version = match write.based_on_version {
-            0 => version.condition_expression("attribute_not_exists(sk)"),
-            base => version
-                .condition_expression("version = :base")
-                .expression_attribute_values(":base", AttributeValue::N(base.to_string())),
-        };
-        let mut actions = vec![(
-            TransactWriteItem::builder().put(version.build()?).build(),
-            Some(WriteError::Conflict),
-        )];
+        let mut actions = vec![self.next_register_version(write.based_on_version)?];
         if let Some(FixedAssetWrite { asset, deleted }) = &write.changed_asset {
             let mut item = self.key(format!("{PREFIX}{}", asset.id().as_str()));
             item.extend(attributes(asset.content(), *deleted));
@@ -87,6 +72,26 @@ impl DynamoDbBooks {
         let years: Vec<_> = entries.map(|entry| entry.year.clone()).collect();
         actions.extend(self.system_actions(&years, changes)?);
         Ok(actions)
+    }
+
+    /// Moves the register on from version `base`, if it is still at it.
+    pub(crate) fn next_register_version(&self, base: u64) -> Result<Action, BuildError> {
+        let mut version = self.key(REGISTER_VERSION.to_owned());
+        let next = AttributeValue::N((base + 1).to_string());
+        version.insert("version".to_owned(), next);
+        let version = Put::builder()
+            .table_name(&self.table_name)
+            .set_item(Some(version));
+        let version = match base {
+            0 => version.condition_expression("attribute_not_exists(sk)"),
+            base => version
+                .condition_expression("version = :base")
+                .expression_attribute_values(":base", AttributeValue::N(base.to_string())),
+        };
+        Ok((
+            TransactWriteItem::builder().put(version.build()?).build(),
+            Some(WriteError::Conflict),
+        ))
     }
 }
 
@@ -172,7 +177,7 @@ fn asset(item: &Item) -> Result<FixedAsset, StorageError> {
 
 #[cfg(test)]
 mod tests {
-    use application::ports::{Books, DepreciationEntry};
+    use application::ports::{Books, DepreciationEntry, FiscalYearCreation};
     use aws_sdk_dynamodb::operation::get_item::GetItemOutput;
     use aws_sdk_dynamodb::operation::query::QueryOutput;
     use aws_smithy_mocks::{Rule, mock};
@@ -379,6 +384,32 @@ mod tests {
         assert_eq!(
             references.expression_attribute_values().unwrap()[":delta"],
             AttributeValue::N("2".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn creates_a_year_with_its_entry_and_the_next_register_version() {
+        let sent = Transactions::default();
+        let books = books(&[&transact(&sent).then_output(committed)]).await;
+        let creation = FiscalYearCreation {
+            based_on_register_version: 4,
+            depreciation_entry: entry(2027, Some(2_000)),
+        };
+
+        assert_eq!(books.create_fiscal_year(&creation).await, Ok(()));
+
+        let sent = sent.lock().unwrap();
+        let mut keys = keys(&sent[0]);
+        assert!(keys.remove(2).starts_with("TX#"));
+        assert_eq!(
+            keys,
+            ["FY#2027", "FAREG", &format!("AT#{SOFTWARE}"), "MS#2027-12"]
+        );
+        let register = sent[0][1].put().unwrap();
+        assert_eq!(register.condition_expression(), Some("version = :base"));
+        assert_eq!(
+            register.item()["version"],
+            AttributeValue::N("5".to_owned())
         );
     }
 

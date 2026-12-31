@@ -10,9 +10,10 @@ mod transactions;
 pub use tenants::CognitoTenantDirectory;
 
 use application::ports::{
-    AddError, Books, CreateError, FixedAssetRegister, FixedAssetRegisterWrite, Ledger, OwnItem,
-    OwnItems, RenameError, SignedRequest, StorageError, Stored, StoredFile, TransactionPage,
-    TransactionQuery, TransactionWrite, UpdateError, WriteError,
+    AddError, Books, CreateError, DepreciationEntry, FiscalYearCreation, FixedAssetRegister,
+    FixedAssetRegisterWrite, Ledger, OwnItem, OwnItems, RenameError, SignedRequest, StorageError,
+    Stored, StoredFile, TransactionPage, TransactionQuery, TransactionWrite, UpdateError,
+    WriteError,
 };
 use application::principal::TenantAccess;
 use aws_sdk_dynamodb::config::Credentials;
@@ -35,6 +36,7 @@ use domain::transaction::{Revision, SystemTransactionSource, Transaction, Transa
 
 use crate::item::{Item, number, s};
 use crate::own::{ACCOUNT_TITLES, PARTNERS, TAGS};
+use crate::transactions::Action;
 
 /// Opens a tenant's books by assuming the tenant role with a `tenant_id`
 /// session tag, so IAM limits every access to that tenant's partition and to
@@ -125,9 +127,8 @@ impl Ledger for DynamoDbLedger {
 }
 
 impl Books for DynamoDbBooks {
-    async fn create_fiscal_year(&self, year: &OpenFiscalYear) -> Result<(), CreateError> {
-        self.put_new(fiscal_years::item(&self.tenant_id, &year.clone().into()))
-            .await
+    async fn create_fiscal_year(&self, creation: &FiscalYearCreation) -> Result<(), WriteError> {
+        self.apply(self.creation_actions(creation)).await
     }
 
     async fn fiscal_years(&self) -> Result<Vec<FiscalYear>, StorageError> {
@@ -404,6 +405,30 @@ impl DynamoDbBooks {
         ])
     }
 
+    fn creation_actions(&self, creation: &FiscalYearCreation) -> Result<Vec<Action>, BuildError> {
+        let DepreciationEntry { year, content } = &creation.depreciation_entry;
+        let put = Put::builder()
+            .table_name(&self.table_name)
+            .set_item(Some(fiscal_years::item(
+                &self.tenant_id,
+                &year.clone().into(),
+            )))
+            .condition_expression("attribute_not_exists(sk)")
+            .build()?;
+        let source = SystemTransactionSource::Depreciation;
+        let content = content.as_ref();
+        let change = content.map(|content| self.first_system_change(year.id(), &source, content));
+        let mut actions = vec![
+            (
+                TransactWriteItem::builder().put(put).build(),
+                Some(WriteError::Exists),
+            ),
+            self.next_register_version(creation.based_on_register_version)?,
+        ];
+        actions.extend(self.system_actions(&[], change.as_slice())?);
+        Ok(actions)
+    }
+
     /// Puts `item` only if the tenant has no item with its sort key.
     ///
     /// A conflict with a write in progress is a storage error, not
@@ -664,15 +689,26 @@ mod tests {
     ) -> RuleBuilder<TransactWriteItemsInput, TransactWriteItemsOutput, TransactWriteItemsError>
     {
         mock!(aws_sdk_dynamodb::Client::transact_write_items).match_requests(move |req| {
-            let [action] = req.transact_items() else {
+            let [year, _] = req.transact_items() else {
                 return false;
             };
-            action.put().is_some_and(|put| {
+            year.put().is_some_and(|put| {
                 put.table_name() == "ledgy-dev"
                     && put.condition_expression() == Some("attribute_not_exists(sk)")
                     && put.item().get("tenant_id") == Some(&s(tenant_id))
             })
         })
+    }
+
+    /// The creation of `id` in books whose register was never written.
+    fn creation(id: i32) -> FiscalYearCreation {
+        FiscalYearCreation {
+            based_on_register_version: 0,
+            depreciation_entry: DepreciationEntry {
+                year: year(id, ConsumptionTaxMethod::Exempt),
+                content: None,
+            },
+        }
     }
 
     fn access(tenant_id: &str) -> TenantAccess {
@@ -693,12 +729,12 @@ mod tests {
             &tokens,
         );
         let books = ledger.open(&access(TENANT_A)).await.unwrap();
-        let year = year(2026, ConsumptionTaxMethod::Exempt);
+        let year = creation(2026);
 
         assert_eq!(books.create_fiscal_year(&year).await, Ok(()));
         assert_eq!(
             books.create_fiscal_year(&year).await,
-            Err(CreateError::Exists)
+            Err(WriteError::Exists)
         );
         assert_eq!(
             *tokens.0.lock().unwrap(),
@@ -721,7 +757,7 @@ mod tests {
             &[],
             &tokens,
         );
-        let year = year(2026, ConsumptionTaxMethod::Exempt);
+        let year = creation(2026);
 
         for tenant_id in [TENANT_A, TENANT_B] {
             let books = ledger.open(&access(tenant_id)).await.unwrap();
@@ -770,11 +806,8 @@ mod tests {
             &SessionTokens::default(),
         );
         let books = ledger.open(&access(TENANT_A)).await.unwrap();
-        match books
-            .create_fiscal_year(&year(2026, ConsumptionTaxMethod::Exempt))
-            .await
-        {
-            Err(CreateError::Storage(error)) => assert!(
+        match books.create_fiscal_year(&creation(2026)).await {
+            Err(WriteError::Storage(error)) => assert!(
                 error.message.contains("Requested resource not found"),
                 "{}",
                 error.message
@@ -943,12 +976,10 @@ mod tests {
         ])
         .await;
 
-        assert!(matches!(
-            books
-                .create_fiscal_year(&year(2026, ConsumptionTaxMethod::Exempt))
-                .await,
-            Err(CreateError::Storage(_))
-        ));
+        assert_eq!(
+            books.create_fiscal_year(&creation(2026)).await,
+            Err(WriteError::Conflict)
+        );
     }
 
     #[derive(Debug, Clone, Default)]
@@ -1015,7 +1046,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(books.create_fiscal_year(&open).await, Ok(()));
+        assert_eq!(books.create_fiscal_year(&creation(2026)).await, Ok(()));
         assert_eq!(
             books.update_fiscal_year(&open.into(), &closed.into()).await,
             Ok(())
