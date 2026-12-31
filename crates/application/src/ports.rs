@@ -205,12 +205,6 @@ pub trait Books: Send + Sync {
         write: &TransactionWrite,
     ) -> impl Future<Output = Result<(), WriteError>> + Send;
 
-    /// Like [`Books::write_transaction`], for a system transaction.
-    fn write_system_transaction(
-        &self,
-        write: &SystemTransactionWrite,
-    ) -> impl Future<Output = Result<(), WriteError>> + Send;
-
     /// Records the upload of the file `document` is to hold, only if the
     /// tenant has no upload with its ID. It never changes.
     fn add_upload(
@@ -353,15 +347,11 @@ pub struct TransactionPage {
     pub next: Option<Position>,
 }
 
-/// One write to a transaction: the revision it appends, and what that does to
-/// the monthly summaries and to the references of the tenant's own items.
+/// One write to a transaction, and what it does to the monthly summaries and
+/// to the references of the tenant's own items.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransactionWrite {
-    /// The revision the write replaces as current, or `None` when it creates
-    /// the transaction.
-    pub based_on: Option<RevisionNumber>,
-    /// The transaction after the write, its new revision current.
-    pub transaction: UserTransaction,
+    pub change: TransactionChange,
     /// The fiscal years the transaction's dates fall in before and after the
     /// write, each as read open. The write is refused if any changed since.
     pub years: Vec<OpenFiscalYear>,
@@ -369,14 +359,25 @@ pub struct TransactionWrite {
     pub references: ReferenceChanges,
 }
 
-/// One write to a system transaction, with the same effects on the rest of
-/// the books as a [`TransactionWrite`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SystemTransactionWrite {
-    pub change: SystemTransactionChange,
-    pub years: Vec<OpenFiscalYear>,
-    pub summary_deltas: BTreeMap<Month, AccountTitleTotals>,
-    pub references: ReferenceChanges,
+pub enum TransactionChange {
+    User {
+        /// The revision the write replaces as current, or `None` when it
+        /// creates the transaction.
+        based_on: Option<RevisionNumber>,
+        /// The transaction after the write, its new revision current.
+        transaction: UserTransaction,
+    },
+    System(SystemTransactionChange),
+}
+
+impl TransactionChange {
+    pub fn id(&self) -> &TransactionId {
+        match self {
+            Self::User { transaction, .. } => transaction.id(),
+            Self::System(change) => change.id(),
+        }
+    }
 }
 
 /// What a write does to a system transaction. `read` is the transaction as

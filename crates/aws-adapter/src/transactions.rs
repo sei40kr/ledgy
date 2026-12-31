@@ -59,11 +59,11 @@
 //! is conditioned on every attribute of the item it read being unchanged, or,
 //! when it read none, on there being none or a deleted system transaction's.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroU64;
 
 use application::ports::{
-    Position, StorageError, SystemTransactionChange, SystemTransactionWrite, TransactionPage,
+    Position, StorageError, SystemTransactionChange, TransactionChange, TransactionPage,
     TransactionQuery, TransactionWrite, WriteError,
 };
 use application::record_transaction::side;
@@ -73,16 +73,14 @@ use aws_sdk_dynamodb::types::builders::PutBuilder;
 use aws_sdk_dynamodb::types::{AttributeValue, ConditionCheck, Put, TransactWriteItem, Update};
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use domain::account_title::TaxCategory;
-use domain::fiscal_year::OpenFiscalYear;
 use domain::ids::{
     EmptyIdError, PartnerId, RevisionNumber, SupportingDocumentId, TagId, TransactionId, UserId,
 };
 use domain::money::{MonetaryAmount, PositiveMonetaryAmount};
 use domain::monthly_summary::{AccountTitleTotals, Month, MonthlySummary, SideTotals};
 use domain::transaction::{
-    DeletedUserTransaction, Line, LineSides, LiveTransaction, LiveUserTransaction,
-    ReferenceChanges, Revision, Side, SystemTransaction, Transaction, TransactionContent,
-    UserTransaction,
+    DeletedUserTransaction, Line, LineSides, LiveTransaction, LiveUserTransaction, Revision, Side,
+    SystemTransaction, Transaction, TransactionContent, UserTransaction,
 };
 
 use crate::item::{Item, list, malformed, number, s, string};
@@ -281,19 +279,9 @@ impl DynamoDbBooks {
 
     /// Applies `write` in one `TransactWriteItems`.
     pub(crate) async fn write(&self, write: &TransactionWrite) -> Result<(), WriteError> {
-        self.apply(self.actions(write)).await
-    }
-
-    /// Like [`Self::write`], for a system transaction.
-    pub(crate) async fn write_system(
-        &self,
-        write: &SystemTransactionWrite,
-    ) -> Result<(), WriteError> {
-        self.apply(self.system_actions(write)).await
-    }
-
-    async fn apply(&self, actions: Result<Vec<Action>, BuildError>) -> Result<(), WriteError> {
-        let actions = actions.map_err(|error| WriteError::Storage(storage_error(error)))?;
+        let actions = self
+            .actions(write)
+            .map_err(|error| WriteError::Storage(storage_error(error)))?;
         if actions.len() > MAX_ACTIONS {
             return Err(WriteError::TooLarge);
         }
@@ -303,8 +291,20 @@ impl DynamoDbBooks {
         })
     }
 
-    fn system_actions(&self, write: &SystemTransactionWrite) -> Result<Vec<Action>, BuildError> {
-        let item = match &write.change {
+    fn actions(&self, write: &TransactionWrite) -> Result<Vec<Action>, BuildError> {
+        let mut actions = match &write.change {
+            TransactionChange::User {
+                based_on,
+                transaction,
+            } => self.user_puts(*based_on, transaction)?,
+            TransactionChange::System(change) => vec![self.system_put(change)?],
+        };
+        actions.extend(self.effects(write)?);
+        Ok(actions)
+    }
+
+    fn system_put(&self, change: &SystemTransactionChange) -> Result<Action, BuildError> {
+        let item = match change {
             SystemTransactionChange::Save { saved, .. } => {
                 self.system_transaction_item(saved, true)
             }
@@ -313,7 +313,7 @@ impl DynamoDbBooks {
         let put = Put::builder()
             .table_name(&self.table_name)
             .set_item(Some(item));
-        let (put, refusal) = match write.change.transition().0 {
+        let (put, refusal) = match change.transition().0 {
             None => (
                 put.condition_expression(NO_LIVE_SYSTEM_TRANSACTION)
                     .expression_attribute_names("#system", "system")
@@ -325,23 +325,22 @@ impl DynamoDbBooks {
                 WriteError::Stale,
             ),
         };
-        let mut actions = vec![(
+        Ok((
             TransactWriteItem::builder().put(put.build()?).build(),
             Some(refusal),
-        )];
-        actions.extend(self.effects(&write.years, &write.references, &write.summary_deltas)?);
-        Ok(actions)
+        ))
     }
 
-    fn actions(&self, write: &TransactionWrite) -> Result<Vec<Action>, BuildError> {
-        let transaction = &write.transaction;
-        let (condition, refusal) = match write.based_on {
+    fn user_puts(
+        &self,
+        based_on: Option<RevisionNumber>,
+        transaction: &UserTransaction,
+    ) -> Result<Vec<Action>, BuildError> {
+        let (condition, refusal) = match based_on {
             None => ("attribute_not_exists(sk)", WriteError::Exists),
             Some(_) => ("revision = :base", WriteError::Stale),
         };
-        let base = write
-            .based_on
-            .map(|base| Item::from([(":base".to_owned(), n(base.get()))]));
+        let base = based_on.map(|base| Item::from([(":base".to_owned(), n(base.get()))]));
         let put = Put::builder()
             .table_name(&self.table_name)
             .set_item(Some(self.transaction_item(transaction)))
@@ -355,7 +354,7 @@ impl DynamoDbBooks {
             ))
             .condition_expression("attribute_not_exists(sk)")
             .build()?;
-        let mut actions = vec![
+        Ok(vec![
             (
                 TransactWriteItem::builder().put(put).build(),
                 Some(refusal.clone()),
@@ -364,20 +363,13 @@ impl DynamoDbBooks {
                 TransactWriteItem::builder().put(revision).build(),
                 Some(refusal),
             ),
-        ];
-        actions.extend(self.effects(&write.years, &write.references, &write.summary_deltas)?);
-        Ok(actions)
+        ])
     }
 
     /// What a write to a transaction does to the rest of the books.
-    fn effects(
-        &self,
-        years: &[OpenFiscalYear],
-        references: &ReferenceChanges,
-        summary_deltas: &BTreeMap<Month, AccountTitleTotals>,
-    ) -> Result<Vec<Action>, BuildError> {
+    fn effects(&self, write: &TransactionWrite) -> Result<Vec<Action>, BuildError> {
         let mut actions = Vec::new();
-        for year in years {
+        for year in &write.years {
             let check = ConditionCheck::builder()
                 .table_name(&self.table_name)
                 .set_key(Some(self.key(fiscal_years::sk(year.id()))))
@@ -389,7 +381,10 @@ impl DynamoDbBooks {
                 Some(WriteError::FiscalYearChanged(year.id())),
             ));
         }
-        for (references, delta) in [(&references.added, 1), (&references.removed, -1)] {
+        for (references, delta) in [
+            (&write.references.added, 1),
+            (&write.references.removed, -1),
+        ] {
             // Only an item the write starts referencing can have been deleted.
             let refused = |error| (delta > 0).then_some(error);
             for id in &references.account_titles {
@@ -417,7 +412,7 @@ impl DynamoDbBooks {
                 ));
             }
         }
-        for (month, totals) in summary_deltas {
+        for (month, totals) in &write.summary_deltas {
             actions.push((self.add_to_summary(*month, totals)?, None));
         }
         Ok(actions)
@@ -815,11 +810,13 @@ mod tests {
         let recorded = recorded(1, date(1, 15));
         let next = Some(&recorded.current.content);
         TransactionWrite {
-            based_on: None,
             summary_deltas: summary_deltas(None, next),
             references: reference_changes(None, next),
             years: vec![year()],
-            transaction: recorded.into(),
+            change: TransactionChange::User {
+                based_on: None,
+                transaction: recorded.into(),
+            },
         }
     }
 
@@ -832,11 +829,13 @@ mod tests {
             DateTime::from_timestamp(1_767_225_601, 500_000_000).unwrap(),
         );
         TransactionWrite {
-            based_on: Some(RevisionNumber::FIRST),
             summary_deltas: summary_deltas(previous, None),
             references: reference_changes(previous, None),
             years: vec![year()],
-            transaction: deleted.into(),
+            change: TransactionChange::User {
+                based_on: Some(RevisionNumber::FIRST),
+                transaction: deleted.into(),
+            },
         }
     }
 
@@ -1125,11 +1124,13 @@ mod tests {
         );
         let next = Some(&recorded.current.content);
         TransactionWrite {
-            based_on: None,
             summary_deltas: summary_deltas(None, next),
             references: reference_changes(None, next),
             years: vec![year()],
-            transaction: recorded.into(),
+            change: TransactionChange::User {
+                based_on: None,
+                transaction: recorded.into(),
+            },
         }
     }
 
@@ -1201,6 +1202,9 @@ mod tests {
         let writer = books(&[&transact(&sent).then_output(committed)]).await;
         let write = deletion();
         writer.write_transaction(&write).await.unwrap();
+        let TransactionChange::User { transaction, .. } = write.change else {
+            unreachable!()
+        };
         let actions = sent.lock().unwrap()[0].clone();
         let item = actions[0].put().unwrap().item().clone();
         let deleting = actions[1].put().unwrap().item().clone();
@@ -1233,13 +1237,13 @@ mod tests {
         let id = transaction_id(1);
         assert_eq!(
             reader.transaction(&id).await,
-            Ok(Some(Transaction::User(write.transaction.clone())))
+            Ok(Some(Transaction::User(transaction.clone())))
         );
         assert_eq!(
             reader.revisions(&id).await,
             Ok(vec![
                 recorded(1, date(1, 15)).current,
-                write.transaction.current().clone()
+                transaction.current().clone()
             ])
         );
     }
@@ -1254,15 +1258,15 @@ mod tests {
     async fn sent_put(change: SystemTransactionChange) -> Put {
         let (before, after) = change.transition();
         let (previous, next) = (before.map(|t| &t.content), after.map(|t| &t.content));
-        let write = SystemTransactionWrite {
+        let write = TransactionWrite {
             years: vec![year()],
             summary_deltas: summary_deltas(previous, next),
             references: reference_changes(previous, next),
-            change,
+            change: TransactionChange::System(change),
         };
         let sent = Transactions::default();
         let books = books(&[&transact(&sent).then_output(committed)]).await;
-        books.write_system_transaction(&write).await.unwrap();
+        books.write_transaction(&write).await.unwrap();
         let actions = sent.lock().unwrap()[0].clone();
         assert_eq!(actions.iter().filter(|a| a.put().is_some()).count(), 1);
         actions[0].put().unwrap().clone()

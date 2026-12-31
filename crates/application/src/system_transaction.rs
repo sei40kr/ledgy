@@ -3,7 +3,9 @@ use domain::monthly_summary::summary_deltas;
 use domain::transaction::{SystemTransaction, Transaction, TransactionContent, reference_changes};
 
 use crate::change_transaction::years;
-use crate::ports::{Books, ConflictError, SystemTransactionChange, SystemTransactionWrite};
+use crate::ports::{
+    Books, ConflictError, SystemTransactionChange, TransactionChange, TransactionWrite,
+};
 use crate::record_transaction::{TransactionIdTakenError, WriteTransactionError, refusal};
 
 use WriteTransactionError as E;
@@ -47,13 +49,13 @@ async fn write<B: Books>(books: &B, change: SystemTransactionChange) -> Result<(
     let (before, after) = change.transition();
     let (previous, next) = (before.map(|t| &t.content), after.map(|t| &t.content));
     let dates = [previous, next].into_iter().flatten().map(|c| c.date());
-    let write = SystemTransactionWrite {
+    let write = TransactionWrite {
         years: years(books, dates).await?,
         summary_deltas: summary_deltas(previous, next),
         references: reference_changes(previous, next),
-        change,
+        change: TransactionChange::System(change),
     };
-    match books.write_system_transaction(&write).await {
+    match books.write_transaction(&write).await {
         Ok(()) => Ok(()),
         Err(error) => Err(match refusal(books, write.change.id(), None, error).await {
             E::IdTaken(_) => E::Conflict(ConflictError),

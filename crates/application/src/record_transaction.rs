@@ -26,7 +26,8 @@ use crate::change_partner::PartnerNotFoundError;
 use crate::change_tag::TagNotFoundError;
 use crate::download_supporting_document::SupportingDocumentNotFoundError;
 use crate::ports::{
-    Books, ConflictError, Ledger, OwnItems, StorageError, TransactionWrite, WriteError,
+    Books, ConflictError, Ledger, OwnItems, StorageError, TransactionChange, TransactionWrite,
+    WriteError,
 };
 use crate::principal::{NotAMemberError, Principal};
 
@@ -137,7 +138,7 @@ pub async fn record_transaction<L: Ledger>(
     let year = open_year(&books, FiscalYearId::of(content.date())).await?;
     let recorded: UserTransaction =
         LiveUserTransaction::create(id, content, principal.user_id().clone(), at).into();
-    match commit(&books, change(None, recorded.clone(), vec![year])).await {
+    match commit(&books, None, recorded.clone(), vec![year]).await {
         Err(E::IdTaken(_)) => retried(&books, &recorded).await,
         result => result,
     }
@@ -282,7 +283,7 @@ pub(crate) async fn current<B: Books>(
 /// The write that makes `transaction` current over `read`, the transaction as
 /// read before (`None` when `transaction` is new), in the fiscal years
 /// `years` of its dates before and after.
-pub(crate) fn change(
+fn change(
     read: Option<&LiveUserTransaction>,
     transaction: UserTransaction,
     years: Vec<OpenFiscalYear>,
@@ -295,22 +296,30 @@ pub(crate) fn change(
     let summary_deltas = summary_deltas(previous, next);
     let references = reference_changes(previous, next);
     TransactionWrite {
-        based_on: read.map(|read| read.current.number),
-        transaction,
+        change: TransactionChange::User {
+            based_on: read.map(|read| read.current.number),
+            transaction,
+        },
         years,
         summary_deltas,
         references,
     }
 }
 
-/// Applies `write`, returning its transaction.
+/// Applies the [`change`] these describe, returning `transaction`.
 pub(crate) async fn commit<B: Books>(
     books: &B,
-    write: TransactionWrite,
+    read: Option<&LiveUserTransaction>,
+    transaction: UserTransaction,
+    years: Vec<OpenFiscalYear>,
 ) -> Result<UserTransaction, E> {
+    let write = change(read, transaction.clone(), years);
     match books.write_transaction(&write).await {
-        Ok(()) => Ok(write.transaction),
-        Err(error) => Err(refusal(books, write.transaction.id(), write.based_on, error).await),
+        Ok(()) => Ok(transaction),
+        Err(error) => {
+            let based_on = read.map(|read| read.current.number);
+            Err(refusal(books, transaction.id(), based_on, error).await)
+        }
     }
 }
 
@@ -1050,16 +1059,16 @@ pub(crate) mod tests {
 
         let unmoved = refusal(
             &books,
-            write.transaction.id(),
-            write.based_on,
+            write.change.id(),
+            Some(RevisionNumber::FIRST),
             WriteError::Stale,
         )
         .await;
         books.write_transaction(&write).await.unwrap();
         let moved = refusal(
             &books,
-            write.transaction.id(),
-            write.based_on,
+            write.change.id(),
+            Some(RevisionNumber::FIRST),
             WriteError::Stale,
         )
         .await;
@@ -1090,18 +1099,12 @@ pub(crate) mod tests {
         );
         let changed = WriteError::FiscalYearChanged(FiscalYearId::new(2026));
 
-        let still_open = refusal(
-            &books,
-            write.transaction.id(),
-            write.based_on,
-            changed.clone(),
-        )
-        .await;
+        let still_open = refusal(&books, write.change.id(), None, changed.clone()).await;
         ledger.put_fiscal_year(
             &tenant(TENANT_A),
             FiscalYear::from(open.close(UserId::new("bob").unwrap(), at(5))),
         );
-        let now_closed = refusal(&books, write.transaction.id(), write.based_on, changed).await;
+        let now_closed = refusal(&books, write.change.id(), None, changed).await;
 
         assert_eq!(still_open, E::Conflict(ConflictError));
         assert_eq!(

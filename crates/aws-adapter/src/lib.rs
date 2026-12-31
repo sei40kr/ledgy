@@ -10,8 +10,8 @@ pub use tenants::CognitoTenantDirectory;
 
 use application::ports::{
     AddError, Books, CreateError, Ledger, OwnItem, OwnItems, RenameError, SignedRequest,
-    StorageError, Stored, StoredFile, SystemTransactionWrite, TransactionPage, TransactionQuery,
-    TransactionWrite, UpdateError, WriteError,
+    StorageError, Stored, StoredFile, TransactionPage, TransactionQuery, TransactionWrite,
+    UpdateError, WriteError,
 };
 use application::principal::TenantAccess;
 use aws_sdk_dynamodb::config::Credentials;
@@ -289,13 +289,6 @@ impl Books for DynamoDbBooks {
 
     async fn write_transaction(&self, write: &TransactionWrite) -> Result<(), WriteError> {
         self.write(write).await
-    }
-
-    async fn write_system_transaction(
-        &self,
-        write: &SystemTransactionWrite,
-    ) -> Result<(), WriteError> {
-        self.write_system(write).await
     }
 
     async fn add_upload(&self, document: &LiveSupportingDocument) -> Result<(), CreateError> {
