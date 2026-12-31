@@ -6,13 +6,12 @@ use std::collections::BTreeSet;
 use chrono::{DateTime, NaiveDate, Utc};
 use domain::fiscal_year::OpenFiscalYear;
 use domain::ids::{FiscalYearId, RevisionNumber, TenantId, TransactionId};
+use domain::transaction::UserTransaction;
 
-use crate::names::Names;
 use crate::ports::{Books, Ledger};
 use crate::principal::Principal;
 use crate::record_transaction::{
-    ContentInput, NamedTransaction, WriteTransactionError, change, commit, content, current, open,
-    open_year,
+    ContentInput, WriteTransactionError, change, commit, content, current, open, open_year,
 };
 
 /// Replaces the content of transaction `id`, whose current revision must be
@@ -26,7 +25,7 @@ pub async fn update_transaction<L: Ledger>(
     base: RevisionNumber,
     input: ContentInput,
     at: DateTime<Utc>,
-) -> Result<NamedTransaction, WriteTransactionError> {
+) -> Result<UserTransaction, WriteTransactionError> {
     let books = open(ledger, principal, tenant_id).await?;
     let read = current(&books, &id, base).await?;
     let own = books
@@ -36,12 +35,7 @@ pub async fn update_transaction<L: Ledger>(
     let content = content(input, &own)?;
     let years = years(&books, [read.current.content.date(), content.date()]).await?;
     let updated = read.update(content, principal.user_id().clone(), at);
-    commit(
-        &books,
-        change(Some(&read), updated.into(), years),
-        Names::new(&own),
-    )
-    .await
+    commit(&books, change(Some(&read), updated.into(), years)).await
 }
 
 /// Soft-deletes transaction `id`, whose current revision must be `base` and
@@ -53,21 +47,12 @@ pub async fn delete_transaction<L: Ledger>(
     id: TransactionId,
     base: RevisionNumber,
     at: DateTime<Utc>,
-) -> Result<NamedTransaction, WriteTransactionError> {
+) -> Result<UserTransaction, WriteTransactionError> {
     let books = open(ledger, principal, tenant_id).await?;
     let read = current(&books, &id, base).await?;
     let years = years(&books, [read.current.content.date()]).await?;
-    let own = books
-        .own_items()
-        .await
-        .map_err(WriteTransactionError::Storage)?;
     let deleted = read.delete(principal.user_id().clone(), at);
-    commit(
-        &books,
-        change(Some(&read), deleted.into(), years),
-        Names::new(&own),
-    )
-    .await
+    commit(&books, change(Some(&read), deleted.into(), years)).await
 }
 
 /// The open fiscal years `dates` fall in, each once.
@@ -91,7 +76,7 @@ mod tests {
     use domain::fiscal_year::{ConsumptionTaxMethod, FiscalYearClosedError};
     use domain::ids::{SupportingDocumentId, UserId};
     use domain::monthly_summary::{Month, SideTotals};
-    use domain::transaction::{RevisionAction, UserTransaction};
+    use domain::transaction::RevisionAction;
 
     use super::*;
     use crate::change_account_title::delete_account_title;
@@ -118,7 +103,7 @@ mod tests {
         ledger: &InMemoryLedger,
         base: u64,
         input: ContentInput,
-    ) -> Result<NamedTransaction, E> {
+    ) -> Result<UserTransaction, E> {
         let id = transaction_id(1);
         update_transaction(
             ledger,
@@ -132,7 +117,7 @@ mod tests {
         .await
     }
 
-    async fn delete(ledger: &InMemoryLedger, base: u64) -> Result<NamedTransaction, E> {
+    async fn delete(ledger: &InMemoryLedger, base: u64) -> Result<UserTransaction, E> {
         let id = transaction_id(1);
         delete_transaction(
             ledger,
@@ -228,18 +213,12 @@ mod tests {
             .await
             .unwrap();
 
-        let current = updated.transaction.current();
+        let current = updated.current();
         assert_eq!(current.number, revision(2));
         assert_eq!(current.content.date(), day(2026, 2, 1));
         assert_eq!(current.recorded_at, at(2));
-        assert_eq!(
-            updated.transaction.action(revision(2)),
-            RevisionAction::Update
-        );
-        assert_eq!(
-            stored(&ledger, &transaction_id(1)).await,
-            Some(updated.transaction)
-        );
+        assert_eq!(updated.action(revision(2)), RevisionAction::Update);
+        assert_eq!(stored(&ledger, &transaction_id(1)).await, Some(updated));
         assert!(
             ledger
                 .monthly_summary(&tenant(TENANT_A), month(1))
@@ -260,14 +239,11 @@ mod tests {
 
         let deleted = delete(&ledger, 1).await.unwrap();
 
-        let UserTransaction::Deleted(deleted) = deleted.transaction else {
+        let UserTransaction::Deleted(deleted) = deleted else {
             panic!("{deleted:?}");
         };
         assert_eq!(deleted.current.number, revision(2));
-        assert_eq!(
-            deleted.current.content,
-            recorded.transaction.current().content
-        );
+        assert_eq!(deleted.current.content, recorded.current().content);
         assert_eq!(deleted.current.recorded_by, UserId::new("alice").unwrap());
         assert!(
             ledger

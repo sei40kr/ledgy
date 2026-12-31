@@ -353,7 +353,14 @@ impl State {
 pub struct InMemoryLedger {
     state: Arc<Mutex<State>>,
     opened: Arc<Mutex<Vec<TenantId>>>,
-    failure: Option<StorageError>,
+    failure: Option<Failure>,
+}
+
+/// `error`, for every opening of the books after the first `openings`.
+#[derive(Clone)]
+struct Failure {
+    openings: usize,
+    error: StorageError,
 }
 
 pub struct InMemoryBooks {
@@ -364,9 +371,23 @@ pub struct InMemoryBooks {
 impl InMemoryLedger {
     /// A ledger whose books never open, failing with `error`.
     pub fn failing(error: StorageError) -> Self {
+        Self::default().failing_after(0, error)
+    }
+
+    /// The same books, which open `openings` more times and then fail with
+    /// `error`.
+    pub fn failing_after(&self, openings: usize, error: StorageError) -> Self {
+        let openings = self.opened().len() + openings;
         Self {
-            failure: Some(error),
-            ..Self::default()
+            failure: Some(Failure { openings, error }),
+            ..self.clone()
+        }
+    }
+
+    fn check_failure(&self, opening: usize) -> Result<(), StorageError> {
+        match &self.failure {
+            Some(failure) if opening > failure.openings => Err(failure.error.clone()),
+            _ => Ok(()),
         }
     }
 
@@ -450,9 +471,7 @@ impl Ledger for InMemoryLedger {
 
     async fn open(&self, access: &TenantAccess) -> Result<InMemoryBooks, StorageError> {
         self.opened.lock().unwrap().push(access.tenant_id().clone());
-        if let Some(error) = &self.failure {
-            return Err(error.clone());
-        }
+        self.check_failure(self.opened().len())?;
         Ok(InMemoryBooks {
             tenant_id: access.tenant_id().clone(),
             state: Arc::clone(&self.state),
@@ -463,9 +482,7 @@ impl Ledger for InMemoryLedger {
 /// The tenant directory too, failing as the books do.
 impl TenantDirectory for InMemoryLedger {
     async fn tenant_name(&self, id: &TenantId) -> Result<Option<String>, StorageError> {
-        if let Some(error) = &self.failure {
-            return Err(error.clone());
-        }
+        self.check_failure(self.opened().len() + 1)?;
         Ok(self.state.lock().unwrap().tenant_names.get(id).cloned())
     }
 }
@@ -625,18 +642,41 @@ impl Books for InMemoryBooks {
         delete(&mut state.tags, &self.tenant_id, &read.id, read)
     }
 
-    async fn own_items(&self) -> Result<OwnItems, StorageError> {
+    async fn account_titles_including_deleted(
+        &self,
+    ) -> Result<Vec<OwnItem<AccountTitle>>, StorageError> {
         let state = self.state.lock().unwrap();
+        Ok(every(&state.account_titles, &self.tenant_id))
+    }
+
+    async fn partners_including_deleted(&self) -> Result<Vec<OwnItem<Partner>>, StorageError> {
+        let state = self.state.lock().unwrap();
+        Ok(every(&state.partners, &self.tenant_id))
+    }
+
+    async fn tags_including_deleted(&self) -> Result<Vec<OwnItem<Tag>>, StorageError> {
+        let state = self.state.lock().unwrap();
+        Ok(every(&state.tags, &self.tenant_id))
+    }
+
+    async fn supporting_documents_including_deleted(
+        &self,
+    ) -> Result<Vec<SupportingDocument>, StorageError> {
+        let state = self.state.lock().unwrap();
+        Ok(state
+            .supporting_documents
+            .iter()
+            .filter(|((tenant, _), _)| *tenant == self.tenant_id)
+            .map(|(_, item)| document(item))
+            .collect())
+    }
+
+    async fn own_items(&self) -> Result<OwnItems, StorageError> {
         Ok(OwnItems {
-            account_titles: every(&state.account_titles, &self.tenant_id),
-            partners: every(&state.partners, &self.tenant_id),
-            tags: every(&state.tags, &self.tenant_id),
-            supporting_documents: state
-                .supporting_documents
-                .iter()
-                .filter(|((tenant_id, _), _)| *tenant_id == self.tenant_id)
-                .map(|(_, item)| document(item))
-                .collect(),
+            account_titles: self.account_titles_including_deleted().await?,
+            partners: self.partners_including_deleted().await?,
+            tags: self.tags_including_deleted().await?,
+            supporting_documents: self.supporting_documents_including_deleted().await?,
         })
     }
 

@@ -1,15 +1,20 @@
+use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
 use application::change_transaction;
+use application::get_account_title_names::{GetNamesError, get_account_title_names};
+use application::get_partner_names::get_partner_names;
+use application::get_supporting_document_file_names::get_supporting_document_file_names;
+use application::get_tag_names::get_tag_names;
 use application::get_transaction::{self, GetTransactionError, TransactionHistory};
 use application::list_transactions::{self, Limit, ListTransactionsError, TransactionFilter};
-use application::names::Names;
 use application::ports::{Ledger, Position, TenantDirectory};
-use application::record_transaction::{
-    self, ContentInput, NamedTransaction, SideInput, WriteTransactionError,
-};
+use application::principal::Principal;
+use application::record_transaction::{self, ContentInput, SideInput, WriteTransactionError};
 use chrono::{NaiveDate, SecondsFormat, Utc};
-use domain::ids::{RevisionNumber, TransactionId};
+use domain::ids::{
+    AccountTitleId, PartnerId, RevisionNumber, SupportingDocumentId, TagId, TenantId, TransactionId,
+};
 use domain::money::{MAX_SAFE_YEN, MonetaryAmount, PositiveMonetaryAmount};
 use domain::transaction::{
     Line, LineSides, LiveTransaction, MAX_LINES, Side, SystemTransaction, Transaction,
@@ -31,8 +36,8 @@ use super::partners::partner_id;
 use super::supporting_documents::{self, supporting_document_id};
 use super::tags::tag_id;
 use super::{
-    LedgyServer, answer, conflict, not_a_member, principal, read_failure, refused, tenant_id,
-    write_failure,
+    LedgyServer, answer, conflict, names_refusal, not_a_member, principal, read_failure, refused,
+    tenant_id, write_failure,
 };
 
 #[derive(Deserialize, JsonSchema)]
@@ -172,7 +177,8 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
             Utc::now(),
         )
         .await;
-        written("record_transaction", result)
+        self.written("record_transaction", &principal, &tenant_id, result)
+            .await
     }
 
     #[tool(
@@ -197,7 +203,8 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
             Utc::now(),
         )
         .await;
-        written("update_transaction", result)
+        self.written("update_transaction", &principal, &tenant_id, result)
+            .await
     }
 
     #[tool(
@@ -220,7 +227,8 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
             Utc::now(),
         )
         .await;
-        written("delete_transaction", result)
+        self.written("delete_transaction", &principal, &tenant_id, result)
+            .await
     }
 
     #[tool(
@@ -235,7 +243,20 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
         let tenant_id = tenant_id(params.tenant_id)?;
         let id = transaction_id(params.transaction_id)?;
         match get_transaction::get_transaction(&*self.ledger, &principal, &tenant_id, id).await {
-            Ok(found) => answer(history(&found)),
+            Ok(found) => {
+                let contents: Vec<_> = match &found.transaction {
+                    Transaction::User(_) => found.revisions.iter().map(|r| &r.content).collect(),
+                    Transaction::System(system) => vec![&system.content],
+                };
+                match self
+                    .read_names(&principal, &tenant_id, &contents)
+                    .await
+                    .all()
+                {
+                    Ok(names_by_id) => answer(history(&found, &names_by_id)),
+                    Err(error) => names_refusal("get_transaction", error),
+                }
+            }
             Err(GetTransactionError::NotAMember(error)) => not_a_member(error),
             Err(GetTransactionError::NotFound(error)) => {
                 refused(format!("取引「{}」はありません。", error.id.as_str()))
@@ -274,21 +295,153 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
         match list_transactions::list_transactions(&*self.ledger, &principal, &tenant_id, filter)
             .await
         {
-            Ok(list) => answer(json!({
-                "transactions": list
+            Ok(list) => {
+                let contents: Vec<_> = list
                     .transactions
-                    .into_iter()
-                    .map(|live| match live {
-                        LiveTransaction::User(live) => transaction(&live.into(), &list.names),
-                        LiveTransaction::System(system) => {
-                            system_transaction(&system, &list.names)
-                        }
-                    })
-                    .collect::<Vec<_>>(),
-                "nextCursor": list.next.as_ref().map(cursor),
-            })),
+                    .iter()
+                    .map(LiveTransaction::content)
+                    .collect();
+                match self
+                    .read_names(&principal, &tenant_id, &contents)
+                    .await
+                    .all()
+                {
+                    Ok(names_by_id) => answer(json!({
+                        "transactions": list
+                            .transactions
+                            .into_iter()
+                            .map(|live| match live {
+                                LiveTransaction::User(live) => {
+                                    transaction(&live.into(), &names_by_id)
+                                }
+                                LiveTransaction::System(system) => {
+                                    system_transaction(&system, &names_by_id)
+                                }
+                            })
+                            .collect::<Vec<_>>(),
+                        "nextCursor": list.next.as_ref().map(cursor),
+                    })),
+                    Err(error) => names_refusal("list_transactions", error),
+                }
+            }
             Err(ListTransactionsError::NotAMember(error)) => not_a_member(error),
             Err(ListTransactionsError::Storage(error)) => read_failure("list_transactions", error),
+        }
+    }
+}
+
+impl<L: Ledger, D> LedgyServer<L, D> {
+    /// The written transaction, or the refusal of the write. The write stands
+    /// even if names cannot be read, so the answer then leaves those null
+    /// rather than reporting a failure the client would take for the write's.
+    async fn written(
+        &self,
+        tool: &str,
+        principal: &Principal,
+        tenant_id: &TenantId,
+        result: Result<UserTransaction, WriteTransactionError>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let written = match result {
+            Ok(written) => written,
+            Err(error) => return write_refusal(tool, error),
+        };
+        let names_by_id = self
+            .read_names(principal, tenant_id, &[&written.current().content])
+            .await
+            .readable(tool);
+        answer(transaction(&written, &names_by_id))
+    }
+
+    /// The names `contents` show, read at the same time. A kind of item none
+    /// of them names is not read.
+    async fn read_names(
+        &self,
+        principal: &Principal,
+        tenant_id: &TenantId,
+        contents: &[&TransactionContent],
+    ) -> TransactionNameReads {
+        let ledger = &*self.ledger;
+        let shown = |shows: fn(&TransactionContent) -> bool| contents.iter().any(|c| shows(c));
+        let (account_title_names, partner_names, tag_names, supporting_document_file_names) = tokio::join!(
+            read_if(
+                !contents.is_empty(),
+                get_account_title_names(ledger, principal, tenant_id)
+            ),
+            read_if(
+                shown(|c| !c.partners().is_empty()),
+                get_partner_names(ledger, principal, tenant_id)
+            ),
+            read_if(
+                shown(|c| !c.tags().is_empty()),
+                get_tag_names(ledger, principal, tenant_id)
+            ),
+            read_if(
+                shown(|c| !c.supporting_documents().is_empty()),
+                get_supporting_document_file_names(ledger, principal, tenant_id)
+            ),
+        );
+        TransactionNameReads {
+            account_title_names,
+            partner_names,
+            tag_names,
+            supporting_document_file_names,
+        }
+    }
+}
+
+type NamesById<K> = BTreeMap<K, String>;
+
+async fn read_if<K>(
+    needed: bool,
+    read: impl Future<Output = Result<NamesById<K>, GetNamesError>>,
+) -> Result<NamesById<K>, GetNamesError> {
+    if needed {
+        read.await
+    } else {
+        Ok(BTreeMap::new())
+    }
+}
+
+/// The names a transaction is shown with.
+struct TransactionNamesById {
+    account_title_names: NamesById<AccountTitleId>,
+    partner_names: NamesById<PartnerId>,
+    tag_names: NamesById<TagId>,
+    supporting_document_file_names: NamesById<SupportingDocumentId>,
+}
+
+/// [`TransactionNamesById`], each kind of which may have failed to be read.
+struct TransactionNameReads {
+    account_title_names: Result<NamesById<AccountTitleId>, GetNamesError>,
+    partner_names: Result<NamesById<PartnerId>, GetNamesError>,
+    tag_names: Result<NamesById<TagId>, GetNamesError>,
+    supporting_document_file_names: Result<NamesById<SupportingDocumentId>, GetNamesError>,
+}
+
+impl TransactionNameReads {
+    fn all(self) -> Result<TransactionNamesById, GetNamesError> {
+        Ok(TransactionNamesById {
+            account_title_names: self.account_title_names?,
+            partner_names: self.partner_names?,
+            tag_names: self.tag_names?,
+            supporting_document_file_names: self.supporting_document_file_names?,
+        })
+    }
+
+    /// The names that were read. A failure goes to the log and leaves its
+    /// kind empty.
+    fn readable(self, tool: &str) -> TransactionNamesById {
+        fn or_empty<K>(tool: &str, read: Result<NamesById<K>, GetNamesError>) -> NamesById<K> {
+            read.unwrap_or_else(|error| {
+                eprintln!("{tool}: written, but names could not be read: {error:?}");
+                BTreeMap::new()
+            })
+        }
+        TransactionNamesById {
+            account_title_names: or_empty(tool, self.account_title_names),
+            partner_names: or_empty(tool, self.partner_names),
+            tag_names: or_empty(tool, self.tag_names),
+            supporting_document_file_names: or_empty(tool, self.supporting_document_file_names),
         }
     }
 }
@@ -420,16 +573,8 @@ fn side_input(side: SideParams) -> Result<SideInput, ErrorData> {
     })
 }
 
-/// The written transaction, or the refusal of the write.
-fn written(
-    tool: &str,
-    result: Result<NamedTransaction, WriteTransactionError>,
-) -> Result<CallToolResult, ErrorData> {
+fn write_refusal(tool: &str, error: WriteTransactionError) -> Result<CallToolResult, ErrorData> {
     use WriteTransactionError as E;
-    let error = match result {
-        Ok(written) => return answer(transaction(&written.transaction, &written.names)),
-        Err(error) => error,
-    };
     refused(match error {
         E::NotAMember(error) => return not_a_member(error),
         E::Conflict(_) => return conflict(),
@@ -489,9 +634,9 @@ fn written(
     })
 }
 
-fn transaction(transaction: &UserTransaction, names: &Names) -> Value {
+fn transaction(transaction: &UserTransaction, names_by_id: &TransactionNamesById) -> Value {
     let current = transaction.current();
-    let mut value = content_value(&current.content, names);
+    let mut value = content_value(&current.content, names_by_id);
     value["id"] = json!(transaction.id().as_str());
     value["revision"] = json!(current.number.get());
     value["deleted"] = json!(matches!(transaction, UserTransaction::Deleted(_)));
@@ -499,29 +644,32 @@ fn transaction(transaction: &UserTransaction, names: &Names) -> Value {
     value
 }
 
-fn system_transaction(transaction: &SystemTransaction, names: &Names) -> Value {
-    let mut value = content_value(&transaction.content, names);
+fn system_transaction(
+    transaction: &SystemTransaction,
+    names_by_id: &TransactionNamesById,
+) -> Value {
+    let mut value = content_value(&transaction.content, names_by_id);
     value["id"] = json!(transaction.id.as_str());
     value["deleted"] = json!(false);
     value["system"] = json!(true);
     value
 }
 
-fn history(history: &TransactionHistory) -> Value {
+fn history(history: &TransactionHistory, names_by_id: &TransactionNamesById) -> Value {
     let user = match &history.transaction {
         Transaction::User(user) => user,
         Transaction::System(system) => {
-            let mut value = system_transaction(system, &history.names);
+            let mut value = system_transaction(system, names_by_id);
             value["revisions"] = json!([]);
             return value;
         }
     };
-    let mut value = transaction(user, &history.names);
+    let mut value = transaction(user, names_by_id);
     value["revisions"] = history
         .revisions
         .iter()
         .map(|revision| {
-            let mut entry = content_value(&revision.content, &history.names);
+            let mut entry = content_value(&revision.content, names_by_id);
             entry["revision"] = json!(revision.number.get());
             entry["action"] = json!(user.action(revision.number).spelling());
             entry["recordedBy"] = json!(revision.recorded_by.as_str());
@@ -536,17 +684,17 @@ fn history(history: &TransactionHistory) -> Value {
     value
 }
 
-fn content_value(content: &TransactionContent, names: &Names) -> Value {
+fn content_value(content: &TransactionContent, names_by_id: &TransactionNamesById) -> Value {
     let lines: Vec<Value> = content
         .lines()
         .iter()
         .map(|line| {
             let mut value = json!({ "memo": line.memo });
             if let Some(debit) = line.sides.debit() {
-                value["debit"] = side_value(debit, names);
+                value["debit"] = side_value(debit, names_by_id);
             }
             if let Some(credit) = line.sides.credit() {
-                value["credit"] = side_value(credit, names);
+                value["credit"] = side_value(credit, names_by_id);
             }
             value
         })
@@ -554,17 +702,17 @@ fn content_value(content: &TransactionContent, names: &Names) -> Value {
     let partners: Vec<Value> = content
         .partners()
         .iter()
-        .map(|id| json!({ "id": id.as_str(), "name": names.partners.get(id) }))
+        .map(|id| json!({ "id": id.as_str(), "name": names_by_id.partner_names.get(id) }))
         .collect();
     let tags: Vec<Value> = content
         .tags()
         .iter()
-        .map(|id| json!({ "id": id.as_str(), "name": names.tags.get(id) }))
+        .map(|id| json!({ "id": id.as_str(), "name": names_by_id.tag_names.get(id) }))
         .collect();
     let documents: Vec<Value> = content
         .supporting_documents()
         .iter()
-        .map(|id| json!({ "id": id.as_str(), "fileName": names.supporting_documents.get(id) }))
+        .map(|id| json!({ "id": id.as_str(), "fileName": names_by_id.supporting_document_file_names.get(id) }))
         .collect();
     json!({
         "date": content.date().to_string(),
@@ -575,11 +723,11 @@ fn content_value(content: &TransactionContent, names: &Names) -> Value {
     })
 }
 
-fn side_value(side: &Side, names: &Names) -> Value {
+fn side_value(side: &Side, names_by_id: &TransactionNamesById) -> Value {
     let id = side.account_title_id();
     json!({
         "accountTitleId": id.to_string(),
-        "accountTitleName": names.account_titles.get(&id),
+        "accountTitleName": names_by_id.account_title_names.get(&id),
         "amount": side.amount().value(),
         "taxCategory": side.tax_category().spelling(),
     })
@@ -590,12 +738,15 @@ mod tests {
     use std::collections::BTreeSet;
 
     use application::fakes::InMemoryLedger;
+    use application::ports::StorageError;
     use domain::account_title::TaxCategory;
     use domain::fiscal_year::{ConsumptionTaxMethod, OpenFiscalYear};
-    use domain::ids::{FiscalYearId, TenantId};
+    use domain::ids::FiscalYearId;
 
     use crate::server::supporting_documents::tests::uploaded;
-    use crate::testing::{INVALID_PARAMS, TENANT_A, TENANT_B, answer, call, error, refusal};
+    use crate::testing::{
+        INTERNAL_ERROR, INVALID_PARAMS, TENANT_A, TENANT_B, answer, call, error, refusal,
+    };
 
     use super::*;
 
@@ -721,6 +872,121 @@ mod tests {
             (&json!(3), &json!(true))
         );
         assert_eq!(deleted["lines"], updated["lines"]);
+    }
+
+    /// The books of `ledger`, which open once more, for the tool's own
+    /// usecase, and then fail, for the names.
+    fn failing_to_name(ledger: &InMemoryLedger) -> InMemoryLedger {
+        ledger.failing_after(
+            1,
+            StorageError {
+                message: "throttled".to_owned(),
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn answers_a_write_that_succeeded_with_null_names_when_they_cannot_be_read() {
+        let ledger = ledger();
+        let mut correction = supplies(1_200);
+        correction["baseRevision"] = json!(1);
+        let key = json!({ "tenantId": TENANT_A, "transactionId": ID });
+        let mut deletion = key.clone();
+        deletion["baseRevision"] = json!(2);
+        let writes = [
+            ("record_transaction", supplies(1_000), 1_000),
+            ("update_transaction", correction, 1_200),
+            ("delete_transaction", deletion, 1_200),
+        ];
+
+        for (revision, (tool, arguments, amount)) in (1..).zip(writes) {
+            let written = answer(&call(&failing_to_name(&ledger), tool, arguments).await);
+
+            assert_eq!(written["id"], json!(ID), "{tool}");
+            assert_eq!(written["revision"], json!(revision), "{tool}");
+            assert_eq!(
+                written["lines"][0]["debit"],
+                json!({
+                    "accountTitleId": "expense_supplies",
+                    "accountTitleName": null,
+                    "amount": amount,
+                    "taxCategory": "taxable8",
+                }),
+                "{tool}"
+            );
+            let stored = answer(&call(&ledger, "get_transaction", key.clone()).await);
+            assert_eq!(stored["revision"], json!(revision), "{tool}");
+        }
+    }
+
+    #[tokio::test]
+    async fn keeps_the_names_it_could_read_after_a_write() {
+        let ledger = ledger();
+        let partner = call(
+            &ledger,
+            "create_partner",
+            json!({ "tenantId": TENANT_A, "name": "山田商店" }),
+        )
+        .await;
+        let partner_id = answer(&partner)["id"].clone();
+        let mut arguments = supplies(1_000);
+        arguments["partnerIds"] = json!([partner_id]);
+        let failing = ledger.failing_after(
+            2,
+            StorageError {
+                message: "throttled".to_owned(),
+            },
+        );
+
+        let recorded = answer(&call(&failing, "record_transaction", arguments).await);
+
+        assert_eq!(
+            recorded["lines"][0]["debit"]["accountTitleName"],
+            json!("消耗品費")
+        );
+        assert_eq!(
+            recorded["partners"],
+            json!([{ "id": partner_id, "name": null }])
+        );
+    }
+
+    #[tokio::test]
+    async fn opens_the_books_only_for_the_kinds_of_names_it_shows() {
+        let ledger = ledger();
+
+        call(&ledger, "record_transaction", supplies(1_000)).await;
+
+        assert_eq!(ledger.opened().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn answers_a_read_whose_names_cannot_be_read_as_a_read_failure() {
+        let ledger = ledger();
+        call(&ledger, "record_transaction", supplies(1_000)).await;
+        let reads = [
+            (
+                "get_transaction",
+                json!({ "tenantId": TENANT_A, "transactionId": ID }),
+            ),
+            ("list_transactions", json!({ "tenantId": TENANT_A })),
+            (
+                "get_general_ledger",
+                json!({ "tenantId": TENANT_A, "year": 2026, "accountTitleId": "asset_cash" }),
+            ),
+        ];
+
+        for (tool, arguments) in reads {
+            let response = call(&failing_to_name(&ledger), tool, arguments).await;
+
+            assert_eq!(
+                error(&response),
+                (
+                    INTERNAL_ERROR,
+                    "帳簿を読み込めませんでした。しばらくしてからもう一度お試しください。"
+                ),
+                "{tool}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -851,9 +1117,47 @@ mod tests {
             (&found["id"], &found["system"], &found["deleted"]),
             (&json!(ID), &json!(true), &json!(false))
         );
+        assert_eq!(
+            found["lines"][0]["debit"]["accountTitleName"],
+            json!("消耗品費")
+        );
         assert_eq!(found["revisions"], json!([]));
         found.as_object_mut().unwrap().remove("revisions");
         assert_eq!(listed["transactions"], json!([found]));
+    }
+
+    #[tokio::test]
+    async fn names_an_account_title_the_tenant_deleted_since() {
+        let ledger = ledger();
+        let added = call(
+            &ledger,
+            "add_account_title",
+            json!({
+                "tenantId": TENANT_A,
+                "category": "expense",
+                "name": "書籍代",
+                "line": "otherExpenses",
+                "defaultTaxCategory": "taxable10",
+            }),
+        )
+        .await;
+        let account_title_id = answer(&added)["id"].clone();
+        let mut arguments = supplies(1_000);
+        arguments["lines"][0]["debit"]["accountTitleId"] = account_title_id.clone();
+        answer(&call(&ledger, "record_transaction", arguments).await);
+        let key = json!({ "tenantId": TENANT_A, "transactionId": ID });
+        let mut deletion = key.clone();
+        deletion["baseRevision"] = json!(1);
+        answer(&call(&ledger, "delete_transaction", deletion).await);
+        let own = json!({ "tenantId": TENANT_A, "accountTitleId": account_title_id });
+        answer(&call(&ledger, "delete_account_title", own).await);
+
+        let found = answer(&call(&ledger, "get_transaction", key).await);
+
+        assert_eq!(
+            found["revisions"][0]["lines"][0]["debit"]["accountTitleName"],
+            json!("書籍代")
+        );
     }
 
     #[tokio::test]

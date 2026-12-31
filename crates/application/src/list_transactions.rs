@@ -2,7 +2,6 @@ use chrono::NaiveDate;
 use domain::ids::{AccountTitleId, PartnerId, TagId, TenantId};
 use domain::transaction::LiveTransaction;
 
-use crate::names::Names;
 use crate::ports::{Books, Ledger, Position, StorageError, TransactionQuery};
 use crate::principal::{NotAMemberError, Principal};
 
@@ -52,7 +51,6 @@ pub struct TransactionList {
     pub transactions: Vec<LiveTransaction>,
     /// Where the next page starts, if more transactions may follow.
     pub next: Option<Position>,
-    pub names: Names,
 }
 
 /// The live transactions `filter` selects, by date and then ID.
@@ -75,11 +73,9 @@ pub async fn list_transactions<L: Ledger>(
         limit: filter.limit.0,
     };
     let page = books.live_transactions(&query).await.map_err(E::Storage)?;
-    let names = Names::new(&books.own_items().await.map_err(E::Storage)?);
     Ok(TransactionList {
         transactions: page.transactions,
         next: page.next,
-        names,
     })
 }
 

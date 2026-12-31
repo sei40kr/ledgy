@@ -145,6 +145,30 @@ pub trait Books: Send + Sync {
     /// Like [`Books::delete_account_title`], for a tag.
     fn delete_tag(&self, read: &Tag) -> impl Future<Output = Result<(), UpdateError>> + Send;
 
+    /// Every one of the tenant's own account titles, deleted ones included, in no
+    /// particular order.
+    fn account_titles_including_deleted(
+        &self,
+    ) -> impl Future<Output = Result<Vec<OwnItem<AccountTitle>>, StorageError>> + Send;
+
+    /// Every one of the tenant's partners, deleted ones included, in no
+    /// particular order.
+    fn partners_including_deleted(
+        &self,
+    ) -> impl Future<Output = Result<Vec<OwnItem<Partner>>, StorageError>> + Send;
+
+    /// Every one of the tenant's tags, deleted ones included, in no
+    /// particular order.
+    fn tags_including_deleted(
+        &self,
+    ) -> impl Future<Output = Result<Vec<OwnItem<Tag>>, StorageError>> + Send;
+
+    /// Every one of the tenant's supporting documents, deleted ones included, in no
+    /// particular order.
+    fn supporting_documents_including_deleted(
+        &self,
+    ) -> impl Future<Output = Result<Vec<SupportingDocument>, StorageError>> + Send;
+
     /// Every one of the tenant's own account titles, partners, tags, and
     /// supporting documents, deleted ones included, in no particular order.
     fn own_items(&self) -> impl Future<Output = Result<OwnItems, StorageError>> + Send;

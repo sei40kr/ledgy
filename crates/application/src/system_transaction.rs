@@ -227,10 +227,7 @@ mod tests {
         });
         assert_eq!(saved, Err(taken.clone()));
         assert_eq!(deleted, Err(taken));
-        assert_eq!(
-            stored(&ledger, &transaction_id(1)).await,
-            Some(recorded.transaction)
-        );
+        assert_eq!(stored(&ledger, &transaction_id(1)).await, Some(recorded));
     }
 
     #[tokio::test]

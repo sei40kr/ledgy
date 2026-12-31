@@ -1,7 +1,6 @@
 use domain::ids::{TenantId, TransactionId};
 use domain::transaction::{Revision, Transaction};
 
-use crate::names::Names;
 use crate::ports::{Books, Ledger, StorageError};
 use crate::principal::{NotAMemberError, Principal};
 use crate::record_transaction::TransactionNotFoundError;
@@ -19,7 +18,6 @@ pub enum GetTransactionError {
 pub struct TransactionHistory {
     pub transaction: Transaction,
     pub revisions: Vec<Revision>,
-    pub names: Names,
 }
 
 /// Transaction `id`: a user's, live or deleted, with its whole history, or a
@@ -47,11 +45,9 @@ pub async fn get_transaction<L: Ledger>(
         }
         Transaction::System(_) => Vec::new(),
     };
-    let names = Names::new(&books.own_items().await.map_err(E::Storage)?);
     Ok(TransactionHistory {
         transaction,
         revisions,
-        names,
     })
 }
 
@@ -63,12 +59,11 @@ mod tests {
     use domain::transaction::{RevisionAction, UserTransaction};
 
     use super::*;
-    use crate::change_account_title::delete_account_title;
     use crate::change_transaction::{delete_transaction, update_transaction};
     use crate::fakes::InMemoryLedger;
     use crate::fixtures::{TENANT_A, TENANT_B, member_of, tenant};
     use crate::record_transaction::tests::{
-        add_books, alice, at, day, id_of, input, journal, ledger, record, supplies, transaction_id,
+        alice, at, day, ledger, record, supplies, transaction_id,
     };
 
     async fn get(ledger: &InMemoryLedger) -> Result<TransactionHistory, GetTransactionError> {
@@ -122,34 +117,6 @@ mod tests {
             ]
         );
         assert_eq!(history.revisions[0].content.date(), day(2026, 1, 15));
-    }
-
-    #[tokio::test]
-    async fn names_an_account_title_the_tenant_deleted_since() {
-        let ledger = ledger();
-        let books = add_books(&ledger).await;
-        let lines = vec![journal(books.clone(), id_of("現金"), 1_000)];
-        record(&ledger, input(day(2026, 1, 15), lines))
-            .await
-            .unwrap();
-        let tenant_id = tenant(TENANT_A);
-        delete_transaction(
-            &ledger,
-            &alice(),
-            &tenant_id,
-            transaction_id(1),
-            revision(1),
-            at(2),
-        )
-        .await
-        .unwrap();
-        delete_account_title(&ledger, &alice(), &tenant_id, books.clone())
-            .await
-            .unwrap();
-
-        let history = get(&ledger).await.unwrap();
-
-        assert_eq!(history.names.account_titles[&books], "書籍代");
     }
 
     #[tokio::test]

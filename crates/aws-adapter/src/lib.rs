@@ -9,8 +9,8 @@ mod transactions;
 pub use tenants::CognitoTenantDirectory;
 
 use application::ports::{
-    AddError, Books, CreateError, Ledger, OwnItems, RenameError, SignedRequest, StorageError,
-    Stored, StoredFile, SystemTransactionWrite, TransactionPage, TransactionQuery,
+    AddError, Books, CreateError, Ledger, OwnItem, OwnItems, RenameError, SignedRequest,
+    StorageError, Stored, StoredFile, SystemTransactionWrite, TransactionPage, TransactionQuery,
     TransactionWrite, UpdateError, WriteError,
 };
 use application::principal::TenantAccess;
@@ -235,17 +235,33 @@ impl Books for DynamoDbBooks {
         self.delete(&TAGS, id, name).await
     }
 
+    async fn account_titles_including_deleted(
+        &self,
+    ) -> Result<Vec<OwnItem<AccountTitle>>, StorageError> {
+        self.every(&ACCOUNT_TITLES, account_titles::parse).await
+    }
+
+    async fn partners_including_deleted(&self) -> Result<Vec<OwnItem<Partner>>, StorageError> {
+        self.every(&PARTNERS, own::partner).await
+    }
+
+    async fn tags_including_deleted(&self) -> Result<Vec<OwnItem<Tag>>, StorageError> {
+        self.every(&TAGS, own::tag).await
+    }
+
+    async fn supporting_documents_including_deleted(
+        &self,
+    ) -> Result<Vec<SupportingDocument>, StorageError> {
+        let items = self.query(documents::PREFIX).await?;
+        items.iter().map(documents::document).collect()
+    }
+
     async fn own_items(&self) -> Result<OwnItems, StorageError> {
         Ok(OwnItems {
-            account_titles: self.every(&ACCOUNT_TITLES, account_titles::parse).await?,
-            partners: self.every(&PARTNERS, own::partner).await?,
-            tags: self.every(&TAGS, own::tag).await?,
-            supporting_documents: self
-                .query(documents::PREFIX)
-                .await?
-                .iter()
-                .map(documents::document)
-                .collect::<Result<_, _>>()?,
+            account_titles: self.account_titles_including_deleted().await?,
+            partners: self.partners_including_deleted().await?,
+            tags: self.tags_including_deleted().await?,
+            supporting_documents: self.supporting_documents_including_deleted().await?,
         })
     }
 
