@@ -114,8 +114,8 @@ mod tests {
             .iter()
             .map(|t| {
                 (
-                    t.current.content.date(),
-                    (1..=9).find(|&n| transaction_id(n) == t.id).unwrap(),
+                    t.content().date(),
+                    (1..=9).find(|&n| transaction_id(n) == *t.id()).unwrap(),
                 )
             })
             .collect()

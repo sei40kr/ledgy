@@ -12,14 +12,16 @@ pub enum GetTransactionError {
     Storage(StorageError),
 }
 
-/// A transaction with every revision up to its current one, oldest first.
+/// A transaction with every revision up to its current one, oldest first. A
+/// system transaction has none.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransactionHistory {
     pub transaction: Transaction,
     pub revisions: Vec<Revision>,
 }
 
-/// Transaction `id` with its whole history, whether it is live or deleted.
+/// Transaction `id`: a user's, live or deleted, with its whole history, or a
+/// system transaction that is not deleted.
 pub async fn get_transaction<L: Ledger>(
     ledger: &L,
     principal: &Principal,
@@ -34,9 +36,15 @@ pub async fn get_transaction<L: Ledger>(
         .await
         .map_err(E::Storage)?
         .ok_or(E::NotFound(TransactionNotFoundError { id: id.clone() }))?;
-    let mut revisions = books.revisions(&id).await.map_err(E::Storage)?;
-    // A write between the two reads may have appended a revision the transaction read does not show.
-    revisions.retain(|revision| revision.number <= transaction.current().number);
+    let revisions = match &transaction {
+        Transaction::User(user) => {
+            let mut revisions = books.revisions(&id).await.map_err(E::Storage)?;
+            // A write between the two reads may have appended a revision the transaction read does not show.
+            revisions.retain(|revision| revision.number <= user.current().number);
+            revisions
+        }
+        Transaction::System(_) => Vec::new(),
+    };
     Ok(TransactionHistory {
         transaction,
         revisions,
@@ -48,7 +56,7 @@ mod tests {
     use std::num::NonZeroU64;
 
     use domain::ids::RevisionNumber;
-    use domain::transaction::RevisionAction;
+    use domain::transaction::{RevisionAction, UserTransaction};
 
     use super::*;
     use crate::change_transaction::{delete_transaction, update_transaction};
@@ -91,17 +99,14 @@ mod tests {
 
         let history = get(&ledger).await.unwrap();
 
-        assert!(matches!(history.transaction, Transaction::Deleted(_)));
+        let Transaction::User(transaction) = &history.transaction else {
+            panic!("{history:?}");
+        };
+        assert!(matches!(transaction, UserTransaction::Deleted(_)));
         let done: Vec<_> = history
             .revisions
             .iter()
-            .map(|r| {
-                (
-                    r.number,
-                    history.transaction.action(r.number),
-                    r.recorded_at,
-                )
-            })
+            .map(|r| (r.number, transaction.action(r.number), r.recorded_at))
             .collect();
         assert_eq!(
             done,

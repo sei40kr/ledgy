@@ -12,7 +12,10 @@ use domain::monthly_summary::{AccountTitleTotals, Month, MonthlySummary};
 use domain::partner::Partner;
 use domain::supporting_document::{LiveSupportingDocument, SupportingDocument};
 use domain::tag::Tag;
-use domain::transaction::{LiveTransaction, ReferenceChanges, Revision, Transaction};
+use domain::transaction::{
+    LiveTransaction, ReferenceChanges, Revision, SystemTransactionSource, Transaction,
+    TransactionContent, UserTransaction,
+};
 
 use crate::principal::TenantAccess;
 
@@ -171,13 +174,15 @@ pub trait Books: Send + Sync {
     /// supporting documents, deleted ones included, in no particular order.
     fn own_items(&self) -> impl Future<Output = Result<OwnItems, StorageError>> + Send;
 
-    /// The transaction with this ID at its current revision, live or deleted.
+    /// The transaction with this ID as it stands: a user's, live or deleted, or
+    /// a system transaction that is not deleted.
     fn transaction(
         &self,
         id: &TransactionId,
     ) -> impl Future<Output = Result<Option<Transaction>, StorageError>> + Send;
 
-    /// Every revision of the transaction with this ID, oldest first.
+    /// Every revision of the transaction with this ID, oldest first. A system
+    /// transaction has none.
     fn revisions(
         &self,
         id: &TransactionId,
@@ -199,6 +204,18 @@ pub trait Books: Send + Sync {
     fn write_transaction(
         &self,
         write: &TransactionWrite,
+    ) -> impl Future<Output = Result<(), WriteError>> + Send;
+
+    /// Makes `content`, dated in `year`, the content of the system transaction
+    /// made from `source` in `year`, or leaves the source without one when
+    /// `content` is `None`, whatever is stored before. The monthly summaries
+    /// and the references follow. Refused if `year`, as read open, changed
+    /// since.
+    fn set_system_transaction(
+        &self,
+        year: &OpenFiscalYear,
+        source: &SystemTransactionSource,
+        content: Option<&TransactionContent>,
     ) -> impl Future<Output = Result<(), WriteError>> + Send;
 
     /// Records the upload of the file `document` is to hold, only if the
@@ -343,15 +360,15 @@ pub struct TransactionPage {
     pub next: Option<Position>,
 }
 
-/// One write to a transaction: the revision it appends, and what that does to
-/// the monthly summaries and to the references of the tenant's own items.
+/// One write to a user transaction: the revision it appends, and what that does
+/// to the monthly summaries and to the references of the tenant's own items.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransactionWrite {
     /// The revision the write replaces as current, or `None` when it creates
     /// the transaction.
     pub based_on: Option<RevisionNumber>,
     /// The transaction after the write, its new revision current.
-    pub transaction: Transaction,
+    pub transaction: UserTransaction,
     /// The fiscal years the transaction's dates fall in before and after the
     /// write, each as read open. The write is refused if any changed since.
     pub years: Vec<OpenFiscalYear>,
@@ -363,8 +380,7 @@ pub struct TransactionWrite {
 pub enum WriteError {
     /// The write creates the transaction, and the tenant has one with its ID.
     Exists,
-    /// The transaction's current revision is no longer the one the write is
-    /// based on.
+    /// The transaction is no longer the one the write is based on.
     Stale,
     /// The fiscal year changed after it was read.
     FiscalYearChanged(FiscalYearId),

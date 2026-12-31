@@ -24,6 +24,14 @@ _Avoid_: Locking, finalizing
 One business event in a **Tenant**'s books, written as **Lines** whose debits and credits balance.
 _Avoid_: Journal entry, voucher, draft
 
+**User Transaction**:
+A **Transaction** a **Member** recorded. A Member may correct or delete it, and its **Revisions** keep every version.
+_Avoid_: Manual transaction, ordinary transaction
+
+**System Transaction**:
+A **Transaction** Ledgy made on its own. No **Member** changes anything about it, its **Partners**, **Tags**, and **Supporting Documents** included. It has no **Revisions**: when Ledgy changes it, the new content replaces the old. It is made from one source, such as the household apportionment (家事按分), and a source has at most one in a **Fiscal Year**. In the balances and the ledgers it counts like any other Transaction.
+_Avoid_: Automatic journal entry, generated transaction, locked transaction
+
 **Line**:
 One row of a **Transaction**: a debit side, a credit side, or both, plus one memo. A side names an account title, a positive amount, and a tax category its account title allows.
 _Avoid_: Posting, entry, split
@@ -45,7 +53,7 @@ A label a **Member** defines to group **Transactions** across **Account Titles**
 _Avoid_: Category, label, department
 
 **Revision**:
-The full content of a **Transaction** at one point in its history. A Revision never changes once recorded, and editing or deleting a Transaction adds a new one.
+The full content of a **User Transaction** at one point in its history. A Revision never changes once recorded, and editing or deleting a Transaction adds a new one.
 _Avoid_: Version, history entry, audit log
 
 **Supporting Document**:

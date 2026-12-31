@@ -12,11 +12,17 @@ use domain::fiscal_year::{FiscalYear, OpenFiscalYear};
 use domain::ids::{
     AccountTitleId, FiscalYearId, PartnerId, SupportingDocumentId, TagId, TenantId, TransactionId,
 };
-use domain::monthly_summary::{AccountTitleTotals, Month, MonthlySummary, SideTotals};
+use domain::monthly_summary::{
+    AccountTitleTotals, Month, MonthlySummary, SideTotals, summary_deltas,
+};
 use domain::partner::Partner;
 use domain::supporting_document::{LiveSupportingDocument, SupportingDocument};
 use domain::tag::Tag;
-use domain::transaction::{LiveTransaction, OwnReferences, Revision, Transaction};
+use domain::transaction::{
+    LiveTransaction, LiveUserTransaction, OwnReferences, ReferenceChanges, Revision,
+    SystemTransaction, SystemTransactionSource, Transaction, TransactionContent, UserTransaction,
+    reference_changes,
+};
 
 use crate::ports::{
     AddError, Books, CreateError, Ledger, OwnItem, OwnItems, Position, RenameError, SignedRequest,
@@ -38,6 +44,12 @@ struct State {
     transactions: BTreeMap<(TenantId, TransactionId), Vec<Revision>>,
     /// Whether each stored transaction is deleted.
     deleted: BTreeMap<(TenantId, TransactionId), bool>,
+    /// The ID of the system transaction of each source that ever had one in a
+    /// fiscal year.
+    system_transaction_ids:
+        BTreeMap<(TenantId, FiscalYearId, SystemTransactionSource), TransactionId>,
+    /// Each stored system transaction, `None` once deleted.
+    system_transactions: BTreeMap<(TenantId, TransactionId), Option<SystemTransaction>>,
     summaries: BTreeMap<(TenantId, Month), AccountTitleTotals>,
     uploads: BTreeMap<(TenantId, SupportingDocumentId), LiveSupportingDocument>,
     supporting_documents: Own<SupportingDocumentId, LiveSupportingDocument>,
@@ -205,48 +217,123 @@ fn count<'a, K: Ord + Clone + 'a, T>(
     }
 }
 
+/// The actions the storage adapter takes to do what a write does to the rest
+/// of the books.
+fn actions(
+    years: &[OpenFiscalYear],
+    references: &ReferenceChanges,
+    summary_deltas: &BTreeMap<Month, AccountTitleTotals>,
+) -> usize {
+    years.len() + references.added.len() + references.removed.len() + summary_deltas.len()
+}
+
 impl State {
-    fn current(&self, key: &(TenantId, TransactionId)) -> Option<Transaction> {
+    fn apply_effects(
+        &mut self,
+        tenant_id: &TenantId,
+        references: &ReferenceChanges,
+        summary_deltas: &BTreeMap<Month, AccountTitleTotals>,
+    ) {
+        for (references, delta) in [(&references.added, 1), (&references.removed, -1)] {
+            count(
+                &mut self.account_titles,
+                tenant_id,
+                &references.account_titles,
+                delta,
+            );
+            count(&mut self.partners, tenant_id, &references.partners, delta);
+            count(&mut self.tags, tenant_id, &references.tags, delta);
+            count(
+                &mut self.supporting_documents,
+                tenant_id,
+                &references.supporting_documents,
+                delta,
+            );
+        }
+        for (month, deltas) in summary_deltas {
+            let summary = self
+                .summaries
+                .entry((tenant_id.clone(), *month))
+                .or_default();
+            for (id, delta) in deltas {
+                let totals = summary.entry(id.clone()).or_default();
+                totals.debit += delta.debit;
+                totals.credit += delta.credit;
+            }
+        }
+    }
+
+    fn current(&self, key: &(TenantId, TransactionId)) -> Option<UserTransaction> {
         let revision = self.transactions.get(key)?.last()?.clone();
         let id = key.1.clone();
         Some(if self.deleted[key] {
-            Transaction::Deleted(domain::transaction::DeletedTransaction {
+            UserTransaction::Deleted(domain::transaction::DeletedUserTransaction {
                 id,
                 current: revision,
             })
         } else {
-            Transaction::Live(LiveTransaction {
+            UserTransaction::Live(LiveUserTransaction {
                 id,
                 current: revision,
             })
         })
     }
 
+    fn system_transaction(
+        &self,
+        tenant_id: &TenantId,
+        year: FiscalYearId,
+        source: &SystemTransactionSource,
+    ) -> Option<SystemTransaction> {
+        let source = (tenant_id.clone(), year, source.clone());
+        let id = self.system_transaction_ids.get(&source)?;
+        self.system_transactions[&(tenant_id.clone(), id.clone())].clone()
+    }
+
+    fn any(&self, key: &(TenantId, TransactionId)) -> Option<Transaction> {
+        match self.system_transactions.get(key) {
+            Some(system) => system.clone().map(Transaction::System),
+            None => self.current(key).map(Transaction::User),
+        }
+    }
+
     /// What the storage adapter would refuse `write` for, checked in the
     /// order of its actions.
     fn refusal(&self, tenant_id: &TenantId, write: &TransactionWrite) -> Option<WriteError> {
+        let key = (tenant_id.clone(), write.transaction.id().clone());
+        let id_refusal = match (write.based_on, self.any(&key)) {
+            (None, Some(_)) => Some(WriteError::Exists),
+            (None, None) => self
+                .system_transactions
+                .contains_key(&key)
+                .then_some(WriteError::Exists),
+            (Some(base), Some(Transaction::User(UserTransaction::Live(live))))
+                if live.current.number == base =>
+            {
+                None
+            }
+            (Some(_), _) => Some(WriteError::Stale),
+        };
+        let actions = 2 + actions(&write.years, &write.references, &write.summary_deltas);
+        if actions > MAX_ACTIONS {
+            return Some(WriteError::TooLarge);
+        }
+        id_refusal.or_else(|| self.effects_refusal(tenant_id, &write.years, &write.references))
+    }
+
+    fn effects_refusal(
+        &self,
+        tenant_id: &TenantId,
+        years: &[OpenFiscalYear],
+        references: &ReferenceChanges,
+    ) -> Option<WriteError> {
         let OwnReferences {
             account_titles,
             partners,
             tags,
             supporting_documents,
-        } = &write.references.added;
-        let actions = 2
-            + write.years.len()
-            + write.references.added.len()
-            + write.references.removed.len()
-            + write.summary_deltas.len();
-        if actions > MAX_ACTIONS {
-            return Some(WriteError::TooLarge);
-        }
-        let key = (tenant_id.clone(), write.transaction.id().clone());
-        match (write.based_on, self.current(&key)) {
-            (None, Some(_)) => return Some(WriteError::Exists),
-            (Some(base), Some(Transaction::Live(live))) if live.current.number == base => {}
-            (Some(_), _) => return Some(WriteError::Stale),
-            (None, None) => {}
-        }
-        for year in &write.years {
+        } = &references.added;
+        for year in years {
             let stored = self.fiscal_years.get(&(tenant_id.clone(), year.id()));
             if stored != Some(&year.clone().into()) {
                 return Some(WriteError::FiscalYearChanged(year.id()));
@@ -372,6 +459,14 @@ impl InMemoryLedger {
         state
             .fiscal_years
             .insert((tenant_id.clone(), year.id()), year);
+    }
+
+    /// Stores `transaction` alone: it counts toward no summary and references
+    /// nothing.
+    pub fn put_system_transaction(&self, tenant_id: &TenantId, transaction: SystemTransaction) {
+        let mut state = self.state.lock().unwrap();
+        let key = (tenant_id.clone(), transaction.id.clone());
+        state.system_transactions.insert(key, Some(transaction));
     }
 }
 
@@ -591,7 +686,7 @@ impl Books for InMemoryBooks {
 
     async fn transaction(&self, id: &TransactionId) -> Result<Option<Transaction>, StorageError> {
         let state = self.state.lock().unwrap();
-        Ok(state.current(&(self.tenant_id.clone(), id.clone())))
+        Ok(state.any(&(self.tenant_id.clone(), id.clone())))
     }
 
     async fn revisions(&self, id: &TransactionId) -> Result<Vec<Revision>, StorageError> {
@@ -608,13 +703,15 @@ impl Books for InMemoryBooks {
         let mut live: Vec<LiveTransaction> = state
             .transactions
             .keys()
+            .chain(state.system_transactions.keys())
             .filter(|(tenant_id, _)| *tenant_id == self.tenant_id)
-            .filter_map(|key| match state.current(key)? {
-                Transaction::Live(live) => Some(live),
-                Transaction::Deleted(_) => None,
+            .filter_map(|key| match state.any(key)? {
+                Transaction::User(UserTransaction::Live(live)) => Some(LiveTransaction::User(live)),
+                Transaction::System(system) => Some(LiveTransaction::System(system)),
+                Transaction::User(UserTransaction::Deleted(_)) => None,
             })
             .filter(|live| {
-                let content = &live.current.content;
+                let content = live.content();
                 query.from.is_none_or(|from| content.date() >= from)
                     && query.to.is_none_or(|to| content.date() <= to)
                     && query
@@ -631,7 +728,7 @@ impl Books for InMemoryBooks {
                         .is_none_or(|id| content.tags().contains(id))
             })
             .collect();
-        let position = |live: &LiveTransaction| (live.current.content.date(), live.id.clone());
+        let position = |live: &LiveTransaction| (live.content().date(), live.id().clone());
         live.sort_by_key(position);
         if let Some(after) = &query.after {
             live.retain(|live| position(live) > (after.date, after.id.clone()));
@@ -639,8 +736,8 @@ impl Books for InMemoryBooks {
         let more = live.len() > query.limit;
         live.truncate(query.limit);
         let next = live.last().filter(|_| more).map(|last| Position {
-            date: last.current.content.date(),
-            id: last.id.clone(),
+            date: last.content().date(),
+            id: last.id().clone(),
         });
         Ok(TransactionPage {
             transactions: live,
@@ -671,45 +768,56 @@ impl Books for InMemoryBooks {
         if let Some(refusal) = state.refusal(tenant_id, write) {
             return Err(refusal);
         }
-        let state = &mut *state;
-        for (references, delta) in [
-            (&write.references.added, 1),
-            (&write.references.removed, -1),
-        ] {
-            count(
-                &mut state.account_titles,
-                tenant_id,
-                &references.account_titles,
-                delta,
-            );
-            count(&mut state.partners, tenant_id, &references.partners, delta);
-            count(&mut state.tags, tenant_id, &references.tags, delta);
-            count(
-                &mut state.supporting_documents,
-                tenant_id,
-                &references.supporting_documents,
-                delta,
-            );
-        }
-        for (month, deltas) in &write.summary_deltas {
-            let summary = state
-                .summaries
-                .entry((tenant_id.clone(), *month))
-                .or_default();
-            for (id, delta) in deltas {
-                let totals = summary.entry(id.clone()).or_default();
-                totals.debit += delta.debit;
-                totals.credit += delta.credit;
-            }
-        }
+        state.apply_effects(tenant_id, &write.references, &write.summary_deltas);
         let key = (tenant_id.clone(), write.transaction.id().clone());
-        let deleted = matches!(write.transaction, Transaction::Deleted(_));
+        let deleted = matches!(write.transaction, UserTransaction::Deleted(_));
         state.deleted.insert(key.clone(), deleted);
         state
             .transactions
             .entry(key)
             .or_default()
             .push(write.transaction.current().clone());
+        Ok(())
+    }
+
+    async fn set_system_transaction(
+        &self,
+        year: &OpenFiscalYear,
+        source: &SystemTransactionSource,
+        content: Option<&TransactionContent>,
+    ) -> Result<(), WriteError> {
+        let mut state = self.state.lock().unwrap();
+        let tenant_id = &self.tenant_id;
+        let read = state.system_transaction(tenant_id, year.id(), source);
+        let previous = read.as_ref().map(|read| &read.content);
+        if previous == content {
+            return Ok(());
+        }
+        let years = std::slice::from_ref(year);
+        let references = reference_changes(previous, content);
+        let summary_deltas = summary_deltas(previous, content);
+        if 1 + actions(years, &references, &summary_deltas) > MAX_ACTIONS {
+            return Err(WriteError::TooLarge);
+        }
+        if let Some(refusal) = state.effects_refusal(tenant_id, years, &references) {
+            return Err(refusal);
+        }
+        state.apply_effects(tenant_id, &references, &summary_deltas);
+        let n = state.system_transaction_ids.len();
+        let id = state
+            .system_transaction_ids
+            .entry((tenant_id.clone(), year.id(), source.clone()))
+            .or_insert_with(|| {
+                TransactionId::new(format!("ffffffff-0000-4000-8000-{n:012x}")).unwrap()
+            })
+            .clone();
+        let stored = content.map(|content| SystemTransaction {
+            id: id.clone(),
+            content: content.clone(),
+        });
+        state
+            .system_transactions
+            .insert((tenant_id.clone(), id), stored);
         Ok(())
     }
 

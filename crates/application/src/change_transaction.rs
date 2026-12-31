@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use chrono::{DateTime, NaiveDate, Utc};
 use domain::fiscal_year::OpenFiscalYear;
 use domain::ids::{FiscalYearId, RevisionNumber, TenantId, TransactionId};
-use domain::transaction::Transaction;
+use domain::transaction::UserTransaction;
 
 use crate::ports::{Books, Ledger};
 use crate::principal::Principal;
@@ -25,7 +25,7 @@ pub async fn update_transaction<L: Ledger>(
     base: RevisionNumber,
     input: ContentInput,
     at: DateTime<Utc>,
-) -> Result<Transaction, WriteTransactionError> {
+) -> Result<UserTransaction, WriteTransactionError> {
     let books = open(ledger, principal, tenant_id).await?;
     let read = current(&books, &id, base).await?;
     let own = books
@@ -47,7 +47,7 @@ pub async fn delete_transaction<L: Ledger>(
     id: TransactionId,
     base: RevisionNumber,
     at: DateTime<Utc>,
-) -> Result<Transaction, WriteTransactionError> {
+) -> Result<UserTransaction, WriteTransactionError> {
     let books = open(ledger, principal, tenant_id).await?;
     let read = current(&books, &id, base).await?;
     let years = years(&books, [read.current.content.date()]).await?;
@@ -103,7 +103,7 @@ mod tests {
         ledger: &InMemoryLedger,
         base: u64,
         input: ContentInput,
-    ) -> Result<Transaction, E> {
+    ) -> Result<UserTransaction, E> {
         let id = transaction_id(1);
         update_transaction(
             ledger,
@@ -117,7 +117,7 @@ mod tests {
         .await
     }
 
-    async fn delete(ledger: &InMemoryLedger, base: u64) -> Result<Transaction, E> {
+    async fn delete(ledger: &InMemoryLedger, base: u64) -> Result<UserTransaction, E> {
         let id = transaction_id(1);
         delete_transaction(
             ledger,
@@ -239,7 +239,7 @@ mod tests {
 
         let deleted = delete(&ledger, 1).await.unwrap();
 
-        let Transaction::Deleted(deleted) = deleted else {
+        let UserTransaction::Deleted(deleted) = deleted else {
             panic!("{deleted:?}");
         };
         assert_eq!(deleted.current.number, revision(2));

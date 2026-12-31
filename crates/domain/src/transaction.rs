@@ -319,27 +319,27 @@ pub struct Revision {
     pub recorded_at: DateTime<Utc>,
 }
 
-/// A transaction as of its current revision, which counts toward the
+/// A user transaction as of its current revision, which counts toward the
 /// summaries, the ledgers, and the trial balance.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LiveTransaction {
+pub struct LiveUserTransaction {
     pub id: TransactionId,
     pub current: Revision,
 }
 
-/// A soft-deleted transaction. Its current revision is the deletion, carrying
+/// A soft-deleted user transaction. Its current revision is the deletion, carrying
 /// the content it had, and it counts toward nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeletedTransaction {
+pub struct DeletedUserTransaction {
     pub id: TransactionId,
     pub current: Revision,
 }
 
-/// A stored transaction, live or deleted.
+/// A transaction a user made, live or deleted.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Transaction {
-    Live(LiveTransaction),
-    Deleted(DeletedTransaction),
+pub enum UserTransaction {
+    Live(LiveUserTransaction),
+    Deleted(DeletedUserTransaction),
 }
 
 /// What a revision did to its transaction.
@@ -356,7 +356,7 @@ spellings!(RevisionAction {
     Delete => "delete",
 });
 
-impl Transaction {
+impl UserTransaction {
     pub fn id(&self) -> &TransactionId {
         match self {
             Self::Live(live) => &live.id,
@@ -383,19 +383,19 @@ impl Transaction {
     }
 }
 
-impl From<LiveTransaction> for Transaction {
-    fn from(live: LiveTransaction) -> Self {
+impl From<LiveUserTransaction> for UserTransaction {
+    fn from(live: LiveUserTransaction) -> Self {
         Self::Live(live)
     }
 }
 
-impl From<DeletedTransaction> for Transaction {
-    fn from(deleted: DeletedTransaction) -> Self {
+impl From<DeletedUserTransaction> for UserTransaction {
+    fn from(deleted: DeletedUserTransaction) -> Self {
         Self::Deleted(deleted)
     }
 }
 
-impl LiveTransaction {
+impl LiveUserTransaction {
     /// A new transaction, at its first revision.
     pub fn create(
         id: TransactionId,
@@ -434,10 +434,58 @@ impl LiveTransaction {
 
     /// The transaction with a copy of its content recorded as its next
     /// revision, which deletes it.
-    pub fn delete(&self, recorded_by: UserId, recorded_at: DateTime<Utc>) -> DeletedTransaction {
+    pub fn delete(
+        &self,
+        recorded_by: UserId,
+        recorded_at: DateTime<Utc>,
+    ) -> DeletedUserTransaction {
         let Self { id, current } =
             self.update(self.current.content.clone(), recorded_by, recorded_at);
-        DeletedTransaction { id, current }
+        DeletedUserTransaction { id, current }
+    }
+}
+
+/// What a system transaction is made from. Ledgy keeps at most one system
+/// transaction for each source in a fiscal year.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SystemTransactionSource {
+    HouseholdApportionment,
+}
+
+/// A transaction Ledgy made on its own, which no user updates or deletes. It
+/// has no revisions: a change replaces its content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemTransaction {
+    pub id: TransactionId,
+    pub content: TransactionContent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Transaction {
+    User(UserTransaction),
+    System(SystemTransaction),
+}
+
+/// A transaction that counts toward the books.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveTransaction {
+    User(LiveUserTransaction),
+    System(SystemTransaction),
+}
+
+impl LiveTransaction {
+    pub fn id(&self) -> &TransactionId {
+        match self {
+            Self::User(live) => &live.id,
+            Self::System(live) => &live.id,
+        }
+    }
+
+    pub fn content(&self) -> &TransactionContent {
+        match self {
+            Self::User(live) => &live.current.content,
+            Self::System(live) => &live.content,
+        }
     }
 }
 
@@ -662,15 +710,15 @@ mod tests {
 
     #[test]
     fn tells_what_each_revision_did() {
-        let created = LiveTransaction::create(
+        let created = LiveUserTransaction::create(
             transaction_id(1),
             content(date(2026, 1, 15), vec![journal(&supplies(), &cash(), 1)]),
             user("alice"),
             at(1),
         );
         let updated = created.update(created.current.content.clone(), user("alice"), at(2));
-        let deleted = Transaction::from(updated.delete(user("alice"), at(3)));
-        let live = Transaction::from(updated);
+        let deleted = UserTransaction::from(updated.delete(user("alice"), at(3)));
+        let live = UserTransaction::from(updated);
         let number = |n| RevisionNumber::new(std::num::NonZeroU64::new(n).unwrap());
 
         assert_eq!(live.action(number(1)), RevisionAction::Record);
@@ -682,7 +730,7 @@ mod tests {
 
     #[test]
     fn records_each_change_as_the_next_revision() {
-        let created = LiveTransaction::create(
+        let created = LiveUserTransaction::create(
             transaction_id(1),
             content(
                 date(2026, 1, 15),

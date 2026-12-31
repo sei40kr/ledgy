@@ -145,7 +145,7 @@ pub fn general_ledger(
     transactions: &[LiveTransaction],
 ) -> Vec<LedgerEntry> {
     let mut transactions: Vec<_> = transactions.iter().collect();
-    transactions.sort_by_key(|t| (t.current.content.date(), &t.id));
+    transactions.sort_by_key(|t| (t.content().date(), t.id()));
     let on_it =
         |side: Option<&Side>| side.is_some_and(|s| s.account_title_id() == *account_title_id);
     let yen = |side: Option<&Side>| {
@@ -155,7 +155,7 @@ pub fn general_ledger(
     let mut balance = opening;
     let mut entries = Vec::new();
     for transaction in transactions {
-        let lines = transaction.current.content.lines();
+        let lines = transaction.content().lines();
         let (mut memos, mut debit, mut credit) = (Vec::new(), 0, 0);
         let (mut on_its_lines, mut opposite) = (Vec::new(), Vec::new());
         let debited = lines.iter().any(|line| on_it(line.sides.debit()));
@@ -193,8 +193,8 @@ pub fn general_ledger(
         }
         balance = balance.after(debit, credit);
         entries.push(LedgerEntry {
-            transaction_id: transaction.id.clone(),
-            date: transaction.current.content.date(),
+            transaction_id: transaction.id().clone(),
+            date: transaction.content().date(),
             memos,
             counterparts,
             debit,
@@ -209,7 +209,7 @@ pub fn general_ledger(
 mod tests {
     use super::*;
     use crate::fixtures::*;
-    use crate::transaction::Line;
+    use crate::transaction::{Line, LiveUserTransaction, SystemTransaction};
 
     fn activity(
         account_title: AccountTitle,
@@ -324,8 +324,14 @@ mod tests {
 
     #[test]
     fn runs_the_balance_of_one_account_title_by_date_then_id() {
-        let transaction =
-            |n, content| LiveTransaction::create(transaction_id(n), content, user("alice"), at(0));
+        let transaction = |n, content| {
+            LiveTransaction::User(LiveUserTransaction::create(
+                transaction_id(n),
+                content,
+                user("alice"),
+                at(0),
+            ))
+        };
         let cash = cash();
         let late = transaction(
             1,
@@ -337,10 +343,10 @@ mod tests {
                 }],
             ),
         );
-        let early = transaction(
-            3,
-            content(date(2026, 1, 5), vec![journal(&cash, &sales(), 5_000)]),
-        );
+        let early = LiveTransaction::System(SystemTransaction {
+            id: transaction_id(3),
+            content: content(date(2026, 1, 5), vec![journal(&cash, &sales(), 5_000)]),
+        });
         let compound = transaction(
             2,
             content(
