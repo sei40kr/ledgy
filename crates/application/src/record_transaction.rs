@@ -25,7 +25,6 @@ use crate::change_fiscal_year::FiscalYearNotFoundError;
 use crate::change_partner::PartnerNotFoundError;
 use crate::change_tag::TagNotFoundError;
 use crate::download_supporting_document::SupportingDocumentNotFoundError;
-use crate::names::Names;
 use crate::ports::{
     Books, ConflictError, Ledger, OwnItems, StorageError, TransactionWrite, WriteError,
 };
@@ -112,14 +111,6 @@ pub enum WriteTransactionError {
     Storage(StorageError),
 }
 
-/// A transaction, with the names of the account titles, partners, tags, and
-/// supporting documents it names.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NamedTransaction {
-    pub transaction: Transaction,
-    pub names: Names,
-}
-
 use WriteTransactionError as E;
 
 /// Records a new transaction under `id`, which the client chose. A retry, the
@@ -132,25 +123,15 @@ pub async fn record_transaction<L: Ledger>(
     id: TransactionId,
     input: ContentInput,
     at: DateTime<Utc>,
-) -> Result<NamedTransaction, WriteTransactionError> {
+) -> Result<Transaction, WriteTransactionError> {
     let books = open(ledger, principal, tenant_id).await?;
     let own = books.own_items().await.map_err(E::Storage)?;
     let content = content(input, &own)?;
     let year = open_year(&books, FiscalYearId::of(content.date())).await?;
     let recorded: Transaction =
         LiveTransaction::create(id, content, principal.user_id().clone(), at).into();
-    let names = Names::new(&own);
-    match commit(
-        &books,
-        change(None, recorded.clone(), vec![year]),
-        names.clone(),
-    )
-    .await
-    {
-        Err(E::IdTaken(_)) => Ok(NamedTransaction {
-            transaction: retried(&books, &recorded).await?,
-            names,
-        }),
+    match commit(&books, change(None, recorded.clone(), vec![year])).await {
+        Err(E::IdTaken(_)) => retried(&books, &recorded).await,
         result => result,
     }
 }
@@ -312,17 +293,10 @@ pub(crate) fn change(
     }
 }
 
-/// Applies `write`, returning its transaction with `names`.
-pub(crate) async fn commit<B: Books>(
-    books: &B,
-    write: TransactionWrite,
-    names: Names,
-) -> Result<NamedTransaction, E> {
+/// Applies `write`, returning its transaction.
+pub(crate) async fn commit<B: Books>(books: &B, write: TransactionWrite) -> Result<Transaction, E> {
     match books.write_transaction(&write).await {
-        Ok(()) => Ok(NamedTransaction {
-            transaction: write.transaction,
-            names,
-        }),
+        Ok(()) => Ok(write.transaction),
         Err(error) => Err(refusal(books, &write, error).await),
     }
 }
@@ -530,7 +504,7 @@ pub(crate) mod tests {
     pub(crate) async fn record(
         ledger: &InMemoryLedger,
         input: ContentInput,
-    ) -> Result<NamedTransaction, WriteTransactionError> {
+    ) -> Result<Transaction, WriteTransactionError> {
         record_as(ledger, transaction_id(1), input).await
     }
 
@@ -538,7 +512,7 @@ pub(crate) mod tests {
         ledger: &InMemoryLedger,
         id: TransactionId,
         input: ContentInput,
-    ) -> Result<NamedTransaction, WriteTransactionError> {
+    ) -> Result<Transaction, WriteTransactionError> {
         record_transaction(ledger, &alice(), &tenant(TENANT_A), id, input, at(1)).await
     }
 
@@ -618,11 +592,7 @@ pub(crate) mod tests {
                 recorded_at: at(1),
             },
         });
-        assert_eq!(recorded.transaction, expected);
-        assert_eq!(
-            recorded.names.account_titles[&id_of("消耗品費")],
-            "消耗品費"
-        );
+        assert_eq!(recorded, expected);
         assert_eq!(stored(&ledger, &transaction_id(1)).await, Some(expected));
         assert_eq!(
             ledger.monthly_summary(&tenant(TENANT_A), Month::of(day(2026, 1, 1))),
@@ -681,7 +651,7 @@ pub(crate) mod tests {
         )
         .await;
 
-        let line = &allowed.transaction.current().content.lines()[0];
+        let line = &allowed.current().content.lines()[0];
         assert_eq!(
             line.sides.debit().unwrap().tax_category(),
             TaxCategory::Taxable8
@@ -822,16 +792,8 @@ pub(crate) mod tests {
         assert_eq!(unregistered, not_found(pending));
         assert_eq!(unknown, not_found(document_id("d-9")));
         assert_eq!(
-            recorded
-                .transaction
-                .current()
-                .content
-                .supporting_documents(),
+            recorded.current().content.supporting_documents(),
             &BTreeSet::from([registered.clone()])
-        );
-        assert_eq!(
-            recorded.names.supporting_documents[&registered],
-            "receipt.pdf"
         );
     }
 
@@ -887,7 +849,7 @@ pub(crate) mod tests {
         )
         .await;
 
-        assert_eq!(retry.map(|named| named.transaction), Ok(first.transaction));
+        assert_eq!(retry, Ok(first));
         let taken = Err(E::IdTaken(TransactionIdTakenError {
             id: transaction_id(1),
         }));
@@ -1046,7 +1008,7 @@ pub(crate) mod tests {
         let recorded = record(&ledger, supplies(day(2026, 1, 15), 1))
             .await
             .unwrap();
-        let Transaction::Live(read) = recorded.transaction else {
+        let Transaction::Live(read) = recorded else {
             unreachable!()
         };
         let year = OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt);
@@ -1088,8 +1050,7 @@ pub(crate) mod tests {
             None,
             record(&ledger, supplies(day(2026, 1, 15), 1))
                 .await
-                .unwrap()
-                .transaction,
+                .unwrap(),
             vec![open.clone()],
         );
         let changed = WriteError::FiscalYearChanged(FiscalYearId::new(2026));

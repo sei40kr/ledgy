@@ -1,4 +1,5 @@
 use application::general_ledger::{self, GeneralLedger};
+use application::get_item_names::{ItemNamesById, get_item_names};
 use application::ports::{Ledger, TenantDirectory};
 use application::trial_balance::{self, GetBalancesError, TrialBalance};
 use domain::ids::FiscalYearId;
@@ -15,7 +16,10 @@ use serde_json::{Value, json};
 
 use super::account_titles::account_title_id;
 use super::fiscal_years::FiscalYearParams;
-use super::{LedgyServer, answer, not_a_member, principal, read_failure, refused, tenant_id};
+use super::{
+    LedgyServer, answer, item_names_refusal, not_a_member, principal, read_failure, refused,
+    tenant_id,
+};
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -59,11 +63,21 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
         let tenant_id = tenant_id(params.tenant_id)?;
         let year = FiscalYearId::new(params.year);
         let id = account_title_id(&params.account_title_id)?;
-        match general_ledger::get_general_ledger(&*self.ledger, &principal, &tenant_id, year, id)
-            .await
+        let ledger = match general_ledger::get_general_ledger(
+            &*self.ledger,
+            &principal,
+            &tenant_id,
+            year,
+            id,
+        )
+        .await
         {
-            Ok(ledger) => answer(general_ledger_value(&ledger)),
-            Err(error) => refusal("get_general_ledger", error),
+            Ok(ledger) => ledger,
+            Err(error) => return refusal("get_general_ledger", error),
+        };
+        match get_item_names(&*self.ledger, &principal, &tenant_id).await {
+            Ok(item_names) => answer(general_ledger_value(&ledger, &item_names)),
+            Err(error) => item_names_refusal("get_general_ledger", error),
         }
     }
 }
@@ -104,7 +118,7 @@ fn trial_balance_value(trial_balance: &TrialBalance) -> Value {
     })
 }
 
-fn general_ledger_value(ledger: &GeneralLedger) -> Value {
+fn general_ledger_value(ledger: &GeneralLedger, item_names: &ItemNamesById) -> Value {
     let entries: Vec<Value> = ledger
         .entries
         .iter()
@@ -113,7 +127,7 @@ fn general_ledger_value(ledger: &GeneralLedger) -> Value {
                 .counterparts
                 .iter()
                 .map(|id| {
-                    json!({ "id": id.to_string(), "name": ledger.names.account_titles.get(id) })
+                    json!({ "id": id.to_string(), "name": item_names.account_title_names.get(id) })
                 })
                 .collect();
             json!({

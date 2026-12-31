@@ -8,6 +8,7 @@ mod transactions;
 
 use std::sync::Arc;
 
+use application::get_item_names::GetItemNamesError;
 use application::list_tenants;
 use application::ports::{Ledger, StorageError, TenantDirectory};
 use application::principal::{NotAMemberError, Principal};
@@ -143,6 +144,13 @@ fn read_failure(tool: &str, error: StorageError) -> Result<CallToolResult, Error
         "帳簿を読み込めませんでした。しばらくしてからもう一度お試しください。",
         None,
     ))
+}
+
+fn item_names_refusal(tool: &str, error: GetItemNamesError) -> Result<CallToolResult, ErrorData> {
+    match error {
+        GetItemNamesError::NotAMember(error) => not_a_member(error),
+        GetItemNamesError::Storage(error) => read_failure(tool, error),
+    }
 }
 
 /// A storage failure while writing: its cause goes to the log, and the client gets a generic message.

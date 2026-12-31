@@ -270,7 +270,14 @@ impl State {
 pub struct InMemoryLedger {
     state: Arc<Mutex<State>>,
     opened: Arc<Mutex<Vec<TenantId>>>,
-    failure: Option<StorageError>,
+    failure: Option<Failure>,
+}
+
+/// `error`, for every opening of the books after the first `openings`.
+#[derive(Clone)]
+struct Failure {
+    openings: usize,
+    error: StorageError,
 }
 
 pub struct InMemoryBooks {
@@ -281,9 +288,23 @@ pub struct InMemoryBooks {
 impl InMemoryLedger {
     /// A ledger whose books never open, failing with `error`.
     pub fn failing(error: StorageError) -> Self {
+        Self::default().failing_after(0, error)
+    }
+
+    /// The same books, which open `openings` more times and then fail with
+    /// `error`.
+    pub fn failing_after(&self, openings: usize, error: StorageError) -> Self {
+        let openings = self.opened().len() + openings;
         Self {
-            failure: Some(error),
-            ..Self::default()
+            failure: Some(Failure { openings, error }),
+            ..self.clone()
+        }
+    }
+
+    fn check_failure(&self, opening: usize) -> Result<(), StorageError> {
+        match &self.failure {
+            Some(failure) if opening > failure.openings => Err(failure.error.clone()),
+            _ => Ok(()),
         }
     }
 
@@ -359,9 +380,7 @@ impl Ledger for InMemoryLedger {
 
     async fn open(&self, access: &TenantAccess) -> Result<InMemoryBooks, StorageError> {
         self.opened.lock().unwrap().push(access.tenant_id().clone());
-        if let Some(error) = &self.failure {
-            return Err(error.clone());
-        }
+        self.check_failure(self.opened().len())?;
         Ok(InMemoryBooks {
             tenant_id: access.tenant_id().clone(),
             state: Arc::clone(&self.state),
@@ -372,9 +391,7 @@ impl Ledger for InMemoryLedger {
 /// The tenant directory too, failing as the books do.
 impl TenantDirectory for InMemoryLedger {
     async fn tenant_name(&self, id: &TenantId) -> Result<Option<String>, StorageError> {
-        if let Some(error) = &self.failure {
-            return Err(error.clone());
-        }
+        self.check_failure(self.opened().len() + 1)?;
         Ok(self.state.lock().unwrap().tenant_names.get(id).cloned())
     }
 }
