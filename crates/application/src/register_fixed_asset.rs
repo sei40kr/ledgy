@@ -105,7 +105,7 @@ pub(crate) fn check_small_amount_cap_with(
     asset: &FixedAsset,
 ) -> Result<(), E> {
     let content = asset.content();
-    if content.method != DepreciationMethod::SmallAmount {
+    if content.method() != DepreciationMethod::SmallAmount {
         return Ok(());
     }
     let assets = assets_after(register, asset, false);
@@ -186,7 +186,7 @@ fn refusal(error: WriteError) -> E {
 pub(crate) mod tests {
     use chrono::NaiveDate;
     use domain::account_title::{Category, TaxCategory};
-    use domain::fixed_asset::{BusinessShare, FixedAssetKind, UsefulLife};
+    use domain::fixed_asset::{BusinessShare, KindAndMethod, TangibleKind, UsefulLife};
     use domain::ids::{AccountTitleIdSuffix, AssetAccountTitleId};
     use domain::name::Name;
 
@@ -211,12 +211,14 @@ pub(crate) mod tests {
     pub(crate) fn machine(in_service: NaiveDate) -> FixedAssetContent {
         FixedAssetContent {
             name: Name::new("旋盤").unwrap(),
-            kind: FixedAssetKind::Equipment,
+            kind_and_method: KindAndMethod::Tangible(
+                TangibleKind::Equipment,
+                DepreciationMethod::StraightLine(UsefulLife::new(4).unwrap()),
+            ),
             account_title_id: asset_title("機械装置"),
             acquired_on: in_service,
             in_service_on: in_service,
             cost: yen(600_000),
-            method: DepreciationMethod::StraightLine(UsefulLife::new(4).unwrap()),
             business_share: BusinessShare::new(100).unwrap(),
             disposed_on: None,
         }
@@ -225,7 +227,10 @@ pub(crate) mod tests {
     pub(crate) fn small(cost: i64) -> FixedAssetContent {
         FixedAssetContent {
             cost: yen(cost),
-            method: DepreciationMethod::SmallAmount,
+            kind_and_method: KindAndMethod::Tangible(
+                TangibleKind::Equipment,
+                DepreciationMethod::SmallAmount,
+            ),
             ..machine(day(2026, 5, 1))
         }
     }

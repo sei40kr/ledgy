@@ -5,8 +5,8 @@ use aws_sdk_dynamodb::error::BuildError;
 use aws_sdk_dynamodb::types::{AttributeValue, Put, TransactWriteItem};
 use chrono::NaiveDate;
 use domain::fixed_asset::{
-    BusinessShare, DepreciationMethod, FixedAsset, FixedAssetContent, FixedAssetKind, MethodKind,
-    UsefulLife,
+    BusinessShare, DepreciationMethod, FixedAsset, FixedAssetContent, FixedAssetKind,
+    KindAndMethod, MethodKind, UsefulLife,
 };
 use domain::ids::{AccountTitleId, FixedAssetId};
 use domain::money::{MonetaryAmount, PositiveMonetaryAmount};
@@ -100,12 +100,12 @@ fn attributes(asset: &FixedAssetContent, deleted: bool) -> Item {
     let number = |value: i64| AttributeValue::N(value.to_string());
     let mut item: Item = [
         ("name", s(asset.name.as_str())),
-        ("kind", s(asset.kind.spelling())),
+        ("kind", s(asset.kind_and_method.kind().spelling())),
         ("account_title_id", s(account_title_id.to_string())),
         ("acquired_on", s(asset.acquired_on.to_string())),
         ("in_service_on", s(asset.in_service_on.to_string())),
         ("cost", number(asset.cost.value())),
-        ("method", s(asset.method.kind().spelling())),
+        ("method", s(asset.method().kind().spelling())),
         (
             "business_share",
             number(asset.business_share.percent().into()),
@@ -115,7 +115,7 @@ fn attributes(asset: &FixedAssetContent, deleted: bool) -> Item {
     .into_iter()
     .map(|(name, value)| (name.to_owned(), value))
     .collect();
-    if let Some(life) = asset.method.useful_life() {
+    if let Some(life) = asset.method().useful_life() {
         item.insert("useful_life".to_owned(), number(life.years().into()));
     }
     if let Some(disposed_on) = asset.disposed_on {
@@ -155,6 +155,8 @@ fn asset(item: &Item) -> Result<FixedAsset, StorageError> {
     };
     let method = DepreciationMethod::new(method_kind, useful_life)
         .map_err(|_| malformed(item, "the useful life does not fit the method"))?;
+    let kind_and_method = KindAndMethod::new(kind, method)
+        .map_err(|_| malformed(item, "the method does not fit the kind"))?;
     let business_share = BusinessShare::new(number(item, "business_share")?)
         .map_err(|_| malformed(item, "the business share is over 100"))?;
     let disposed_on = match item.get("disposed_on") {
@@ -163,12 +165,11 @@ fn asset(item: &Item) -> Result<FixedAsset, StorageError> {
     };
     let content = FixedAssetContent {
         name: name(item)?,
-        kind,
+        kind_and_method,
         account_title_id,
         acquired_on: day("acquired_on")?,
         in_service_on: day("in_service_on")?,
         cost,
-        method,
         business_share,
         disposed_on,
     };
@@ -182,7 +183,10 @@ mod tests {
     use aws_sdk_dynamodb::operation::query::QueryOutput;
     use aws_smithy_mocks::{Rule, mock};
     use domain::fiscal_year::ConsumptionTaxMethod;
-    use domain::fixed_asset::{Depreciation, depreciation_entry, depreciation_rows};
+    use domain::fixed_asset::{
+        Depreciation, IntangibleDepreciationMethod, TangibleKind, depreciation_entry,
+        depreciation_rows,
+    };
     use domain::ids::{AccountTitleIdSuffix, AssetAccountTitleId, FiscalYearId};
     use domain::name::Name;
 
@@ -197,12 +201,14 @@ mod tests {
         };
         let content = FixedAssetContent {
             name: Name::new("旋盤").unwrap(),
-            kind: FixedAssetKind::Equipment,
+            kind_and_method: KindAndMethod::Tangible(
+                TangibleKind::Equipment,
+                DepreciationMethod::DecliningBalance(UsefulLife::new(4).unwrap()),
+            ),
             account_title_id,
             acquired_on: NaiveDate::from_ymd_opt(2026, 3, 1).unwrap(),
             in_service_on: NaiveDate::from_ymd_opt(2026, 4, 1).unwrap(),
             cost: PositiveMonetaryAmount::new(MonetaryAmount::new(600_000).unwrap()).unwrap(),
-            method: DepreciationMethod::DecliningBalance(UsefulLife::new(4).unwrap()),
             business_share: BusinessShare::new(80).unwrap(),
             disposed_on,
         };
@@ -240,7 +246,9 @@ mod tests {
                 AccountTitleIdSuffix::new("software-1").unwrap(),
             ),
             cost: PositiveMonetaryAmount::new(MonetaryAmount::new(amount * 5).unwrap()).unwrap(),
-            method: DepreciationMethod::StraightLine(UsefulLife::new(5).unwrap()),
+            kind_and_method: KindAndMethod::Intangible(IntangibleDepreciationMethod::StraightLine(
+                UsefulLife::new(5).unwrap(),
+            )),
             business_share: BusinessShare::new(100).unwrap(),
             acquired_on: NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
             in_service_on: NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
