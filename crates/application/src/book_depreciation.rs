@@ -12,22 +12,16 @@ use crate::system_transaction::set_system_transaction;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BookedDepreciation {
-    /// The year's 減価償却費の計算.
     pub rows: Vec<Depreciation>,
-    /// The content of the year's depreciation entry, or `None` when nothing
-    /// depreciates.
     pub entry: Option<TransactionContent>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BookDepreciationError {
-    /// The year's depreciation is more yen than a side carries.
     AmountOutOfRange(MonetaryAmountOutOfRangeError),
     Write(WriteTransactionError),
 }
 
-/// Makes the depreciation entry of open fiscal year `year` match the
-/// register, whatever was booked before.
 pub async fn book_depreciation<L: Ledger>(
     ledger: &L,
     principal: &Principal,
@@ -103,7 +97,6 @@ mod tests {
 
         let booked = book(&ledger, 2026).await.unwrap();
 
-        // 600,000 × 0.250 × 3/12 = 37,500, 60% of it business.
         assert_eq!(booked.rows.len(), 1);
         assert_eq!(booked.entry.unwrap().date(), day(2026, 12, 31));
         assert_eq!(

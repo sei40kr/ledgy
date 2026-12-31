@@ -423,7 +423,6 @@ impl DynamoDbBooks {
             })
     }
 
-    /// A check that `year` has not changed since it was read open.
     fn year_unchanged(&self, year: &OpenFiscalYear) -> Result<TransactWriteItem, BuildError> {
         let check = ConditionCheck::builder()
             .table_name(&self.table_name)

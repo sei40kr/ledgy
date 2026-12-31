@@ -296,21 +296,16 @@ pub trait Books: Send + Sync {
 /// The tenant's fixed assets that are not deleted, in no particular order.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FixedAssetRegister {
-    /// How many writes the register has had.
     pub version: u64,
     pub assets: Vec<FixedAsset>,
 }
 
-/// One write to the register: `asset` as it leaves it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FixedAssetWrite {
-    /// The version of the register the write was computed from.
-    pub based_on: u64,
+    pub based_on_version: u64,
     pub asset: FixedAsset,
     pub deleted: bool,
-    /// The fiscal years whose depreciation the write changes, each as read
-    /// open.
-    pub years: Vec<OpenFiscalYear>,
+    pub changed_years: Vec<OpenFiscalYear>,
 }
 
 /// An HTTP request signed for the client to send as is.

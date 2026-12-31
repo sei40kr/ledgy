@@ -15,6 +15,7 @@ use domain::fixed_asset::{
 };
 use domain::ids::{AccountTitleId, FiscalYearId, FixedAssetId, TenantId};
 use domain::money::{MAX_SAFE_YEN, MonetaryAmount, PositiveMonetaryAmount};
+use domain::name::Name;
 use http::request::Parts;
 use rmcp::{
     ErrorData,
@@ -118,10 +119,11 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
         let principal = principal(&parts)?;
         let tenant_id = tenant_id(params.tenant_id)?;
         let id = FixedAssetId::new(new_id()).expect("a UUID v4 is canonical");
-        let content = match content(params.asset)? {
-            Ok(content) => content,
+        let name = match name(&params.asset.name) {
+            Ok(name) => name,
             Err(refusal) => return refused(refusal),
         };
+        let content = content(name, params.asset)?;
         let result = register_fixed_asset::register_fixed_asset(
             &*self.ledger,
             &principal,
@@ -175,10 +177,11 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
         let principal = principal(&parts)?;
         let tenant_id = tenant_id(params.tenant_id)?;
         let id = fixed_asset_id(params.fixed_asset_id)?;
-        let content = match content(params.asset)? {
-            Ok(content) => content,
+        let name = match name(&params.asset.name) {
+            Ok(name) => name,
             Err(refusal) => return refused(refusal),
         };
+        let content = content(name, params.asset)?;
         let result = change_fixed_asset::correct_fixed_asset(
             &*self.ledger,
             &principal,
@@ -252,8 +255,6 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
 }
 
 impl<L: Ledger, D> LedgyServer<L, D> {
-    /// The write stands even if names cannot be read, so the answer then
-    /// leaves the name null.
     async fn written_asset(
         &self,
         tool: &str,
@@ -284,9 +285,7 @@ fn fixed_asset_id(id: String) -> Result<FixedAssetId, ErrorData> {
     })
 }
 
-/// The asset `fields` describe, a refusal of its name, or an error for a
-/// malformed field.
-fn content(fields: AssetFields) -> Result<Result<FixedAssetContent, String>, ErrorData> {
+fn content(name: Name, fields: AssetFields) -> Result<FixedAssetContent, ErrorData> {
     let invalid = |message: String| ErrorData::invalid_params(message, None);
     let account_title_id = match account_title_id(&fields.account_title_id)? {
         AccountTitleId::Asset(id) => id,
@@ -353,7 +352,7 @@ fn content(fields: AssetFields) -> Result<Result<FixedAssetContent, String>, Err
     })?;
     let disposed_on = fields.disposed_on.as_deref().map(date).transpose()?;
     let (acquired_on, in_service_on) = (date(&fields.acquired_on)?, date(&fields.in_service_on)?);
-    Ok(name(&fields.name).map(|name| FixedAssetContent {
+    Ok(FixedAssetContent {
         name,
         kind,
         account_title_id,
@@ -363,7 +362,7 @@ fn content(fields: AssetFields) -> Result<Result<FixedAssetContent, String>, Err
         method,
         business_share,
         disposed_on,
-    }))
+    })
 }
 
 fn method_name(kind: MethodKind) -> &'static str {
@@ -405,11 +404,11 @@ fn asset_value(asset: &FixedAsset, names: &BTreeMap<AccountTitleId, String>) -> 
 }
 
 fn depreciation_value(row: &Depreciation) -> Value {
-    let asset = row.asset.content();
+    let asset = row.asset_at_year_end.content();
     let rate = |thousandths: i64| format!("{}.{:03}", thousandths / 1000, thousandths % 1000);
     let (rate, rate_note) = match row.rate {
-        RateColumn::Rate(thousandths) => (Some(rate(thousandths)), None),
-        RateColumn::Revised(thousandths) => (Some(rate(thousandths)), Some("改定償却")),
+        RateColumn::Rate(value) => (Some(rate(value.thousandths())), None),
+        RateColumn::Revised(value) => (Some(rate(value.thousandths())), Some("改定償却")),
         RateColumn::EqualParts => (None, Some("均等償却")),
         RateColumn::OneThird => (Some("1/3".to_owned()), None),
         RateColumn::Blank => (None, None),
@@ -435,22 +434,22 @@ fn depreciation_value(row: &Depreciation) -> Value {
         MethodColumn::Blank => None,
     };
     json!({
-        "fixedAssetId": row.asset.id().as_str(),
+        "fixedAssetId": row.asset_at_year_end.id().as_str(),
         "name": asset.name.as_str(),
         "acquiredIn": asset.acquired_on.format("%Y-%m").to_string(),
         "cost": asset.cost.value(),
-        "guaranteeAmount": row.guarantee,
-        "base": row.base,
+        "guaranteeAmount": row.guarantee_amount,
+        "base": row.depreciation_base,
         "method": asset.method.kind().spelling(),
         "methodName": method_name,
         "usefulLife": asset.method.useful_life().map(UsefulLife::years),
         "rate": rate,
-        "months": row.months,
+        "months": row.months_in_service,
         "depreciation": row.amount,
         "businessShare": asset.business_share.percent(),
-        "businessAmount": row.business,
-        "householdAmount": row.household(),
-        "closingBookValue": row.closing,
+        "businessAmount": row.business_amount,
+        "householdAmount": row.household_amount(),
+        "closingBookValue": row.closing_book_value,
         "note": notes.join("、"),
     })
 }
@@ -528,7 +527,6 @@ mod tests {
 
     use super::*;
 
-    /// A ledger where tenant `TENANT_A` has fiscal year 2026, open.
     fn with_2026() -> InMemoryLedger {
         let ledger = InMemoryLedger::default();
         let year =

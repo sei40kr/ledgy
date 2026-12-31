@@ -48,7 +48,6 @@ impl FixedAssetKind {
     }
 }
 
-/// 法定耐用年数
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct UsefulLife(u8);
 
@@ -82,13 +81,9 @@ impl UsefulLife {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DepreciationMethod {
-    /// 定額法, or 旧定額法 for an asset acquired before 2007-04-01.
     StraightLine(UsefulLife),
-    /// 定率法, or 旧定率法 for an asset acquired before 2007-04-01.
     DecliningBalance(UsefulLife),
-    /// 一括償却資産 (所得税法施行令139条).
     LumpSum,
-    /// 少額減価償却資産の特例 (租税特別措置法28条の2).
     SmallAmount,
 }
 
@@ -145,7 +140,6 @@ impl DepreciationMethod {
     }
 }
 
-/// 事業専用割合, a percent from 0 to 100.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BusinessShare(u8);
 
@@ -174,17 +168,13 @@ pub struct FixedAssetContent {
     pub kind: FixedAssetKind,
     pub account_title_id: AssetAccountTitleId,
     pub acquired_on: NaiveDate,
-    /// 事業供用日
     pub in_service_on: NaiveDate,
-    /// 取得価額
     pub cost: PositiveMonetaryAmount,
     pub method: DepreciationMethod,
     pub business_share: BusinessShare,
-    /// The day it was sold, scrapped, or turned to household use.
     pub disposed_on: Option<NaiveDate>,
 }
 
-/// An asset in the register (固定資産台帳).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FixedAsset {
     id: FixedAssetId,
@@ -386,7 +376,6 @@ fn whole_months(from: NaiveDate, until: NaiveDate) -> u32 {
         .unwrap_or(0)
 }
 
-/// By acquisition day, then name, then ID.
 pub fn register_order(a: &FixedAsset, b: &FixedAsset) -> Ordering {
     (a.content.acquired_on, &a.content.name, &a.id).cmp(&(
         b.content.acquired_on,
@@ -409,7 +398,6 @@ fn at_rate(base: i64, rate: DepreciationRate) -> i64 {
     ceil_div(i128::from(base) * i128::from(rate.thousandths()), 1000)
 }
 
-/// 償却方法
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MethodColumn {
     OldStraightLine,
@@ -419,43 +407,31 @@ pub enum MethodColumn {
     Blank,
 }
 
-/// ㋩償却率又は改定償却率
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RateColumn {
-    /// 償却率, in thousandths.
-    Rate(i64),
-    /// 改定償却率, in thousandths.
-    Revised(i64),
-    /// 均等償却
+    Rate(DepreciationRate),
+    Revised(DepreciationRate),
     EqualParts,
     OneThird,
     Blank,
 }
 
-/// One asset's row of the 減価償却費の計算 for a fiscal year.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Depreciation {
-    /// The asset as the year knows it: a disposal after the year is not on it.
-    pub asset: FixedAsset,
-    /// 償却保証額
-    pub guarantee: Option<i64>,
-    /// ㋺償却の基礎になる金額
-    pub base: i64,
+    pub asset_at_year_end: FixedAsset,
+    pub guarantee_amount: Option<i64>,
+    pub depreciation_base: i64,
     pub method: MethodColumn,
     pub rate: RateColumn,
-    /// ㋥本年中の償却期間, out of 12. `None` where the form prints —.
-    pub months: Option<i64>,
-    /// ㋭本年分の普通償却費
+    pub months_in_service: Option<i64>,
     pub amount: i64,
-    /// ㋷本年分の必要経費算入額
-    pub business: i64,
-    /// ㋦未償却残高
-    pub closing: i64,
+    pub business_amount: i64,
+    pub closing_book_value: i64,
 }
 
 impl Depreciation {
-    pub fn household(&self) -> i64 {
-        self.amount - self.business
+    pub fn household_amount(&self) -> i64 {
+        self.amount - self.business_amount
     }
 }
 
@@ -469,7 +445,6 @@ struct Year {
 
 struct BookValue {
     opening: i64,
-    /// 改定取得価額, once 定率法 has switched to the 改定償却率.
     revised_cost: Option<i64>,
 }
 
@@ -515,7 +490,7 @@ impl BookValue {
                 amount: prorated(at_rate(cost, rate), final_book_value),
                 base: cost,
                 method: MethodColumn::StraightLine,
-                rate: RateColumn::Rate(rate.thousandths()),
+                rate: RateColumn::Rate(rate),
                 guarantee: None,
             },
             // 所得税法施行令120条の2.
@@ -528,11 +503,11 @@ impl BookValue {
                 let (annual, base, rate) = match guarantee {
                     Some((guarantee, revised_rate)) if unadjusted < guarantee => {
                         let base = *self.revised_cost.get_or_insert(opening);
-                        let rate = RateColumn::Revised(revised_rate.thousandths());
+                        let rate = RateColumn::Revised(revised_rate);
                         (at_rate(base, revised_rate), base, rate)
                     }
                     _ => {
-                        let rate = RateColumn::Rate(rates.rate.thousandths());
+                        let rate = RateColumn::Rate(rates.rate);
                         (unadjusted, opening, rate)
                     }
                 };
@@ -599,12 +574,10 @@ fn old_year(
         annual: at_rate(base, rate),
         floor: value_at_limit,
         base,
-        rate: RateColumn::Rate(rate.thousandths()),
+        rate: RateColumn::Rate(rate),
     }
 }
 
-/// The row of `asset` for fiscal year `year`, or `None` when the year shows
-/// none.
 pub fn depreciation(asset: &FixedAsset, year: FiscalYearId) -> Option<Depreciation> {
     let content = &asset.content;
     let left_before = content.method != DepreciationMethod::LumpSum
@@ -619,35 +592,34 @@ pub fn depreciation(asset: &FixedAsset, year: FiscalYearId) -> Option<Depreciati
         book_value.depreciate(content, past);
     }
     let shown = book_value.depreciate(content, year.year());
-    let closing = book_value.opening;
-    if shown.amount == 0 && closing == 0 {
+    let closing_book_value = book_value.opening;
+    if shown.amount == 0 && closing_book_value == 0 {
         return None;
     }
-    let business = ceil_div(
+    let business_amount = ceil_div(
         i128::from(shown.amount) * i128::from(content.business_share.percent()),
         100,
     );
-    let mut asset = asset.clone();
-    asset.content.disposed_on = content
+    let mut asset_at_year_end = asset.clone();
+    asset_at_year_end.content.disposed_on = content
         .disposed_on
         .filter(|disposed_on| FiscalYearId::of(*disposed_on) <= year);
     Some(Depreciation {
-        months: content
+        months_in_service: content
             .method
             .useful_life()
             .map(|_| content.months_in_service(year.year())),
-        asset,
-        guarantee: shown.guarantee,
-        base: shown.base,
+        asset_at_year_end,
+        guarantee_amount: shown.guarantee,
+        depreciation_base: shown.base,
         method: shown.method,
         rate: shown.rate,
         amount: shown.amount,
-        business,
-        closing,
+        business_amount,
+        closing_book_value,
     })
 }
 
-/// The 減価償却費の計算 of fiscal year `year`, in register order.
 pub fn depreciation_rows(assets: &[FixedAsset], year: FiscalYearId) -> Vec<Depreciation> {
     let mut assets: Vec<&FixedAsset> = assets.iter().collect();
     assets.sort_by(|a, b| register_order(a, b));
@@ -658,7 +630,7 @@ pub fn depreciation_rows(assets: &[FixedAsset], year: FiscalYearId) -> Vec<Depre
 }
 
 /// 租税特別措置法28条の2.
-const SMALL_AMOUNT_CAP: i64 = 3_000_000;
+const FULL_YEAR_SMALL_AMOUNT_CAP: i64 = 3_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SmallAmountCapExceededError {
@@ -667,10 +639,7 @@ pub struct SmallAmountCapExceededError {
     pub cap: i64,
 }
 
-/// Refuses `assets`, a whole register, if the 少額減価償却資産 entering
-/// service in `year` cost more than the full-year cap. The books do not know
-/// the month a business starts or ends, which would prorate it.
-pub fn check_small_amount_cap(
+pub fn check_full_year_small_amount_cap(
     assets: &[FixedAsset],
     year: FiscalYearId,
 ) -> Result<(), SmallAmountCapExceededError> {
@@ -681,11 +650,11 @@ pub fn check_small_amount_cap(
         .filter(|asset| FiscalYearId::of(asset.in_service_on) == year)
         .map(|asset| asset.cost.value())
         .sum();
-    if total > SMALL_AMOUNT_CAP {
+    if total > FULL_YEAR_SMALL_AMOUNT_CAP {
         return Err(SmallAmountCapExceededError {
             year,
             total,
-            cap: SMALL_AMOUNT_CAP,
+            cap: FULL_YEAR_SMALL_AMOUNT_CAP,
         });
     }
     Ok(())
@@ -697,8 +666,6 @@ pub enum DepreciationEntryError {
     Invalid(TransactionContentError),
 }
 
-/// The transaction that books `rows`, the 減価償却費の計算 of `year`, or
-/// `None` when nothing depreciates.
 pub fn depreciation_entry(
     year: FiscalYearId,
     rows: &[Depreciation],
@@ -707,11 +674,11 @@ pub fn depreciation_entry(
     let (mut business, mut household) = (0_i64, 0_i64);
     for row in rows.iter().filter(|row| row.amount > 0) {
         let total = by_account_title
-            .entry(&row.asset.content.account_title_id)
+            .entry(&row.asset_at_year_end.content.account_title_id)
             .or_default();
         *total = total.saturating_add(row.amount);
-        business = business.saturating_add(row.business);
-        household = household.saturating_add(row.household());
+        business = business.saturating_add(row.business_amount);
+        household = household.saturating_add(row.household_amount());
     }
     if by_account_title.is_empty() {
         return Ok(None);
@@ -782,7 +749,6 @@ mod tests {
         id
     }
 
-    /// Wholly for business, acquired and in service on `in_service`.
     fn asset(cost: i64, method: DepreciationMethod, in_service: NaiveDate) -> FixedAssetContent {
         FixedAssetContent {
             name: Name::new("パソコン").unwrap(),
@@ -806,14 +772,12 @@ mod tests {
         super::depreciation(&registered(asset), FiscalYearId::new(year))
     }
 
-    /// The amount and closing book value of `asset` in each calendar year of
-    /// `years`, `None` for a year with no row.
-    fn schedule(
+    fn amounts_and_closing_book_values(
         asset: &FixedAssetContent,
         years: std::ops::RangeInclusive<i32>,
     ) -> Vec<Option<(i64, i64)>> {
         years
-            .map(|year| depreciation(asset, year).map(|row| (row.amount, row.closing)))
+            .map(|year| depreciation(asset, year).map(|row| (row.amount, row.closing_book_value)))
             .collect()
     }
 
@@ -842,7 +806,7 @@ mod tests {
             date(2026, 1, 5),
         );
 
-        let years = schedule(&pc, 2025..=2037);
+        let years = amounts_and_closing_book_values(&pc, 2025..=2037);
 
         let mut expected = vec![None];
         expected.extend((1..=9).map(|n| Some((100_000, 1_000_000 - 100_000 * n))));
@@ -850,14 +814,13 @@ mod tests {
         assert_eq!(years, expected);
         let row = depreciation(&pc, 2026).unwrap();
         assert_eq!(
-            (row.base, row.rate, row.months),
-            (1_000_000, RateColumn::Rate(100), Some(12))
+            (row.depreciation_base, row.rate, row.months_in_service),
+            (1_000_000, RateColumn::Rate(DepreciationRate(100)), Some(12))
         );
     }
 
     #[test]
     fn prorates_the_first_year_by_the_months_in_service_and_rounds_up() {
-        // In service on 15 June: June to December is 7 months.
         let pc = asset(
             1_000_000,
             DepreciationMethod::StraightLine(life(10)),
@@ -868,10 +831,17 @@ mod tests {
         let second = depreciation(&pc, 2027).unwrap();
 
         assert_eq!(
-            (first.months, first.amount, first.closing),
+            (
+                first.months_in_service,
+                first.amount,
+                first.closing_book_value
+            ),
             (Some(7), 58_334, 941_666)
         );
-        assert_eq!((second.months, second.amount), (Some(12), 100_000));
+        assert_eq!(
+            (second.months_in_service, second.amount),
+            (Some(12), 100_000)
+        );
     }
 
     #[test]
@@ -884,7 +854,7 @@ mod tests {
             date(2026, 1, 5),
         );
 
-        let years = schedule(&machine, 2026..=2036);
+        let years = amounts_and_closing_book_values(&machine, 2026..=2036);
         let seventh = depreciation(&machine, 2032).unwrap();
         let sixth = depreciation(&machine, 2031).unwrap();
 
@@ -897,12 +867,15 @@ mod tests {
             ]
         );
         assert_eq!(years[9], Some((65_535, 1)));
-        assert_eq!((sixth.base, sixth.rate), (327_680, RateColumn::Rate(200)));
         assert_eq!(
-            (seventh.base, seventh.rate),
-            (262_144, RateColumn::Revised(250))
+            (sixth.depreciation_base, sixth.rate),
+            (327_680, RateColumn::Rate(DepreciationRate(200)))
         );
-        assert_eq!(seventh.guarantee, Some(65_520));
+        assert_eq!(
+            (seventh.depreciation_base, seventh.rate),
+            (262_144, RateColumn::Revised(DepreciationRate(250)))
+        );
+        assert_eq!(seventh.guarantee_amount, Some(65_520));
     }
 
     #[test]
@@ -914,14 +887,17 @@ mod tests {
             date(2008, 1, 1),
         );
 
-        let last_years = schedule(&machine, 2015..=2017);
+        let last_years = amounts_and_closing_book_values(&machine, 2015..=2017);
         let first = depreciation(&machine, 2008).unwrap();
         let eighth = depreciation(&machine, 2015).unwrap();
 
-        assert_eq!((first.rate, first.amount), (RateColumn::Rate(250), 250_000));
         assert_eq!(
-            (eighth.base, eighth.rate),
-            (133_483, RateColumn::Revised(334))
+            (first.rate, first.amount),
+            (RateColumn::Rate(DepreciationRate(250)), 250_000)
+        );
+        assert_eq!(
+            (eighth.depreciation_base, eighth.rate),
+            (133_483, RateColumn::Revised(DepreciationRate(334)))
         );
         assert_eq!(
             last_years,
@@ -940,7 +916,7 @@ mod tests {
         let straight = old(DepreciationMethod::StraightLine(life(5)));
         let declining = old(DepreciationMethod::DecliningBalance(life(5)));
         let amounts = |asset| -> Vec<i64> {
-            let years = schedule(asset, 2002..=2012);
+            let years = amounts_and_closing_book_values(asset, 2002..=2012);
             years.into_iter().map(|year| year.unwrap().0).collect()
         };
 
@@ -962,20 +938,23 @@ mod tests {
             [65_606, 50_000, 50_000, 50_000, 50_000]
         );
         assert_eq!(
-            (first.method, first.base, first.rate),
+            (first.method, first.depreciation_base, first.rate),
             (
                 MethodColumn::OldStraightLine,
                 4_500_000,
-                RateColumn::Rate(200)
+                RateColumn::Rate(DepreciationRate(200))
             )
         );
-        assert_eq!((equal.base, equal.rate), (250_000, RateColumn::EqualParts));
         assert_eq!(
-            (last.method, last.closing),
+            (equal.depreciation_base, equal.rate),
+            (250_000, RateColumn::EqualParts)
+        );
+        assert_eq!(
+            (last.method, last.closing_book_value),
             (MethodColumn::OldDecliningBalance, 50_000)
         );
         assert_eq!(
-            schedule(&declining, 2013..=2014),
+            amounts_and_closing_book_values(&declining, 2013..=2014),
             [Some((49_999, 1)), Some((0, 1))]
         );
     }
@@ -988,7 +967,7 @@ mod tests {
             date(2000, 1, 1),
         );
 
-        let years = schedule(&old, 2007..=2013);
+        let years = amounts_and_closing_book_values(&old, 2007..=2013);
 
         assert_eq!(years[0], Some((0, 50_000)));
         assert_eq!(years[1], Some((10_000, 40_000)));
@@ -1008,8 +987,11 @@ mod tests {
 
         let row = depreciation(&home, 2023).unwrap();
 
-        assert_eq!((row.base, row.months), (10_000_000, Some(9)));
-        assert_eq!((row.amount, row.closing), (345_000, 6_028_000));
+        assert_eq!(
+            (row.depreciation_base, row.months_in_service),
+            (10_000_000, Some(9))
+        );
+        assert_eq!((row.amount, row.closing_book_value), (345_000, 6_028_000));
     }
 
     #[test]
@@ -1022,7 +1004,7 @@ mod tests {
             );
             idle.acquired_on = date(2010, 1, 10);
             let row = depreciation(&idle, in_service.year()).unwrap();
-            row.closing + row.amount
+            row.closing_book_value + row.amount
         };
 
         assert_eq!(value_in_service(date(2010, 7, 9)), 1_000_000);
@@ -1040,15 +1022,15 @@ mod tests {
         let server = asset(500_000, straight, date(2020, 1, 1));
 
         assert_eq!(
-            schedule(&server, 2024..=2025),
+            amounts_and_closing_book_values(&server, 2024..=2025),
             [Some((99_999, 1)), Some((0, 1))]
         );
         assert_eq!(
-            schedule(&intangible(date(2020, 1, 1)), 2024..=2025),
+            amounts_and_closing_book_values(&intangible(date(2020, 1, 1)), 2024..=2025),
             [Some((100_000, 0)), None]
         );
         assert_eq!(
-            schedule(&intangible(date(2005, 1, 1)), 2009..=2010),
+            amounts_and_closing_book_values(&intangible(date(2005, 1, 1)), 2009..=2010),
             [Some((100_000, 0)), None]
         );
     }
@@ -1061,7 +1043,7 @@ mod tests {
             date(2026, 1, 1),
         );
 
-        assert!(depreciation(&largest, 2125).unwrap().closing >= 1);
+        assert!(depreciation(&largest, 2125).unwrap().closing_book_value >= 1);
     }
 
     #[test]
@@ -1075,9 +1057,9 @@ mod tests {
 
         let row = depreciation(&car, 2026).unwrap();
 
-        assert_eq!(row.guarantee, Some(42_120));
+        assert_eq!(row.guarantee_amount, Some(42_120));
         assert_eq!(
-            (row.base, row.months, row.amount),
+            (row.depreciation_base, row.months_in_service, row.amount),
             (390_000, Some(3), 39_000)
         );
     }
@@ -1091,7 +1073,7 @@ mod tests {
         );
         pc.disposed_on = Some(date(2027, 3, 20));
 
-        let years = schedule(&pc, 2026..=2028);
+        let years = amounts_and_closing_book_values(&pc, 2026..=2028);
         let disposal = depreciation(&pc, 2027).unwrap();
         let before = depreciation(&pc, 2026).unwrap();
 
@@ -1099,12 +1081,12 @@ mod tests {
             years,
             [Some((300_000, 600_000)), Some((75_000, 525_000)), None]
         );
-        assert_eq!(disposal.months, Some(3));
+        assert_eq!(disposal.months_in_service, Some(3));
         assert_eq!(
-            disposal.asset.content().disposed_on,
+            disposal.asset_at_year_end.content().disposed_on,
             Some(date(2027, 3, 20))
         );
-        assert_eq!(before.asset.content().disposed_on, None);
+        assert_eq!(before.asset_at_year_end.content().disposed_on, None);
     }
 
     #[test]
@@ -1112,7 +1094,7 @@ mod tests {
         let mut desk = asset(100_000, DepreciationMethod::LumpSum, date(2026, 11, 1));
         desk.disposed_on = Some(date(2027, 2, 1));
 
-        let years = schedule(&desk, 2026..=2029);
+        let years = amounts_and_closing_book_values(&desk, 2026..=2029);
         let first = depreciation(&desk, 2026).unwrap();
 
         assert_eq!(
@@ -1125,23 +1107,26 @@ mod tests {
             ]
         );
         assert_eq!(
-            (first.base, first.rate, first.months),
+            (first.depreciation_base, first.rate, first.months_in_service),
             (100_000, RateColumn::OneThird, None)
         );
         let shelf = asset(180_000, DepreciationMethod::LumpSum, date(2026, 6, 1));
-        assert_eq!(schedule(&shelf, 2026..=2026), [Some((60_000, 120_000))]);
+        assert_eq!(
+            amounts_and_closing_book_values(&shelf, 2026..=2026),
+            [Some((60_000, 120_000))]
+        );
     }
 
     #[test]
     fn expenses_a_small_amount_asset_whole_in_the_year_it_enters_service() {
         let fridge = asset(250_000, DepreciationMethod::SmallAmount, date(2026, 5, 1));
 
-        let years = schedule(&fridge, 2025..=2027);
+        let years = amounts_and_closing_book_values(&fridge, 2025..=2027);
         let row = depreciation(&fridge, 2026).unwrap();
 
         assert_eq!(years, [None, Some((250_000, 0)), None]);
         assert_eq!(
-            (row.rate, row.months, row.guarantee),
+            (row.rate, row.months_in_service, row.guarantee_amount),
             (RateColumn::Blank, None, None)
         );
     }
@@ -1157,9 +1142,8 @@ mod tests {
 
         let row = depreciation(&car, 2026).unwrap();
 
-        // 58,334 × 60% = 35,000.4
         assert_eq!(
-            (row.amount, row.business, row.household()),
+            (row.amount, row.business_amount, row.household_amount()),
             (58_334, 35_001, 23_333)
         );
     }
@@ -1257,10 +1241,10 @@ mod tests {
         let mut register: Vec<_> = (0..10).map(|_| small(290_000)).collect();
         register.push(small(100_000));
 
-        let at_cap = check_small_amount_cap(&register, FiscalYearId::new(2026));
+        let at_cap = check_full_year_small_amount_cap(&register, FiscalYearId::new(2026));
         register.push(small(100_000));
-        let over = check_small_amount_cap(&register, FiscalYearId::new(2026));
-        let next_year = check_small_amount_cap(&register, FiscalYearId::new(2027));
+        let over = check_full_year_small_amount_cap(&register, FiscalYearId::new(2026));
+        let next_year = check_full_year_small_amount_cap(&register, FiscalYearId::new(2027));
 
         assert_eq!(at_cap, Ok(()));
         assert_eq!(
@@ -1274,17 +1258,16 @@ mod tests {
         assert_eq!(next_year, Ok(()));
     }
 
-    /// Each side of the entry as (debit, account title, amount).
-    fn entry_sides(entry: &TransactionContent) -> Vec<(bool, AccountTitleId, i64)> {
-        entry
-            .lines()
-            .iter()
-            .map(|line| match &line.sides {
-                LineSides::Debit(side) => (true, side.account_title_id(), side.amount().value()),
-                LineSides::Credit(side) => (false, side.account_title_id(), side.amount().value()),
-                LineSides::Both { .. } => unreachable!("an entry line has one side"),
-            })
-            .collect()
+    type Amounts = Vec<(AccountTitleId, i64)>;
+
+    fn debits_and_credits(entry: &TransactionContent) -> (Amounts, Amounts) {
+        let amounts = |side: fn(&LineSides) -> Option<&Side>| {
+            let sides = entry.lines().iter().filter_map(|line| side(&line.sides));
+            sides
+                .map(|side| (side.account_title_id(), side.amount().value()))
+                .collect()
+        };
+        (amounts(LineSides::debit), amounts(LineSides::credit))
     }
 
     #[test]
@@ -1308,13 +1291,11 @@ mod tests {
         let id = account_title_id;
         assert_eq!(entry.date(), date(2026, 12, 31));
         assert_eq!(
-            entry_sides(&entry),
-            [
-                (true, id("減価償却費"), 335_001),
-                (true, id("事業主貸"), 23_333),
-                (false, id("工具器具備品"), 300_000),
-                (false, id("車両運搬具"), 58_334),
-            ]
+            debits_and_credits(&entry),
+            (
+                vec![(id("減価償却費"), 335_001), (id("事業主貸"), 23_333)],
+                vec![(id("工具器具備品"), 300_000), (id("車両運搬具"), 58_334)]
+            )
         );
         assert!(entry.lines().iter().all(|line| {
             [line.sides.debit(), line.sides.credit()]
@@ -1345,11 +1326,11 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            entry_sides(&entry),
-            [
-                (true, account_title_id("減価償却費"), 3_000_000),
-                (false, account_title_id("工具器具備品"), 3_000_000),
-            ]
+            debits_and_credits(&entry),
+            (
+                vec![(account_title_id("減価償却費"), 3_000_000)],
+                vec![(account_title_id("工具器具備品"), 3_000_000)]
+            )
         );
     }
 

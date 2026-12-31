@@ -53,8 +53,7 @@ struct State {
     /// Each stored system transaction, `None` once deleted.
     system_transactions: BTreeMap<(TenantId, TransactionId), Option<SystemTransaction>>,
     summaries: BTreeMap<(TenantId, Month), AccountTitleTotals>,
-    /// Each fixed asset and whether it is deleted.
-    fixed_assets: BTreeMap<(TenantId, FixedAssetId), (FixedAsset, bool)>,
+    fixed_assets: BTreeMap<(TenantId, FixedAssetId), StoredFixedAsset>,
     register_versions: BTreeMap<TenantId, u64>,
     uploads: BTreeMap<(TenantId, SupportingDocumentId), LiveSupportingDocument>,
     supporting_documents: Own<SupportingDocumentId, LiveSupportingDocument>,
@@ -68,6 +67,11 @@ struct State {
 /// each with the number of live transactions that reference it and whether it
 /// is deleted.
 type Own<K, T> = BTreeMap<(TenantId, K), Item<T>>;
+
+struct StoredFixedAsset {
+    asset: FixedAsset,
+    deleted: bool,
+}
 
 struct Item<T> {
     value: T,
@@ -832,8 +836,8 @@ impl Books for InMemoryBooks {
         let assets = state
             .fixed_assets
             .iter()
-            .filter(|((tenant_id, _), (_, deleted))| *tenant_id == self.tenant_id && !deleted)
-            .map(|(_, (asset, _))| asset.clone())
+            .filter(|((tenant_id, _), stored)| *tenant_id == self.tenant_id && !stored.deleted)
+            .map(|(_, stored)| stored.asset.clone())
             .collect();
         Ok(FixedAssetRegister {
             version: version.unwrap_or_default(),
@@ -844,20 +848,22 @@ impl Books for InMemoryBooks {
     async fn write_fixed_asset(&self, write: &FixedAssetWrite) -> Result<(), UpdateError> {
         let mut state = self.state.lock().unwrap();
         let version = state.register_versions.get(&self.tenant_id).copied();
-        let years_unchanged = write.years.iter().all(|year| {
+        let years_unchanged = write.changed_years.iter().all(|year| {
             let key = (self.tenant_id.clone(), year.id());
             state.fiscal_years.get(&key) == Some(&year.clone().into())
         });
-        if version.unwrap_or_default() != write.based_on || !years_unchanged {
+        if version.unwrap_or_default() != write.based_on_version || !years_unchanged {
             return Err(UpdateError::Conflict);
         }
         state
             .register_versions
-            .insert(self.tenant_id.clone(), write.based_on + 1);
+            .insert(self.tenant_id.clone(), write.based_on_version + 1);
         let key = (self.tenant_id.clone(), write.asset.id().clone());
-        state
-            .fixed_assets
-            .insert(key, (write.asset.clone(), write.deleted));
+        let stored = StoredFixedAsset {
+            asset: write.asset.clone(),
+            deleted: write.deleted,
+        };
+        state.fixed_assets.insert(key, stored);
         Ok(())
     }
 

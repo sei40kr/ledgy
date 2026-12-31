@@ -10,8 +10,6 @@ pub enum ListFixedAssetsError {
     Storage(StorageError),
 }
 
-/// The tenant's fixed assets that are not deleted, disposed ones included, in
-/// register order.
 pub async fn list_fixed_assets<L: Ledger>(
     ledger: &L,
     principal: &Principal,

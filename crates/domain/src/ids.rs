@@ -179,7 +179,6 @@ impl TransactionId {
     }
 }
 
-/// The server issues it as a UUID v4, spelled lowercase and hyphenated.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FixedAssetId(String);
 

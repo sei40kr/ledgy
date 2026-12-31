@@ -5,10 +5,10 @@
 use crate::fixed_asset::UsefulLife;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct DepreciationRate(u16);
+pub struct DepreciationRate(pub(crate) u16);
 
 impl DepreciationRate {
-    pub(crate) fn thousandths(self) -> i64 {
+    pub fn thousandths(self) -> i64 {
         self.0.into()
     }
 }

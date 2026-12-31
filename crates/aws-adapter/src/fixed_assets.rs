@@ -1,8 +1,3 @@
-//! The register's item, at sort key `FAREG`, holds `version`: how many writes
-//! the register has had. Every write puts it on a condition, so writes never
-//! interleave and a check across the whole register, such as the 少額減価償却
-//! 資産 cap, still holds when the write lands.
-
 use application::ports::{FixedAssetRegister, FixedAssetWrite, StorageError, UpdateError};
 use aws_sdk_dynamodb::error::BuildError;
 use aws_sdk_dynamodb::types::{AttributeValue, Put, TransactWriteItem};
@@ -19,13 +14,13 @@ use crate::own::{condition_failed, conflicted, deleted, name};
 use crate::{DynamoDbBooks, storage_error};
 
 const PREFIX: &str = "FA#";
-const REGISTER: &str = "FAREG";
+const REGISTER_VERSION: &str = "FAREG";
 
 impl DynamoDbBooks {
     pub(crate) async fn register(&self) -> Result<FixedAssetRegister, StorageError> {
         // The version first: a write landing between the two reads then makes
         // the next write stale instead of going unseen.
-        let version = match self.get(REGISTER.to_owned()).await? {
+        let version = match self.get(REGISTER_VERSION.to_owned()).await? {
             Some(item) => number(&item, "version")?,
             None => 0,
         };
@@ -40,13 +35,13 @@ impl DynamoDbBooks {
 
     pub(crate) async fn write_register(&self, write: &FixedAssetWrite) -> Result<(), UpdateError> {
         let actions = || -> Result<Vec<TransactWriteItem>, BuildError> {
-            let mut register = self.key(REGISTER.to_owned());
-            let next = AttributeValue::N((write.based_on + 1).to_string());
+            let mut register = self.key(REGISTER_VERSION.to_owned());
+            let next = AttributeValue::N((write.based_on_version + 1).to_string());
             register.insert("version".to_owned(), next);
             let register = Put::builder()
                 .table_name(&self.table_name)
                 .set_item(Some(register));
-            let register = match write.based_on {
+            let register = match write.based_on_version {
                 0 => register.condition_expression("attribute_not_exists(sk)"),
                 base => register
                     .condition_expression("version = :base")
@@ -62,7 +57,7 @@ impl DynamoDbBooks {
                 TransactWriteItem::builder().put(register.build()?).build(),
                 TransactWriteItem::builder().put(asset).build(),
             ];
-            for year in &write.years {
+            for year in &write.changed_years {
                 actions.push(self.year_unchanged(year)?);
             }
             Ok(actions)
@@ -191,9 +186,7 @@ mod tests {
         FixedAsset::new(FixedAssetId::new(ID).unwrap(), content).unwrap()
     }
 
-    /// The item of [`machine`], disposed of on 2027-06-30 and deleted as
-    /// given.
-    fn machine_item(deleted: bool) -> Item {
+    fn disposed_machine_item(deleted: bool) -> Item {
         let mut item = key(&format!("FA#{ID}"));
         let n = |value: &str| AttributeValue::N(value.to_owned());
         item.extend([
@@ -228,16 +221,16 @@ mod tests {
         ])
         .await;
         let first = FixedAssetWrite {
-            based_on: 0,
+            based_on_version: 0,
             asset: machine(None),
             deleted: false,
-            years: Vec::new(),
+            changed_years: Vec::new(),
         };
         let second = FixedAssetWrite {
-            based_on: 4,
+            based_on_version: 4,
             asset: disposed(),
             deleted: true,
-            years: vec![year(2027, ConsumptionTaxMethod::General)],
+            changed_years: vec![year(2027, ConsumptionTaxMethod::General)],
         };
 
         assert_eq!(books.write_fixed_asset(&first).await, Ok(()));
@@ -253,7 +246,7 @@ mod tests {
             panic!("{:?}", sent[0]);
         };
         let (register, asset) = (register.put().unwrap(), asset.put().unwrap());
-        let mut item = machine_item(false);
+        let mut item = disposed_machine_item(false);
         item.remove("disposed_on");
         assert_eq!(asset.item(), &item);
         assert_eq!(asset.condition_expression(), None);
@@ -277,18 +270,18 @@ mod tests {
             register.expression_attribute_values().unwrap()[":base"],
             AttributeValue::N("4".to_owned())
         );
-        assert_eq!(asset.put().unwrap().item(), &machine_item(true));
+        assert_eq!(asset.put().unwrap().item(), &disposed_machine_item(true));
         assert_eq!(check.condition_check().unwrap().key(), &key("FY#2027"));
     }
 
     #[tokio::test]
     async fn reads_the_register_version_and_then_every_asset_that_is_not_deleted() {
-        let mut other = machine_item(true);
+        let mut other = disposed_machine_item(true);
         other.insert(
             "sk".to_owned(),
             s("FA#00000000-0000-4000-8000-00000000fa02"),
         );
-        let items = vec![machine_item(false), other];
+        let items = vec![disposed_machine_item(false), other];
         let get = |version: Option<&'static str>| {
             mock!(aws_sdk_dynamodb::Client::get_item)
                 .match_requests(|req| req.key() == Some(&key("FAREG")))
@@ -335,21 +328,21 @@ mod tests {
 
     #[test]
     fn refuses_an_item_this_adapter_could_not_have_written() {
-        let mut without_life = machine_item(false);
+        let mut without_life = disposed_machine_item(false);
         without_life.remove("useful_life");
-        let mut life_unused = machine_item(false);
+        let mut life_unused = disposed_machine_item(false);
         life_unused.insert("method".to_owned(), s("lumpSum"));
-        let mut cash = machine_item(false);
+        let mut cash = disposed_machine_item(false);
         cash.insert("account_title_id".to_owned(), s("expense_depreciation"));
 
-        let mut without_kind = machine_item(false);
+        let mut without_kind = disposed_machine_item(false);
         without_kind.remove("kind");
-        let mut backwards = machine_item(false);
+        let mut backwards = disposed_machine_item(false);
         backwards.insert("in_service_on".to_owned(), s("2026-02-01"));
 
         for item in [without_life, life_unused, cash, without_kind, backwards] {
             assert!(asset(&item).is_err(), "{item:?}");
         }
-        assert_eq!(asset(&machine_item(false)), Ok(disposed()));
+        assert_eq!(asset(&disposed_machine_item(false)), Ok(disposed()));
     }
 }

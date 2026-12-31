@@ -2,7 +2,7 @@ use domain::account_title::{AccountTitle, AssetLine};
 use domain::fiscal_year::{FiscalYearClosedError, OpenFiscalYear};
 use domain::fixed_asset::{
     DepreciationMethod, FixedAsset, FixedAssetContent, FixedAssetError,
-    SmallAmountCapExceededError, check_small_amount_cap, depreciation,
+    SmallAmountCapExceededError, check_full_year_small_amount_cap, depreciation,
 };
 use domain::ids::{AccountTitleId, FiscalYearId, FixedAssetId, TenantId};
 use domain::standard_account_titles::standard_account_titles;
@@ -13,21 +13,16 @@ use crate::ports::{
 };
 use crate::principal::{NotAMemberError, Principal};
 
-/// The register has no asset with this ID, or it is deleted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FixedAssetNotFoundError {
     pub id: FixedAssetId,
 }
 
-/// The account title is not an asset reported on the 減価償却費の計算 line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountTitleNotDepreciatedError {
     pub id: AccountTitleId,
 }
 
-/// Why a write to the register was refused. Registering never refuses with
-/// `NotFound`, and deleting with none of `Invalid` to
-/// `SmallAmountCapExceeded`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteFixedAssetError {
     NotAMember(NotAMemberError),
@@ -36,7 +31,6 @@ pub enum WriteFixedAssetError {
     AccountTitleNotFound(AccountTitleNotFoundError),
     AccountTitleNotDepreciated(AccountTitleNotDepreciatedError),
     SmallAmountCapExceeded(SmallAmountCapExceededError),
-    /// The write would change the depreciation of this closed year.
     FiscalYearClosed(FiscalYearClosedError),
     Conflict(ConflictError),
     Storage(StorageError),
@@ -57,8 +51,9 @@ pub async fn register_fixed_asset<L: Ledger>(
         return Err(E::Conflict(ConflictError));
     }
     let asset = FixedAsset::new(id, content).map_err(E::Invalid)?;
-    check(&books, &register, &asset).await?;
-    let years = changed_years(&books, None, Some(&asset)).await?;
+    check_account_title_depreciates(&books, &asset).await?;
+    check_small_amount_cap_with(&register, &asset)?;
+    let years = open_changed_years(&books, None, Some(&asset)).await?;
     write(&books, &register, asset, false, years).await
 }
 
@@ -82,29 +77,30 @@ pub(crate) fn find<'a>(
         .ok_or_else(|| E::NotFound(FixedAssetNotFoundError { id: id.clone() }))
 }
 
-/// Refuses `asset` if its account title is not one to depreciate, or if the
-/// register with `asset` in it exceeds the 少額減価償却資産 cap.
-pub(crate) async fn check<B: Books>(
+pub(crate) async fn check_account_title_depreciates<B: Books>(
     books: &B,
-    register: &FixedAssetRegister,
     asset: &FixedAsset,
 ) -> Result<(), E> {
-    let content = asset.content();
-    let id = AccountTitleId::Asset(content.account_title_id.clone());
+    let id = AccountTitleId::Asset(asset.content().account_title_id.clone());
     let own = books.account_titles().await.map_err(E::Storage)?;
     match standard_account_titles()
         .into_iter()
         .chain(own)
         .find(|account_title| account_title.id() == id)
     {
-        Some(AccountTitle::Asset(title)) if title.line() == AssetLine::Depreciation => {}
-        Some(_) => {
-            return Err(E::AccountTitleNotDepreciated(
-                AccountTitleNotDepreciatedError { id },
-            ));
-        }
-        None => return Err(E::AccountTitleNotFound(AccountTitleNotFoundError { id })),
+        Some(AccountTitle::Asset(title)) if title.line() == AssetLine::Depreciation => Ok(()),
+        Some(_) => Err(E::AccountTitleNotDepreciated(
+            AccountTitleNotDepreciatedError { id },
+        )),
+        None => Err(E::AccountTitleNotFound(AccountTitleNotFoundError { id })),
     }
+}
+
+pub(crate) fn check_small_amount_cap_with(
+    register: &FixedAssetRegister,
+    asset: &FixedAsset,
+) -> Result<(), E> {
+    let content = asset.content();
     if content.method != DepreciationMethod::SmallAmount {
         return Ok(());
     }
@@ -113,13 +109,11 @@ pub(crate) async fn check<B: Books>(
         .iter()
         .filter(|other| other.id() != asset.id());
     let assets: Vec<FixedAsset> = others.chain([asset]).cloned().collect();
-    check_small_amount_cap(&assets, FiscalYearId::of(content.in_service_on))
+    check_full_year_small_amount_cap(&assets, FiscalYearId::of(content.in_service_on))
         .map_err(E::SmallAmountCapExceeded)
 }
 
-/// The fiscal years whose depreciation differs between `before` and `after`.
-/// Refuses a closed one, so what it booked always matches the register.
-pub(crate) async fn changed_years<B: Books>(
+pub(crate) async fn open_changed_years<B: Books>(
     books: &B,
     before: Option<&FixedAsset>,
     after: Option<&FixedAsset>,
@@ -140,13 +134,13 @@ pub(crate) async fn write<B: Books>(
     register: &FixedAssetRegister,
     asset: FixedAsset,
     deleted: bool,
-    years: Vec<OpenFiscalYear>,
+    changed_years: Vec<OpenFiscalYear>,
 ) -> Result<FixedAsset, E> {
     let write = FixedAssetWrite {
-        based_on: register.version,
+        based_on_version: register.version,
         asset,
         deleted,
-        years,
+        changed_years,
     };
     match books.write_fixed_asset(&write).await {
         Ok(()) => Ok(write.asset),
@@ -181,8 +175,6 @@ pub(crate) mod tests {
         id
     }
 
-    /// A 600,000 yen machine for business only, depreciated by 定額法 over 4
-    /// years from `in_service`.
     pub(crate) fn machine(in_service: NaiveDate) -> FixedAssetContent {
         FixedAssetContent {
             name: Name::new("旋盤").unwrap(),
