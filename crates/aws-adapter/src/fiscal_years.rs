@@ -110,6 +110,8 @@ fn closing_record(item: &Item, record: &Item) -> Result<ClosingRecord, StorageEr
 
 #[cfg(test)]
 mod tests {
+    use domain::ids::CreatableFiscalYearId;
+
     use super::*;
     use crate::tests::TENANT_A;
 
@@ -164,6 +166,17 @@ mod tests {
         let reopened = closed.clone().reopen(user("u-1"), at(2, 0));
 
         for year in [open.into(), closed.into(), FiscalYear::from(reopened)] {
+            assert_eq!(parse(&item(&tenant_id, &year)), Ok(year));
+        }
+    }
+
+    #[test]
+    fn reads_back_a_stored_year_that_could_not_be_created_today() {
+        let tenant_id = TenantId::new(TENANT_A).unwrap();
+        for year in [1949, 2_000_000_000] {
+            assert!(CreatableFiscalYearId::new(year).is_err());
+            let year = OpenFiscalYear::new(FiscalYearId::new(year), ConsumptionTaxMethod::Exempt);
+            let year = FiscalYear::from(year);
             assert_eq!(parse(&item(&tenant_id, &year)), Ok(year));
         }
     }

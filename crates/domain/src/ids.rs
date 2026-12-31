@@ -208,6 +208,33 @@ impl FiscalYearId {
     }
 }
 
+/// A fiscal year the books may gain. A stored year may lie outside the range,
+/// so [`FiscalYearId`] itself takes any year.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CreatableFiscalYearId(FiscalYearId);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FiscalYearOutOfRangeError {
+    pub year: i32,
+}
+
+impl CreatableFiscalYearId {
+    /// 青色申告 began with the 1950 tax reform.
+    pub const MIN: i32 = 1950;
+    pub const MAX: i32 = 2100;
+
+    pub fn new(year: i32) -> Result<Self, FiscalYearOutOfRangeError> {
+        if !(Self::MIN..=Self::MAX).contains(&year) {
+            return Err(FiscalYearOutOfRangeError { year });
+        }
+        Ok(Self(FiscalYearId::new(year)))
+    }
+
+    pub fn id(self) -> FiscalYearId {
+        self.0
+    }
+}
+
 /// A revision's place in its transaction's history, counting from 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RevisionNumber(NonZeroU64);
@@ -357,6 +384,22 @@ mod tests {
         let new_years_day = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
         assert_eq!(FiscalYearId::of(new_years_eve), FiscalYearId::new(2025));
         assert_eq!(FiscalYearId::of(new_years_day).year(), 2026);
+    }
+
+    #[test]
+    fn lets_only_the_years_1950_to_2100_be_created() {
+        for year in [1950, 2100] {
+            assert_eq!(
+                CreatableFiscalYearId::new(year).map(CreatableFiscalYearId::id),
+                Ok(FiscalYearId::new(year))
+            );
+        }
+        for year in [i32::MIN, 1949, 2101, i32::MAX] {
+            assert_eq!(
+                CreatableFiscalYearId::new(year),
+                Err(FiscalYearOutOfRangeError { year })
+            );
+        }
     }
 
     #[test]

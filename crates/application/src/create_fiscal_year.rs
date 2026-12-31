@@ -1,5 +1,5 @@
 use domain::fiscal_year::{ConsumptionTaxMethod, OpenFiscalYear};
-use domain::ids::{FiscalYearId, TenantId};
+use domain::ids::{CreatableFiscalYearId, FiscalYearId, TenantId};
 
 use crate::ports::{Books, CreateError, Ledger, StorageError};
 use crate::principal::{NotAMemberError, Principal};
@@ -24,7 +24,7 @@ pub async fn create_fiscal_year<L: Ledger>(
     ledger: &L,
     principal: &Principal,
     tenant_id: &TenantId,
-    year: FiscalYearId,
+    year: CreatableFiscalYearId,
     consumption_tax_method: ConsumptionTaxMethod,
 ) -> Result<OpenFiscalYear, CreateFiscalYearError> {
     let access = principal
@@ -34,13 +34,13 @@ pub async fn create_fiscal_year<L: Ledger>(
         .open(&access)
         .await
         .map_err(CreateFiscalYearError::Storage)?;
-    let fiscal_year = OpenFiscalYear::new(year, consumption_tax_method);
+    let fiscal_year = OpenFiscalYear::new(year.id(), consumption_tax_method);
     books
         .create_fiscal_year(&fiscal_year)
         .await
         .map_err(|error| match error {
             CreateError::Exists => {
-                CreateFiscalYearError::Exists(FiscalYearExistsError { id: year })
+                CreateFiscalYearError::Exists(FiscalYearExistsError { id: year.id() })
             }
             CreateError::Storage(error) => CreateFiscalYearError::Storage(error),
         })?;
@@ -69,7 +69,7 @@ mod tests {
             ledger,
             principal,
             &tenant(tenant_id),
-            FiscalYearId::new(year),
+            CreatableFiscalYearId::new(year).unwrap(),
             method,
         )
         .await
@@ -82,7 +82,7 @@ mod tests {
             ledger,
             principal,
             tenant_id,
-            FiscalYearId::new(2026),
+            CreatableFiscalYearId::new(2026).unwrap(),
             ConsumptionTaxMethod::Exempt,
         )
     }
