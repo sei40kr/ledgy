@@ -42,8 +42,10 @@ struct State {
     transactions: BTreeMap<(TenantId, TransactionId), Vec<Revision>>,
     /// Whether each stored transaction is deleted.
     deleted: BTreeMap<(TenantId, TransactionId), bool>,
-    /// The ID of the system transaction of each source that ever had one.
-    system_transaction_ids: BTreeMap<(TenantId, SystemTransactionSource), TransactionId>,
+    /// The ID of the system transaction of each source that ever had one in a
+    /// fiscal year.
+    system_transaction_ids:
+        BTreeMap<(TenantId, FiscalYearId, SystemTransactionSource), TransactionId>,
     /// Each stored system transaction, `None` once deleted.
     system_transactions: BTreeMap<(TenantId, TransactionId), Option<SystemTransaction>>,
     summaries: BTreeMap<(TenantId, Month), AccountTitleTotals>,
@@ -266,9 +268,10 @@ impl State {
     fn system_transaction(
         &self,
         tenant_id: &TenantId,
+        year: FiscalYearId,
         source: &SystemTransactionSource,
     ) -> Option<SystemTransaction> {
-        let source = (tenant_id.clone(), source.clone());
+        let source = (tenant_id.clone(), year, source.clone());
         let id = self.system_transaction_ids.get(&source)?;
         self.system_transactions[&(tenant_id.clone(), id.clone())].clone()
     }
@@ -329,8 +332,8 @@ impl State {
         change: &SystemTransactionChange,
     ) -> Option<WriteError> {
         match change {
-            SystemTransactionChange::Create { source, .. } => self
-                .system_transaction(tenant_id, source)
+            SystemTransactionChange::Create { source, content } => self
+                .system_transaction(tenant_id, FiscalYearId::of(content.date()), source)
                 .map(|_| WriteError::Exists),
             SystemTransactionChange::Replace { read, .. }
             | SystemTransactionChange::Delete { read } => {
@@ -709,10 +712,11 @@ impl Books for InMemoryBooks {
 
     async fn system_transaction(
         &self,
+        year: FiscalYearId,
         source: &SystemTransactionSource,
     ) -> Result<Option<SystemTransaction>, StorageError> {
         let state = self.state.lock().unwrap();
-        Ok(state.system_transaction(&self.tenant_id, source))
+        Ok(state.system_transaction(&self.tenant_id, year, source))
     }
 
     async fn revisions(&self, id: &TransactionId) -> Result<Vec<Revision>, StorageError> {
@@ -805,9 +809,10 @@ impl Books for InMemoryBooks {
             }
             TransactionChange::System(change) => {
                 let id = match change {
-                    SystemTransactionChange::Create { source, .. } => {
+                    SystemTransactionChange::Create { source, content } => {
                         let n = state.system_transaction_ids.len();
-                        let source = (tenant_id.clone(), source.clone());
+                        let year = FiscalYearId::of(content.date());
+                        let source = (tenant_id.clone(), year, source.clone());
                         let new = || {
                             TransactionId::new(format!("ffffffff-0000-4000-8000-{n:012x}")).unwrap()
                         };

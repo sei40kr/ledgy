@@ -272,9 +272,10 @@ impl Books for DynamoDbBooks {
 
     async fn system_transaction(
         &self,
+        year: FiscalYearId,
         source: &SystemTransactionSource,
     ) -> Result<Option<SystemTransaction>, StorageError> {
-        self.system_transaction_of(source).await
+        self.system_transaction_of(year, source).await
     }
 
     async fn revisions(&self, id: &TransactionId) -> Result<Vec<Revision>, StorageError> {

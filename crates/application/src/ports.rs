@@ -181,9 +181,11 @@ pub trait Books: Send + Sync {
         id: &TransactionId,
     ) -> impl Future<Output = Result<Option<Transaction>, StorageError>> + Send;
 
-    /// The system transaction made from `source`, if any that is not deleted.
+    /// The system transaction made from `source` in `year`, if any that is not
+    /// deleted.
     fn system_transaction(
         &self,
+        year: FiscalYearId,
         source: &SystemTransactionSource,
     ) -> impl Future<Output = Result<Option<SystemTransaction>, StorageError>> + Send;
 
@@ -382,8 +384,8 @@ pub enum TransactionChange {
 /// read before the write, which is refused if that changed since.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SystemTransactionChange {
-    /// Creates the transaction of a source that has none. The storage gives it
-    /// its ID.
+    /// Creates the transaction of a source that has none in the fiscal year of
+    /// the content. The storage gives it its ID.
     Create {
         source: SystemTransactionSource,
         content: TransactionContent,
@@ -392,7 +394,7 @@ pub enum SystemTransactionChange {
         read: SystemTransaction,
         content: TransactionContent,
     },
-    /// A soft delete, after which the source has no transaction.
+    /// A soft delete, after which the source has none in that fiscal year.
     Delete { read: SystemTransaction },
 }
 

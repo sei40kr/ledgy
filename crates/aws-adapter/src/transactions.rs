@@ -28,7 +28,7 @@
 //! A system transaction's item, at the same sort key, holds the attributes of
 //! its content (`date` to `supporting_document_ids`), those a transaction's item
 //! adds, and `system` (boolean, true), which no user's transaction has. It has
-//! no revision items. Its ID is derived from its source, which is how it is
+//! no revision items. Its ID is derived from its fiscal year and source, which is how it is
 //! found again ([`system_transaction_id`]).
 //!
 //! A month's summary, at sort key `MS#<YYYY-MM>`, holds one number attribute
@@ -75,7 +75,8 @@ use aws_sdk_dynamodb::types::{AttributeValue, ConditionCheck, Put, TransactWrite
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use domain::account_title::TaxCategory;
 use domain::ids::{
-    EmptyIdError, PartnerId, RevisionNumber, SupportingDocumentId, TagId, TransactionId, UserId,
+    EmptyIdError, FiscalYearId, PartnerId, RevisionNumber, SupportingDocumentId, TagId,
+    TransactionId, UserId,
 };
 use domain::money::{MonetaryAmount, PositiveMonetaryAmount};
 use domain::monthly_summary::{AccountTitleTotals, Month, MonthlySummary, SideTotals};
@@ -99,14 +100,13 @@ const PREFIX: &str = "TX#";
 /// The namespace of the IDs of system transactions.
 const SYSTEM_TRANSACTIONS: Uuid = Uuid::from_u128(0x5d1b_3c0e_7f42_4a6b_9e58_c2a7_146f_d093);
 
-/// The ID of the system transaction made from `source`. A stored one is found
-/// by it, so what a source derives never changes.
-fn system_transaction_id(source: &SystemTransactionSource) -> TransactionId {
-    let name = match source {
-        SystemTransactionSource::HouseholdApportionment { year } => {
-            format!("householdApportionment/{}", year.year())
-        }
+/// The ID of the system transaction made from `source` in `year`. A stored one
+/// is found by it, so what these derive never changes.
+fn system_transaction_id(year: FiscalYearId, source: &SystemTransactionSource) -> TransactionId {
+    let source = match source {
+        SystemTransactionSource::HouseholdApportionment => "householdApportionment",
     };
+    let name = format!("{}/{source}", year.year());
     TransactionId::new(Uuid::new_v5(&SYSTEM_TRANSACTIONS, name.as_bytes()).to_string())
         .expect("the uuid crate spells a UUID lowercase and hyphenated")
 }
@@ -327,7 +327,8 @@ impl DynamoDbBooks {
     fn system_put(&self, change: &SystemTransactionChange) -> Result<Action, BuildError> {
         let item = match change {
             SystemTransactionChange::Create { source, content } => {
-                self.system_transaction_item(&system_transaction_id(source), content, true)
+                let year = FiscalYearId::of(content.date());
+                self.system_transaction_item(&system_transaction_id(year, source), content, true)
             }
             SystemTransactionChange::Replace { read, content } => {
                 self.system_transaction_item(&read.id, content, true)
@@ -489,9 +490,10 @@ impl DynamoDbBooks {
 
     pub(crate) async fn system_transaction_of(
         &self,
+        year: FiscalYearId,
         source: &SystemTransactionSource,
     ) -> Result<Option<SystemTransaction>, StorageError> {
-        let Some(item) = self.get(sk(&system_transaction_id(source))).await? else {
+        let Some(item) = self.get(sk(&system_transaction_id(year, source))).await? else {
             return Ok(None);
         };
         match transaction(&item)? {
@@ -787,7 +789,7 @@ mod tests {
     use aws_sdk_dynamodb::operation::query::QueryOutput;
     use aws_smithy_mocks::mock;
     use domain::fiscal_year::{ConsumptionTaxMethod, OpenFiscalYear};
-    use domain::ids::{AccountTitleId, FiscalYearId};
+    use domain::ids::AccountTitleId;
     use domain::monthly_summary::summary_deltas;
     use domain::transaction::reference_changes;
 
@@ -1292,11 +1294,7 @@ mod tests {
         );
     }
 
-    fn apportionment(year: i32) -> SystemTransactionSource {
-        SystemTransactionSource::HouseholdApportionment {
-            year: FiscalYearId::new(year),
-        }
-    }
+    const SOURCE: SystemTransactionSource = SystemTransactionSource::HouseholdApportionment;
 
     fn system(date: NaiveDate) -> SystemTransaction {
         SystemTransaction {
@@ -1333,10 +1331,8 @@ mod tests {
 
     #[tokio::test]
     async fn creates_a_system_transaction_without_a_revision_and_finds_it_by_its_source() {
-        let source = apportionment(2026);
-
         let put = sent_put(SystemTransactionChange::Create {
-            source: source.clone(),
+            source: SOURCE,
             content: content(date(1, 15)),
         })
         .await;
@@ -1352,16 +1348,17 @@ mod tests {
                     .set_item(Some(item.clone()))
                     .build()
             });
-        let found = books(&[&found]).await.system_transaction(&source).await;
+        let found = books(&[&found])
+            .await
+            .system_transaction(FiscalYearId::new(2026), &SOURCE)
+            .await;
         assert_eq!(found.unwrap().unwrap().content, content(date(1, 15)));
     }
 
     #[test]
-    fn gives_each_source_an_id_of_its_own() {
-        assert_ne!(
-            system_transaction_id(&apportionment(2025)),
-            system_transaction_id(&apportionment(2026))
-        );
+    fn gives_a_source_another_id_in_another_fiscal_year() {
+        let id = |year| system_transaction_id(FiscalYearId::new(year), &SOURCE);
+        assert_ne!(id(2025), id(2026));
     }
 
     #[tokio::test]
@@ -1370,7 +1367,7 @@ mod tests {
 
         assert!(
             books
-                .system_transaction(&apportionment(2026))
+                .system_transaction(FiscalYearId::new(2026), &SOURCE)
                 .await
                 .is_err()
         );

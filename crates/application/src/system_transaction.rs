@@ -1,3 +1,4 @@
+use domain::ids::FiscalYearId;
 use domain::monthly_summary::summary_deltas;
 use domain::transaction::{SystemTransactionSource, TransactionContent, reference_changes};
 
@@ -12,8 +13,9 @@ pub(crate) async fn save_system_transaction<B: Books>(
     source: SystemTransactionSource,
     content: TransactionContent,
 ) -> Result<(), E> {
+    let year = FiscalYearId::of(content.date());
     let read = books
-        .system_transaction(&source)
+        .system_transaction(year, &source)
         .await
         .map_err(E::Storage)?;
     let change = match read {
@@ -26,9 +28,14 @@ pub(crate) async fn save_system_transaction<B: Books>(
 
 pub(crate) async fn delete_system_transaction<B: Books>(
     books: &B,
+    year: FiscalYearId,
     source: &SystemTransactionSource,
 ) -> Result<(), E> {
-    match books.system_transaction(source).await.map_err(E::Storage)? {
+    match books
+        .system_transaction(year, source)
+        .await
+        .map_err(E::Storage)?
+    {
         Some(read) => write(books, SystemTransactionChange::Delete { read }).await,
         None => Ok(()),
     }
@@ -52,7 +59,7 @@ async fn write<B: Books>(books: &B, change: SystemTransactionChange) -> Result<(
 #[cfg(test)]
 mod tests {
     use domain::fiscal_year::{ConsumptionTaxMethod, OpenFiscalYear};
-    use domain::ids::{FiscalYearId, RevisionNumber, UserId};
+    use domain::ids::{RevisionNumber, UserId};
     use domain::monthly_summary::Month;
     use domain::transaction::{LiveTransaction, SystemTransaction, Transaction};
 
@@ -76,10 +83,10 @@ mod tests {
         ledger.open(&access).await.unwrap()
     }
 
-    fn source() -> SystemTransactionSource {
-        SystemTransactionSource::HouseholdApportionment {
-            year: FiscalYearId::new(2026),
-        }
+    const SOURCE: SystemTransactionSource = SystemTransactionSource::HouseholdApportionment;
+
+    fn year() -> FiscalYearId {
+        FiscalYearId::new(2026)
     }
 
     async fn supplies_content(
@@ -93,8 +100,12 @@ mod tests {
 
     async fn save(books: &InMemoryBooks, month: u32, amount: i64) -> Result<SystemTransaction, E> {
         let content = supplies_content(books, month, amount).await;
-        save_system_transaction(books, source(), content).await?;
-        Ok(books.system_transaction(&source()).await.unwrap().unwrap())
+        save_system_transaction(books, SOURCE, content).await?;
+        Ok(books
+            .system_transaction(year(), &SOURCE)
+            .await
+            .unwrap()
+            .unwrap())
     }
 
     fn debited(ledger: &InMemoryLedger, month: u32) -> i64 {
@@ -158,11 +169,33 @@ mod tests {
         save(&books, 2, 1_200).await.unwrap();
         assert_eq!(totals(), (0, 1_200));
         for _ in 0..2 {
-            delete_system_transaction(&books, &source()).await.unwrap();
+            delete_system_transaction(&books, year(), &SOURCE)
+                .await
+                .unwrap();
             assert_eq!(totals(), (0, 0));
         }
         save(&books, 1, 500).await.unwrap();
         assert_eq!(totals(), (500, 0));
+    }
+
+    #[tokio::test]
+    async fn keeps_one_transaction_of_a_source_in_each_fiscal_year() {
+        let ledger = ledger();
+        let last_year = FiscalYearId::new(2025);
+        let open = OpenFiscalYear::new(last_year, ConsumptionTaxMethod::Exempt);
+        ledger.put_fiscal_year(&tenant(TENANT_A), open.into());
+        let books = books(&ledger).await;
+        let own = books.own_items().await.unwrap();
+        let in_2025 = content(supplies(day(2025, 12, 31), 700), &own).unwrap();
+
+        let in_2026 = save(&books, 1, 1_000).await.unwrap();
+        save_system_transaction(&books, SOURCE, in_2025.clone())
+            .await
+            .unwrap();
+
+        let found = |year| books.system_transaction(year, &SOURCE);
+        assert_eq!(found(year()).await, Ok(Some(in_2026)));
+        assert_eq!(found(last_year).await.unwrap().unwrap().content, in_2025);
     }
 
     #[tokio::test]
@@ -212,7 +245,9 @@ mod tests {
         let taken = Err(E::IdTaken(TransactionIdTakenError { id: id.clone() }));
 
         let while_live = record_as(&ledger, id.clone(), supplies(day(2026, 1, 15), 1_000)).await;
-        delete_system_transaction(&books, &source()).await.unwrap();
+        delete_system_transaction(&books, year(), &SOURCE)
+            .await
+            .unwrap();
         let once_deleted = record_as(&ledger, id, supplies(day(2026, 1, 15), 1_000)).await;
 
         assert_eq!(while_live, taken);
@@ -228,7 +263,7 @@ mod tests {
 
         let content = supplies_content(&books, 1, 1_500).await;
         let created = SystemTransactionChange::Create {
-            source: source(),
+            source: SOURCE,
             content: content.clone(),
         };
         let replaced = SystemTransactionChange::Replace {
@@ -255,7 +290,7 @@ mod tests {
         ledger.put_fiscal_year(&tenant(TENANT_A), closed.into());
 
         let saved = save(&books, 1, 1_200).await;
-        let deleted = delete_system_transaction(&books, &source()).await;
+        let deleted = delete_system_transaction(&books, year(), &SOURCE).await;
 
         assert!(matches!(saved, Err(E::FiscalYearClosed(_))), "{saved:?}");
         assert!(

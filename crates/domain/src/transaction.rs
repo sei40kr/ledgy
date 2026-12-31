@@ -4,7 +4,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 
 use crate::account_title::{PurchaseTaxCategory, SalesTaxCategory, TaxCategory};
 use crate::ids::{
-    AccountTitleId, AssetAccountTitleId, EquityAccountTitleId, ExpenseAccountTitleId, FiscalYearId,
+    AccountTitleId, AssetAccountTitleId, EquityAccountTitleId, ExpenseAccountTitleId,
     LiabilityAccountTitleId, PartnerId, RevenueAccountTitleId, RevisionNumber,
     SupportingDocumentId, TagId, TransactionId, UserId,
 };
@@ -446,10 +446,10 @@ impl LiveUserTransaction {
 }
 
 /// What a system transaction is made from. Ledgy keeps at most one system
-/// transaction for each source.
+/// transaction for each source in a fiscal year.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SystemTransactionSource {
-    HouseholdApportionment { year: FiscalYearId },
+    HouseholdApportionment,
 }
 
 /// A transaction Ledgy made on its own, which no user updates or deletes. It
