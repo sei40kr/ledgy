@@ -1,6 +1,8 @@
 pub mod add_account_title;
+pub mod book_depreciation;
 pub mod change_account_title;
 pub mod change_fiscal_year;
+pub mod change_fixed_asset;
 pub mod change_partner;
 pub mod change_tag;
 pub mod change_transaction;
@@ -19,6 +21,7 @@ pub mod get_tag_names;
 pub mod get_transaction;
 pub mod list_account_titles;
 pub mod list_fiscal_years;
+pub mod list_fixed_assets;
 pub mod list_partners;
 pub mod list_supporting_documents;
 pub mod list_tags;
@@ -27,7 +30,7 @@ pub mod list_transactions;
 pub mod ports;
 pub mod principal;
 pub mod record_transaction;
-#[cfg(test)]
+pub mod register_fixed_asset;
 mod system_transaction;
 pub mod trial_balance;
 pub mod upload_supporting_document;

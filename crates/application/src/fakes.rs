@@ -9,8 +9,10 @@ use std::sync::{Arc, Mutex};
 use chrono::{DateTime, Utc};
 use domain::account_title::AccountTitle;
 use domain::fiscal_year::{FiscalYear, OpenFiscalYear};
+use domain::fixed_asset::FixedAsset;
 use domain::ids::{
-    AccountTitleId, FiscalYearId, PartnerId, SupportingDocumentId, TagId, TenantId, TransactionId,
+    AccountTitleId, FiscalYearId, FixedAssetId, PartnerId, SupportingDocumentId, TagId, TenantId,
+    TransactionId,
 };
 use domain::monthly_summary::{
     AccountTitleTotals, Month, MonthlySummary, SideTotals, summary_deltas,
@@ -25,9 +27,9 @@ use domain::transaction::{
 };
 
 use crate::ports::{
-    AddError, Books, CreateError, Ledger, OwnItem, OwnItems, Position, RenameError, SignedRequest,
-    StorageError, Stored, StoredFile, TenantDirectory, TransactionPage, TransactionQuery,
-    TransactionWrite, UpdateError, WriteError,
+    AddError, Books, CreateError, FixedAssetRegister, FixedAssetWrite, Ledger, OwnItem, OwnItems,
+    Position, RenameError, SignedRequest, StorageError, Stored, StoredFile, TenantDirectory,
+    TransactionPage, TransactionQuery, TransactionWrite, UpdateError, WriteError,
 };
 use crate::principal::TenantAccess;
 
@@ -51,6 +53,9 @@ struct State {
     /// Each stored system transaction, `None` once deleted.
     system_transactions: BTreeMap<(TenantId, TransactionId), Option<SystemTransaction>>,
     summaries: BTreeMap<(TenantId, Month), AccountTitleTotals>,
+    /// Each fixed asset and whether it is deleted.
+    fixed_assets: BTreeMap<(TenantId, FixedAssetId), (FixedAsset, bool)>,
+    register_versions: BTreeMap<TenantId, u64>,
     uploads: BTreeMap<(TenantId, SupportingDocumentId), LiveSupportingDocument>,
     supporting_documents: Own<SupportingDocumentId, LiveSupportingDocument>,
     /// The files clients uploaded, as the bucket holds them.
@@ -818,6 +823,41 @@ impl Books for InMemoryBooks {
         state
             .system_transactions
             .insert((tenant_id.clone(), id), stored);
+        Ok(())
+    }
+
+    async fn fixed_assets(&self) -> Result<FixedAssetRegister, StorageError> {
+        let state = self.state.lock().unwrap();
+        let version = state.register_versions.get(&self.tenant_id).copied();
+        let assets = state
+            .fixed_assets
+            .iter()
+            .filter(|((tenant_id, _), (_, deleted))| *tenant_id == self.tenant_id && !deleted)
+            .map(|(_, (asset, _))| asset.clone())
+            .collect();
+        Ok(FixedAssetRegister {
+            version: version.unwrap_or_default(),
+            assets,
+        })
+    }
+
+    async fn write_fixed_asset(&self, write: &FixedAssetWrite) -> Result<(), UpdateError> {
+        let mut state = self.state.lock().unwrap();
+        let version = state.register_versions.get(&self.tenant_id).copied();
+        let years_unchanged = write.years.iter().all(|year| {
+            let key = (self.tenant_id.clone(), year.id());
+            state.fiscal_years.get(&key) == Some(&year.clone().into())
+        });
+        if version.unwrap_or_default() != write.based_on || !years_unchanged {
+            return Err(UpdateError::Conflict);
+        }
+        state
+            .register_versions
+            .insert(self.tenant_id.clone(), write.based_on + 1);
+        let key = (self.tenant_id.clone(), write.asset.id().clone());
+        state
+            .fixed_assets
+            .insert(key, (write.asset.clone(), write.deleted));
         Ok(())
     }
 

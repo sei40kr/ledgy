@@ -1,6 +1,7 @@
 mod account_titles;
 mod documents;
 mod fiscal_years;
+mod fixed_assets;
 mod item;
 mod own;
 mod tenants;
@@ -9,14 +10,14 @@ mod transactions;
 pub use tenants::CognitoTenantDirectory;
 
 use application::ports::{
-    AddError, Books, CreateError, Ledger, OwnItem, OwnItems, RenameError, SignedRequest,
-    StorageError, Stored, StoredFile, TransactionPage, TransactionQuery, TransactionWrite,
-    UpdateError, WriteError,
+    AddError, Books, CreateError, FixedAssetRegister, FixedAssetWrite, Ledger, OwnItem, OwnItems,
+    RenameError, SignedRequest, StorageError, Stored, StoredFile, TransactionPage,
+    TransactionQuery, TransactionWrite, UpdateError, WriteError,
 };
 use application::principal::TenantAccess;
 use aws_sdk_dynamodb::config::Credentials;
-use aws_sdk_dynamodb::error::DisplayErrorContext;
-use aws_sdk_dynamodb::types::{AttributeValue, Put, TransactWriteItem, Update};
+use aws_sdk_dynamodb::error::{BuildError, DisplayErrorContext};
+use aws_sdk_dynamodb::types::{AttributeValue, ConditionCheck, Put, TransactWriteItem, Update};
 use aws_sdk_sts::types::Tag as SessionTag;
 use aws_types::SdkConfig;
 use chrono::{DateTime, Utc};
@@ -300,6 +301,14 @@ impl Books for DynamoDbBooks {
         self.set_system(year, source, content).await
     }
 
+    async fn fixed_assets(&self) -> Result<FixedAssetRegister, StorageError> {
+        self.register().await
+    }
+
+    async fn write_fixed_asset(&self, write: &FixedAssetWrite) -> Result<(), UpdateError> {
+        self.write_register(write).await
+    }
+
     async fn add_upload(&self, document: &LiveSupportingDocument) -> Result<(), CreateError> {
         self.put_new(self.upload_item(document)).await
     }
@@ -412,6 +421,17 @@ impl DynamoDbBooks {
                     CreateError::Storage(storage_error(error))
                 }
             })
+    }
+
+    /// A check that `year` has not changed since it was read open.
+    fn year_unchanged(&self, year: &OpenFiscalYear) -> Result<TransactWriteItem, BuildError> {
+        let check = ConditionCheck::builder()
+            .table_name(&self.table_name)
+            .set_key(Some(self.key(fiscal_years::sk(year.id()))))
+            .condition_expression(fiscal_years::UNCHANGED)
+            .set_expression_attribute_values(Some(fiscal_years::values(&year.clone().into())))
+            .build()?;
+        Ok(TransactWriteItem::builder().condition_check(check).build())
     }
 
     async fn update_if_unchanged(&self, action: TransactWriteItem) -> Result<(), UpdateError> {
@@ -533,7 +553,7 @@ mod tests {
 
     const ROLE_ARN: &str = "arn:aws:iam::123456789012:role/ledgy-dev-tenant";
 
-    fn year(year: i32, method: ConsumptionTaxMethod) -> OpenFiscalYear {
+    pub(crate) fn year(year: i32, method: ConsumptionTaxMethod) -> OpenFiscalYear {
         OpenFiscalYear::new(FiscalYearId::new(year), method).unwrap()
     }
 

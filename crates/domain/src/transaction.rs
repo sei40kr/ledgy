@@ -450,6 +450,7 @@ impl LiveUserTransaction {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SystemTransactionSource {
     HouseholdApportionment,
+    Depreciation,
 }
 
 /// A transaction Ledgy made on its own, which no user updates or deletes. It

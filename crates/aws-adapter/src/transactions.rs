@@ -48,7 +48,7 @@
 //! 2. A put of the new revision's item, conditioned on
 //!    `attribute_not_exists(sk)`.
 //! 3. A condition check of each fiscal year the transaction's dates fall in
-//!    before and after, on [`fiscal_years::UNCHANGED`] as read open.
+//!    before and after, on [`crate::fiscal_years::UNCHANGED`] as read open.
 //! 4. `ADD refs :one` on each own account title, partner, tag, and supporting
 //!    document the write starts referencing, and then `ADD refs :minus_one` on
 //!    each it stops referencing, both conditioned on `deleted = :false`
@@ -70,7 +70,7 @@ use application::record_transaction::side;
 use aws_sdk_dynamodb::error::{BuildError, SdkError};
 use aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError;
 use aws_sdk_dynamodb::types::builders::PutBuilder;
-use aws_sdk_dynamodb::types::{AttributeValue, ConditionCheck, Put, TransactWriteItem, Update};
+use aws_sdk_dynamodb::types::{AttributeValue, Put, TransactWriteItem, Update};
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use domain::account_title::TaxCategory;
 use domain::fiscal_year::OpenFiscalYear;
@@ -91,7 +91,7 @@ use uuid::Uuid;
 
 use crate::item::{Item, list, malformed, number, s, string};
 use crate::own::{ACCOUNT_TITLES, PARTNERS, TAGS};
-use crate::{DynamoDbBooks, documents, fiscal_years, storage_error};
+use crate::{DynamoDbBooks, documents, storage_error};
 
 pub(crate) const LIVE_BY_DATE: &str = "live_by_date";
 
@@ -116,6 +116,7 @@ fn system_transaction_id(
 ) -> TransactionId {
     let source = match source {
         SystemTransactionSource::HouseholdApportionment => "householdApportionment",
+        SystemTransactionSource::Depreciation => "depreciation",
     };
     let name = format!("{}/{}/{source}", tenant_id.as_str(), year.year());
     TransactionId::new(Uuid::new_v5(&SYSTEM_TRANSACTIONS, name.as_bytes()).to_string())
@@ -447,14 +448,8 @@ impl DynamoDbBooks {
     ) -> Result<Vec<Action>, BuildError> {
         let mut actions = Vec::new();
         for year in years {
-            let check = ConditionCheck::builder()
-                .table_name(&self.table_name)
-                .set_key(Some(self.key(fiscal_years::sk(year.id()))))
-                .condition_expression(fiscal_years::UNCHANGED)
-                .set_expression_attribute_values(Some(fiscal_years::values(&year.clone().into())))
-                .build()?;
             actions.push((
-                TransactWriteItem::builder().condition_check(check).build(),
+                self.year_unchanged(year)?,
                 Some(WriteError::FiscalYearChanged(year.id())),
             ));
         }

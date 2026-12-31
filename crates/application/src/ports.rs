@@ -4,6 +4,7 @@ use std::future::Future;
 use chrono::{DateTime, NaiveDate, Utc};
 use domain::account_title::AccountTitle;
 use domain::fiscal_year::{FiscalYear, OpenFiscalYear};
+use domain::fixed_asset::FixedAsset;
 use domain::ids::{
     AccountTitleId, FiscalYearId, PartnerId, RevisionNumber, SupportingDocumentId, TagId, TenantId,
     TransactionId,
@@ -218,6 +219,17 @@ pub trait Books: Send + Sync {
         content: Option<&TransactionContent>,
     ) -> impl Future<Output = Result<(), WriteError>> + Send;
 
+    fn fixed_assets(&self)
+    -> impl Future<Output = Result<FixedAssetRegister, StorageError>> + Send;
+
+    /// Applies `write` only if the register is still at the version it is
+    /// based on and each of its fiscal years is unchanged since it was read
+    /// open.
+    fn write_fixed_asset(
+        &self,
+        write: &FixedAssetWrite,
+    ) -> impl Future<Output = Result<(), UpdateError>> + Send;
+
     /// Records the upload of the file `document` is to hold, only if the
     /// tenant has no upload with its ID. It never changes.
     fn add_upload(
@@ -279,6 +291,26 @@ pub trait Books: Send + Sync {
         id: &SupportingDocumentId,
         at: DateTime<Utc>,
     ) -> impl Future<Output = Result<SignedRequest, StorageError>> + Send;
+}
+
+/// The tenant's fixed assets that are not deleted, in no particular order.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FixedAssetRegister {
+    /// How many writes the register has had.
+    pub version: u64,
+    pub assets: Vec<FixedAsset>,
+}
+
+/// One write to the register: `asset` as it leaves it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FixedAssetWrite {
+    /// The version of the register the write was computed from.
+    pub based_on: u64,
+    pub asset: FixedAsset,
+    pub deleted: bool,
+    /// The fiscal years whose depreciation the write changes, each as read
+    /// open.
+    pub years: Vec<OpenFiscalYear>,
 }
 
 /// An HTTP request signed for the client to send as is.

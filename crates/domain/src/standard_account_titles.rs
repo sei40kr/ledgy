@@ -17,6 +17,17 @@ use crate::ids::{
 };
 use crate::name::Name;
 
+const OWNER_DRAWINGS: &str = "owner_drawings";
+const DEPRECIATION: &str = "depreciation";
+
+pub(crate) fn owner_drawings_id() -> AssetAccountTitleId {
+    AssetAccountTitleId::new(AccountTitleIdSuffix::from_static(OWNER_DRAWINGS))
+}
+
+pub(crate) fn depreciation_expense_id() -> ExpenseAccountTitleId {
+    ExpenseAccountTitleId::new(AccountTitleIdSuffix::from_static(DEPRECIATION))
+}
+
 /// The standard chart of accounts, every account title active.
 pub fn standard_account_titles() -> Vec<AccountTitle> {
     vec![
@@ -99,7 +110,7 @@ pub fn standard_account_titles() -> Vec<AccountTitle> {
             OutOfScope,
         ),
         asset(
-            "owner_drawings",
+            OWNER_DRAWINGS,
             "事業主貸",
             AssetLine::OwnerDrawings,
             OutOfScope,
@@ -182,7 +193,7 @@ pub fn standard_account_titles() -> Vec<AccountTitle> {
         expense("repairs", "修繕費", ExpenseLine::Repairs, Taxable10),
         expense("supplies", "消耗品費", ExpenseLine::Supplies, Taxable10),
         expense(
-            "depreciation",
+            DEPRECIATION,
             "減価償却費",
             ExpenseLine::DepreciationExpense,
             OutOfScope,
