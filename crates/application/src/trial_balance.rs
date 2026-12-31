@@ -69,8 +69,10 @@ pub(crate) async fn chart_rows<B: Books>(
         .await
         .map_err(E::Storage)?
         .ok_or(E::FiscalYearNotFound(FiscalYearNotFoundError { id: year }))?;
-    let own = books.own_items().await.map_err(E::Storage)?;
+    // The summaries come first: an account title is stored before anything is booked to it and never removed, so items
+    // read afterwards include every account title the summaries name.
     let summaries = books.monthly_summaries().await.map_err(E::Storage)?;
+    let own = books.own_items().await.map_err(E::Storage)?;
     let mut own_titles: Vec<_> = own
         .account_titles
         .iter()

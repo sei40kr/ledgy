@@ -646,9 +646,9 @@ mod tests {
         last_year["date"] = json!("2025-12-31");
 
         let unbalanced = call(&ledger, "record_transaction", unbalanced).await;
+        let last_year = call(&ledger, "record_transaction", last_year).await;
         call(&ledger, "record_transaction", supplies(1_000)).await;
         let taken = call(&ledger, "record_transaction", supplies(2_000)).await;
-        let last_year = call(&ledger, "record_transaction", last_year).await;
 
         assert_eq!(
             refusal(&unbalanced),
