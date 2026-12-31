@@ -25,7 +25,7 @@ One business event in a **Tenant**'s books, written as **Lines** whose debits an
 _Avoid_: Journal entry, voucher, draft
 
 **System Transaction**:
-A **Transaction** a feature of Ledgy made on its own. It keeps which feature made it, and only that feature updates or deletes it: no **Member** changes anything about it, its **Partners**, **Tags**, and **Supporting Documents** included. In every other way it is a Transaction like any other.
+A **Transaction** Ledgy made on its own. No **Member** changes anything about it, its **Partners**, **Tags**, and **Supporting Documents** included. It has no **Revisions**: when Ledgy changes it, the new content replaces the old. In the balances and the ledgers it counts like any other Transaction.
 _Avoid_: Automatic journal entry, generated transaction, locked transaction
 
 **Line**:
@@ -49,7 +49,7 @@ A label a **Member** defines to group **Transactions** across **Account Titles**
 _Avoid_: Category, label, department
 
 **Revision**:
-The full content of a **Transaction** at one point in its history. A Revision never changes once recorded, and editing or deleting a Transaction adds a new one.
+The full content of a **Transaction** a **Member** made at one point in its history. A Revision never changes once recorded, and editing or deleting a Transaction adds a new one.
 _Avoid_: Version, history entry, audit log
 
 **Supporting Document**:

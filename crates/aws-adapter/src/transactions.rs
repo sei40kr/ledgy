@@ -18,14 +18,17 @@
 //! its current revision's attributes and adds:
 //!
 //! - `deleted` (boolean).
-//! - `system_origin` (string, its spelling): the feature that made the
-//!   transaction, absent when a user did.
 //! - `account_title_ids` (string set): every account title its lines book
 //!   to, which a listing filters on.
 //! - `live_date_id` (string), `<YYYY-MM-DD>#<transaction ID>`, only while the
 //!   transaction is live: the sort key of index [`LIVE_BY_DATE`], keyed by
 //!   `tenant_id`, so the index lists live transactions by date and then ID and
 //!   a deletion takes the transaction out of it.
+//!
+//! A system transaction's item, at the same sort key, holds the attributes of
+//! its content (`date` to `supporting_document_ids`), those a transaction's item
+//! adds, and `system` (boolean, true), which no user's transaction has. It has
+//! no revision items.
 //!
 //! A month's summary, at sort key `MS#<YYYY-MM>`, holds one number attribute
 //! per account title and side, `debit#<account title ID>` and
@@ -51,27 +54,34 @@
 //!    ([`crate::own`], [`crate::documents`]). An upload not registered has no
 //!    supporting document's item, so it fails the condition too.
 //! 5. `ADD` of the deltas to the summary of each month the write changes.
+//!
+//! A write to a system transaction is the same without action 2, and its put
+//! is conditioned on every attribute of the item it read being unchanged.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::num::NonZeroU64;
 
 use application::ports::{
-    Position, StorageError, TransactionPage, TransactionQuery, TransactionWrite, WriteError,
+    Position, StorageError, SystemTransactionWrite, TransactionPage, TransactionQuery,
+    TransactionWrite, WriteError,
 };
 use application::record_transaction::side;
 use aws_sdk_dynamodb::error::{BuildError, SdkError};
 use aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError;
+use aws_sdk_dynamodb::types::builders::PutBuilder;
 use aws_sdk_dynamodb::types::{AttributeValue, ConditionCheck, Put, TransactWriteItem, Update};
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use domain::account_title::TaxCategory;
+use domain::fiscal_year::OpenFiscalYear;
 use domain::ids::{
     EmptyIdError, PartnerId, RevisionNumber, SupportingDocumentId, TagId, TransactionId, UserId,
 };
 use domain::money::{MonetaryAmount, PositiveMonetaryAmount};
 use domain::monthly_summary::{AccountTitleTotals, Month, MonthlySummary, SideTotals};
 use domain::transaction::{
-    DeletedTransaction, Line, LineSides, LiveTransaction, Origin, Revision, Side, SystemOrigin,
-    Transaction, TransactionContent,
+    AnyLiveTransaction, AnyTransaction, DeletedSystemTransaction, DeletedTransaction, Line,
+    LineSides, LiveSystemTransaction, LiveTransaction, ReferenceChanges, Revision, Side,
+    SystemTransaction, Transaction, TransactionContent,
 };
 
 use crate::item::{Item, list, malformed, number, s, string};
@@ -85,7 +95,8 @@ const MAX_ACTIONS: usize = 100;
 
 const PREFIX: &str = "TX#";
 
-const SYSTEM_ORIGIN: &str = "system_origin";
+/// One action of a write, with what a failure of its condition refuses.
+type Action = (TransactWriteItem, Option<WriteError>);
 
 pub(crate) fn sk(id: &TransactionId) -> String {
     format!("{PREFIX}{}", id.as_str())
@@ -145,20 +156,26 @@ fn line_item(line: &Line) -> AttributeValue {
 
 /// The attributes of a revision, which the transaction's item copies.
 fn revision_attributes(revision: &Revision) -> Item {
-    let content = &revision.content;
-    let mut item = Item::from([
+    let mut item = content_attributes(&revision.content);
+    item.extend([
         ("revision".to_owned(), n(revision.number.get())),
-        ("date".to_owned(), s(content.date().to_string())),
-        (
-            "lines".to_owned(),
-            AttributeValue::L(content.lines().iter().map(line_item).collect()),
-        ),
         ("recorded_by".to_owned(), s(revision.recorded_by.as_str())),
         (
             "recorded_at".to_owned(),
             s(revision
                 .recorded_at
                 .to_rfc3339_opts(SecondsFormat::AutoSi, true)),
+        ),
+    ]);
+    item
+}
+
+fn content_attributes(content: &TransactionContent) -> Item {
+    let mut item = Item::from([
+        ("date".to_owned(), s(content.date().to_string())),
+        (
+            "lines".to_owned(),
+            AttributeValue::L(content.lines().iter().map(line_item).collect()),
         ),
     ]);
     let sets = [
@@ -183,6 +200,55 @@ fn revision_attributes(revision: &Revision) -> Item {
     item
 }
 
+/// What the item of a transaction, a user's or the system's, adds to its
+/// content.
+fn standing_attributes(id: &TransactionId, content: &TransactionContent, live: bool) -> Item {
+    let account_title_ids = content.account_title_ids();
+    let mut item = Item::from([
+        ("deleted".to_owned(), AttributeValue::Bool(!live)),
+        (
+            "account_title_ids".to_owned(),
+            AttributeValue::Ss(account_title_ids.iter().map(ToString::to_string).collect()),
+        ),
+    ]);
+    if live {
+        item.insert(
+            "live_date_id".to_owned(),
+            s(live_date_id(content.date(), id)),
+        );
+    }
+    item
+}
+
+/// Everything a system transaction's item can hold besides its key.
+const SYSTEM_TRANSACTION_ATTRIBUTES: [&str; 9] = [
+    "date",
+    "lines",
+    "partner_ids",
+    "tag_ids",
+    "supporting_document_ids",
+    "deleted",
+    "account_title_ids",
+    "live_date_id",
+    "system",
+];
+
+/// `put`, conditioned on the stored item still being `read`.
+fn if_unchanged(mut put: PutBuilder, read: &Item) -> PutBuilder {
+    let mut conditions = Vec::new();
+    for name in SYSTEM_TRANSACTION_ATTRIBUTES {
+        put = put.expression_attribute_names(format!("#{name}"), name);
+        match read.get(name) {
+            Some(value) => {
+                conditions.push(format!("#{name} = :{name}"));
+                put = put.expression_attribute_values(format!(":{name}"), value.clone());
+            }
+            None => conditions.push(format!("attribute_not_exists(#{name})")),
+        }
+    }
+    put.condition_expression(conditions.join(" AND "))
+}
+
 impl DynamoDbBooks {
     fn revision_item(&self, id: &TransactionId, revision: &Revision) -> Item {
         let mut item = self.key(revision_sk(id, revision.number));
@@ -194,60 +260,68 @@ impl DynamoDbBooks {
         let (id, current) = (transaction.id(), transaction.current());
         let mut item = self.key(sk(id));
         item.extend(revision_attributes(current));
-        let account_title_ids: Vec<String> = current
-            .content
-            .account_title_ids()
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        item.extend([
-            (
-                "deleted".to_owned(),
-                AttributeValue::Bool(matches!(transaction, Transaction::Deleted(_))),
-            ),
-            (
-                "account_title_ids".to_owned(),
-                AttributeValue::Ss(account_title_ids),
-            ),
-        ]);
-        if let Some(origin) = transaction.origin().system() {
-            item.insert(SYSTEM_ORIGIN.to_owned(), s(origin.spelling()));
-        }
-        if let Transaction::Live(_) = transaction {
-            item.insert(
-                "live_date_id".to_owned(),
-                s(live_date_id(current.content.date(), id)),
-            );
-        }
+        let live = matches!(transaction, Transaction::Live(_));
+        item.extend(standing_attributes(id, &current.content, live));
+        item
+    }
+
+    fn system_transaction_item(&self, transaction: &SystemTransaction) -> Item {
+        let (id, content) = (transaction.id(), transaction.content());
+        let mut item = self.key(sk(id));
+        item.extend(content_attributes(content));
+        let live = matches!(transaction, SystemTransaction::Live(_));
+        item.extend(standing_attributes(id, content, live));
+        item.insert("system".to_owned(), AttributeValue::Bool(true));
         item
     }
 
     /// Applies `write` in one `TransactWriteItems`.
     pub(crate) async fn write(&self, write: &TransactionWrite) -> Result<(), WriteError> {
-        let references = &write.references;
-        let count = 2
-            + write.years.len()
-            + references.added.len()
-            + references.removed.len()
-            + write.summary_deltas.len();
-        if count > MAX_ACTIONS {
+        self.apply(self.actions(write)).await
+    }
+
+    /// Like [`Self::write`], for a system transaction.
+    pub(crate) async fn write_system(
+        &self,
+        write: &SystemTransactionWrite,
+    ) -> Result<(), WriteError> {
+        self.apply(self.system_actions(write)).await
+    }
+
+    async fn apply(&self, actions: Result<Vec<Action>, BuildError>) -> Result<(), WriteError> {
+        let actions = actions.map_err(|error| WriteError::Storage(storage_error(error)))?;
+        if actions.len() > MAX_ACTIONS {
             return Err(WriteError::TooLarge);
         }
-        let (actions, refusals): (Vec<_>, Vec<_>) = self
-            .actions(write)
-            .map_err(|error| WriteError::Storage(storage_error(error)))?
-            .into_iter()
-            .unzip();
+        let (actions, refusals): (Vec<_>, Vec<_>) = actions.into_iter().unzip();
         self.transact(actions).await.map_err(|error| {
             refusal(&error, &refusals).unwrap_or_else(|| WriteError::Storage(storage_error(error)))
         })
     }
 
-    /// Each action of `write`, with what a failure of its condition refuses.
-    fn actions(
-        &self,
-        write: &TransactionWrite,
-    ) -> Result<Vec<(TransactWriteItem, Option<WriteError>)>, BuildError> {
+    fn system_actions(&self, write: &SystemTransactionWrite) -> Result<Vec<Action>, BuildError> {
+        let put = Put::builder()
+            .table_name(&self.table_name)
+            .set_item(Some(self.system_transaction_item(&write.transaction)));
+        let (put, refusal) = match &write.read {
+            None => (
+                put.condition_expression("attribute_not_exists(sk)"),
+                WriteError::Exists,
+            ),
+            Some(read) => (
+                if_unchanged(put, &self.system_transaction_item(read)),
+                WriteError::Stale,
+            ),
+        };
+        let mut actions = vec![(
+            TransactWriteItem::builder().put(put.build()?).build(),
+            Some(refusal),
+        )];
+        actions.extend(self.effects(&write.years, &write.references, &write.summary_deltas)?);
+        Ok(actions)
+    }
+
+    fn actions(&self, write: &TransactionWrite) -> Result<Vec<Action>, BuildError> {
         let transaction = &write.transaction;
         let (condition, refusal) = match write.based_on {
             None => ("attribute_not_exists(sk)", WriteError::Exists),
@@ -279,7 +353,19 @@ impl DynamoDbBooks {
                 Some(refusal),
             ),
         ];
-        for year in &write.years {
+        actions.extend(self.effects(&write.years, &write.references, &write.summary_deltas)?);
+        Ok(actions)
+    }
+
+    /// What a write to a transaction does to the rest of the books.
+    fn effects(
+        &self,
+        years: &[OpenFiscalYear],
+        references: &ReferenceChanges,
+        summary_deltas: &BTreeMap<Month, AccountTitleTotals>,
+    ) -> Result<Vec<Action>, BuildError> {
+        let mut actions = Vec::new();
+        for year in years {
             let check = ConditionCheck::builder()
                 .table_name(&self.table_name)
                 .set_key(Some(self.key(fiscal_years::sk(year.id()))))
@@ -291,10 +377,7 @@ impl DynamoDbBooks {
                 Some(WriteError::FiscalYearChanged(year.id())),
             ));
         }
-        for (references, delta) in [
-            (&write.references.added, 1),
-            (&write.references.removed, -1),
-        ] {
+        for (references, delta) in [(&references.added, 1), (&references.removed, -1)] {
             // Only an item the write starts referencing can have been deleted.
             let refused = |error| (delta > 0).then_some(error);
             for id in &references.account_titles {
@@ -322,7 +405,7 @@ impl DynamoDbBooks {
                 ));
             }
         }
-        for (month, totals) in &write.summary_deltas {
+        for (month, totals) in summary_deltas {
             actions.push((self.add_to_summary(*month, totals)?, None));
         }
         Ok(actions)
@@ -414,7 +497,7 @@ impl DynamoDbBooks {
         }
         let filter = (!conditions.is_empty()).then(|| conditions.join(" AND "));
         let mut start = query.after.as_ref().map(|after| self.index_key(after));
-        let mut transactions: Vec<LiveTransaction> = Vec::new();
+        let mut transactions: Vec<AnyLiveTransaction> = Vec::new();
         loop {
             let output = self
                 .dynamodb
@@ -435,8 +518,8 @@ impl DynamoDbBooks {
                     .filter(|_| transactions.len() == query.limit)
                 {
                     let next = Position {
-                        date: last.current.content.date(),
-                        id: last.id.clone(),
+                        date: last.content().date(),
+                        id: last.id().clone(),
                     };
                     return Ok(TransactionPage {
                         transactions,
@@ -444,8 +527,14 @@ impl DynamoDbBooks {
                     });
                 }
                 match transaction(&item)? {
-                    Transaction::Live(live) => transactions.push(live),
-                    Transaction::Deleted(_) => {
+                    AnyTransaction::User(Transaction::Live(live)) => {
+                        transactions.push(AnyLiveTransaction::User(live));
+                    }
+                    AnyTransaction::System(SystemTransaction::Live(live)) => {
+                        transactions.push(AnyLiveTransaction::System(live));
+                    }
+                    AnyTransaction::User(Transaction::Deleted(_))
+                    | AnyTransaction::System(SystemTransaction::Deleted(_)) => {
                         return Err(malformed(
                             &item,
                             "a deleted transaction is in the live index",
@@ -497,42 +586,34 @@ fn refusal<R>(
     failed.or(conflict.then_some(WriteError::Conflict))
 }
 
-/// A transaction's item: its current revision, live or deleted.
-pub(crate) fn transaction(item: &Item) -> Result<Transaction, StorageError> {
+/// A transaction's item, live or deleted.
+pub(crate) fn transaction(item: &Item) -> Result<AnyTransaction, StorageError> {
     let id = string(item, "sk")?
         .strip_prefix(PREFIX)
         .and_then(|id| TransactionId::new(id).ok())
         .ok_or_else(|| malformed(item, "the sort key holds no transaction ID"))?;
+    let deleted = boolean(item, "deleted")?;
+    if item.contains_key("system") && boolean(item, "system")? {
+        let content = content(item)?;
+        return Ok(AnyTransaction::System(if deleted {
+            SystemTransaction::Deleted(DeletedSystemTransaction { id, content })
+        } else {
+            SystemTransaction::Live(LiveSystemTransaction { id, content })
+        }));
+    }
     let current = revision(item)?;
-    let origin = origin(item)?;
-    let deleted = item
-        .get("deleted")
-        .and_then(|deleted| deleted.as_bool().ok())
-        .ok_or_else(|| malformed(item, "no boolean attribute deleted"))?;
-    Ok(if *deleted {
-        DeletedTransaction {
-            id,
-            origin,
-            current,
-        }
-        .into()
+    Ok(AnyTransaction::User(if deleted {
+        DeletedTransaction { id, current }.into()
     } else {
-        LiveTransaction {
-            id,
-            origin,
-            current,
-        }
-        .into()
-    })
+        LiveTransaction { id, current }.into()
+    }))
 }
 
-fn origin(item: &Item) -> Result<Origin, StorageError> {
-    if !item.contains_key(SYSTEM_ORIGIN) {
-        return Ok(Origin::User);
-    }
-    SystemOrigin::from_spelling(string(item, SYSTEM_ORIGIN)?)
-        .map(Origin::System)
-        .ok_or_else(|| malformed(item, "unknown system origin"))
+fn boolean(item: &Item, name: &str) -> Result<bool, StorageError> {
+    item.get(name)
+        .and_then(|value| value.as_bool().ok())
+        .copied()
+        .ok_or_else(|| malformed(item, &format!("no boolean attribute {name}")))
 }
 
 pub(crate) fn revision(item: &Item) -> Result<Revision, StorageError> {
@@ -710,7 +791,6 @@ mod tests {
     fn recorded(n: u8, date: NaiveDate) -> LiveTransaction {
         LiveTransaction::create(
             transaction_id(n),
-            Origin::User,
             content(date),
             UserId::new("u-1").unwrap(),
             DateTime::from_timestamp(1_767_225_600, 0).unwrap(),
@@ -738,7 +818,7 @@ mod tests {
     fn deletion() -> TransactionWrite {
         let recorded = recorded(1, date(1, 15));
         let previous = Some(&recorded.current.content);
-        let deleted = recorded.clone().by_user().unwrap().delete(
+        let deleted = recorded.delete(
             UserId::new("u-2").unwrap(),
             DateTime::from_timestamp(1_767_225_601, 500_000_000).unwrap(),
         );
@@ -1030,7 +1110,6 @@ mod tests {
         .unwrap();
         let recorded = LiveTransaction::create(
             transaction_id(1),
-            Origin::User,
             content,
             UserId::new("u-1").unwrap(),
             DateTime::from_timestamp(1_767_225_600, 0).unwrap(),
@@ -1145,7 +1224,7 @@ mod tests {
         let id = transaction_id(1);
         assert_eq!(
             reader.transaction(&id).await,
-            Ok(Some(write.transaction.clone()))
+            Ok(Some(AnyTransaction::User(write.transaction.clone())))
         );
         assert_eq!(
             reader.revisions(&id).await,
@@ -1156,43 +1235,81 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn keeps_which_feature_made_a_transaction_through_its_deletion() {
-        let live = LiveTransaction::create(
-            transaction_id(1),
-            SystemOrigin::Test,
-            content(date(1, 15)),
-            UserId::new("u-1").unwrap(),
-            DateTime::from_timestamp(1_767_225_600, 0).unwrap(),
-        );
-        let deleted = live.delete(
-            UserId::new("u-2").unwrap(),
-            DateTime::from_timestamp(1_767_225_601, 0).unwrap(),
-        );
-        let books = books(&[]).await;
+    fn system(date: NaiveDate) -> LiveSystemTransaction {
+        LiveSystemTransaction {
+            id: transaction_id(1),
+            content: content(date),
+        }
+    }
 
-        for written in [Transaction::from(live), deleted.into()] {
-            let item = books.transaction_item(&written);
-            assert_eq!(item["system_origin"], s("test"));
-            assert_eq!(transaction(&item), Ok(written));
+    fn system_write(
+        read: Option<SystemTransaction>,
+        transaction: SystemTransaction,
+    ) -> SystemTransactionWrite {
+        let next = match &transaction {
+            SystemTransaction::Live(live) => Some(&live.content),
+            SystemTransaction::Deleted(_) => None,
+        };
+        let previous = read.as_ref().map(SystemTransaction::content);
+        SystemTransactionWrite {
+            years: vec![year()],
+            summary_deltas: summary_deltas(previous, next),
+            references: reference_changes(previous, next),
+            read,
+            transaction,
         }
     }
 
     #[tokio::test]
-    async fn reads_a_transaction_that_names_no_origin_as_a_users() {
-        let item = indexed(1, date(1, 15)).await;
+    async fn writes_a_system_transaction_without_a_revision_and_reads_it_back() {
+        let live = system(date(1, 15));
+        let deleted = SystemTransaction::Deleted(live.clone().delete());
+        for transaction in [SystemTransaction::Live(live), deleted] {
+            let sent = Transactions::default();
+            let books = books(&[&transact(&sent).then_output(committed)]).await;
+            let write = system_write(None, transaction.clone());
 
-        assert!(!item.contains_key("system_origin"));
-        assert_eq!(transaction(&item).unwrap().origin(), Origin::User);
+            books.write_system_transaction(&write).await.unwrap();
+
+            let actions = sent.lock().unwrap()[0].clone();
+            assert_eq!(actions.iter().filter(|a| a.put().is_some()).count(), 1);
+            let put = actions[0].put().unwrap();
+            assert_eq!(put.condition_expression(), Some("attribute_not_exists(sk)"));
+            assert!(!put.item().contains_key("revision"));
+            assert_eq!(
+                super::transaction(put.item()),
+                Ok(AnyTransaction::System(transaction))
+            );
+        }
     }
 
     #[tokio::test]
-    async fn refuses_an_origin_it_does_not_know_instead_of_reading_a_users_transaction() {
-        let mut item = indexed(1, date(1, 15)).await;
-        for unknown in [s("unknown"), AttributeValue::Bool(true)] {
-            item.insert("system_origin".to_owned(), unknown);
-            assert!(transaction(&item).is_err());
+    async fn replaces_a_system_transaction_only_while_every_attribute_is_as_read() {
+        let sent = Transactions::default();
+        let books = books(&[&transact(&sent).then_output(committed)]).await;
+        let read = SystemTransaction::Live(system(date(1, 15)));
+        let deleted = SystemTransaction::Deleted(system(date(1, 15)).delete());
+        let write = system_write(Some(read.clone()), deleted);
+
+        books.write_system_transaction(&write).await.unwrap();
+
+        let actions = sent.lock().unwrap()[0].clone();
+        let put = actions[0].put().unwrap();
+        let condition = put.condition_expression().unwrap();
+        let names = put.expression_attribute_names().unwrap();
+        let mut compared = put.expression_attribute_values().unwrap().clone();
+        let read = books.system_transaction_item(&read);
+        for (name, value) in &read {
+            if name == "tenant_id" || name == "sk" {
+                continue;
+            }
+            assert!(condition.contains(&format!("#{name} = :{name}")), "{name}");
+            assert_eq!(names[&format!("#{name}")], *name);
+            assert_eq!(compared.remove(&format!(":{name}")).as_ref(), Some(value));
         }
+        assert!(compared.is_empty());
+        assert!(condition.contains("attribute_not_exists(#supporting_document_ids)"));
+        assert!(!put.item().contains_key("live_date_id"));
     }
 
     /// The item of live transaction `n`, dated `date`.
@@ -1253,7 +1370,7 @@ mod tests {
 
         assert_eq!(
             page.transactions,
-            [recorded(2, date(1, 15)), recorded(3, date(1, 20))]
+            [recorded(2, date(1, 15)), recorded(3, date(1, 20))].map(AnyLiveTransaction::User)
         );
         assert_eq!(
             page.next,
@@ -1303,7 +1420,7 @@ mod tests {
 
         assert_eq!(
             page.transactions,
-            [recorded(1, date(3, 1)), recorded(2, date(3, 2))]
+            [recorded(1, date(3, 1)), recorded(2, date(3, 2))].map(AnyLiveTransaction::User)
         );
         assert_eq!(page.next, None);
     }

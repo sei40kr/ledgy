@@ -12,7 +12,9 @@ use domain::monthly_summary::{AccountTitleTotals, Month, MonthlySummary};
 use domain::partner::Partner;
 use domain::supporting_document::{LiveSupportingDocument, SupportingDocument};
 use domain::tag::Tag;
-use domain::transaction::{LiveTransaction, ReferenceChanges, Revision, Transaction};
+use domain::transaction::{
+    AnyLiveTransaction, AnyTransaction, ReferenceChanges, Revision, SystemTransaction, Transaction,
+};
 
 use crate::principal::TenantAccess;
 
@@ -147,13 +149,15 @@ pub trait Books: Send + Sync {
     /// supporting documents, deleted ones included, in no particular order.
     fn own_items(&self) -> impl Future<Output = Result<OwnItems, StorageError>> + Send;
 
-    /// The transaction with this ID at its current revision, live or deleted.
+    /// The transaction with this ID as it stands, live or deleted, whether a
+    /// user or the system made it.
     fn transaction(
         &self,
         id: &TransactionId,
-    ) -> impl Future<Output = Result<Option<Transaction>, StorageError>> + Send;
+    ) -> impl Future<Output = Result<Option<AnyTransaction>, StorageError>> + Send;
 
-    /// Every revision of the transaction with this ID, oldest first.
+    /// Every revision of the transaction with this ID, oldest first. A system
+    /// transaction has none.
     fn revisions(
         &self,
         id: &TransactionId,
@@ -175,6 +179,12 @@ pub trait Books: Send + Sync {
     fn write_transaction(
         &self,
         write: &TransactionWrite,
+    ) -> impl Future<Output = Result<(), WriteError>> + Send;
+
+    /// Like [`Books::write_transaction`], for a system transaction.
+    fn write_system_transaction(
+        &self,
+        write: &SystemTransactionWrite,
     ) -> impl Future<Output = Result<(), WriteError>> + Send;
 
     /// Records the upload of the file `document` is to hold, only if the
@@ -314,7 +324,7 @@ pub struct Position {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransactionPage {
-    pub transactions: Vec<LiveTransaction>,
+    pub transactions: Vec<AnyLiveTransaction>,
     /// Where the next page starts, if more transactions may follow.
     pub next: Option<Position>,
 }
@@ -335,12 +345,24 @@ pub struct TransactionWrite {
     pub references: ReferenceChanges,
 }
 
+/// One write to a system transaction, with the same effects on the rest of
+/// the books as a [`TransactionWrite`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemTransactionWrite {
+    /// The transaction as read before the write, or `None` when nothing was
+    /// stored under its ID. The write is refused if that changed since.
+    pub read: Option<SystemTransaction>,
+    pub transaction: SystemTransaction,
+    pub years: Vec<OpenFiscalYear>,
+    pub summary_deltas: BTreeMap<Month, AccountTitleTotals>,
+    pub references: ReferenceChanges,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteError {
     /// The write creates the transaction, and the tenant has one with its ID.
     Exists,
-    /// The transaction's current revision is no longer the one the write is
-    /// based on.
+    /// The transaction is no longer the one the write is based on.
     Stale,
     /// The fiscal year changed after it was read.
     FiscalYearChanged(FiscalYearId),

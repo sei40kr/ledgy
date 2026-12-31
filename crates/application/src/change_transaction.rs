@@ -11,13 +11,13 @@ use crate::names::Names;
 use crate::ports::{Books, Ledger};
 use crate::principal::Principal;
 use crate::record_transaction::{
-    ContentInput, NamedTransaction, WriteTransactionError, change, commit, content, open,
-    open_year, user_transaction_at,
+    ContentInput, NamedTransaction, WriteTransactionError, change, commit, content, current, open,
+    open_year,
 };
 
-/// Replaces the content of transaction `id`, which a user made and whose
-/// current revision must be `base`. Both the date it had and the date it gets
-/// must fall in open fiscal years.
+/// Replaces the content of transaction `id`, whose current revision must be
+/// `base`. Both the date it had and the date it gets must fall in open fiscal
+/// years.
 pub async fn update_transaction<L: Ledger>(
     ledger: &L,
     principal: &Principal,
@@ -28,7 +28,7 @@ pub async fn update_transaction<L: Ledger>(
     at: DateTime<Utc>,
 ) -> Result<NamedTransaction, WriteTransactionError> {
     let books = open(ledger, principal, tenant_id).await?;
-    let read = user_transaction_at(&books, &id, base).await?;
+    let read = current(&books, &id, base).await?;
     let own = books
         .own_items()
         .await
@@ -36,15 +36,16 @@ pub async fn update_transaction<L: Ledger>(
     let content = content(input, &own)?;
     let years = years(&books, [read.current.content.date(), content.date()]).await?;
     let updated = read.update(content, principal.user_id().clone(), at);
-    let write = change(&read.current, updated.into(), years);
-    Ok(NamedTransaction {
-        transaction: commit(&books, write).await?,
-        names: Names::new(&own),
-    })
+    commit(
+        &books,
+        change(Some(&read), updated.into(), years),
+        Names::new(&own),
+    )
+    .await
 }
 
-/// Soft-deletes transaction `id`, which a user made, whose current revision must
-/// be `base`, and whose date must fall in an open fiscal year.
+/// Soft-deletes transaction `id`, whose current revision must be `base` and
+/// whose date must fall in an open fiscal year.
 pub async fn delete_transaction<L: Ledger>(
     ledger: &L,
     principal: &Principal,
@@ -54,18 +55,19 @@ pub async fn delete_transaction<L: Ledger>(
     at: DateTime<Utc>,
 ) -> Result<NamedTransaction, WriteTransactionError> {
     let books = open(ledger, principal, tenant_id).await?;
-    let read = user_transaction_at(&books, &id, base).await?;
+    let read = current(&books, &id, base).await?;
     let years = years(&books, [read.current.content.date()]).await?;
     let own = books
         .own_items()
         .await
         .map_err(WriteTransactionError::Storage)?;
     let deleted = read.delete(principal.user_id().clone(), at);
-    let write = change(&read.current, deleted.into(), years);
-    Ok(NamedTransaction {
-        transaction: commit(&books, write).await?,
-        names: Names::new(&own),
-    })
+    commit(
+        &books,
+        change(Some(&read), deleted.into(), years),
+        Names::new(&own),
+    )
+    .await
 }
 
 /// The open fiscal years `dates` fall in, each once.

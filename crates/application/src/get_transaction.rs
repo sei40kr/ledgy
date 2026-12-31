@@ -1,5 +1,5 @@
 use domain::ids::{TenantId, TransactionId};
-use domain::transaction::{Revision, Transaction};
+use domain::transaction::{AnyTransaction, Revision, SystemTransaction, Transaction};
 
 use crate::names::Names;
 use crate::ports::{Books, Ledger, StorageError};
@@ -21,30 +21,53 @@ pub struct TransactionHistory {
     pub names: Names,
 }
 
-/// Transaction `id` with its whole history, whether it is live or deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedSystemTransaction {
+    pub transaction: SystemTransaction,
+    pub names: Names,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FoundTransaction {
+    User(TransactionHistory),
+    System(NamedSystemTransaction),
+}
+
+/// Transaction `id`, live or deleted, with its whole history when a user made
+/// it.
 pub async fn get_transaction<L: Ledger>(
     ledger: &L,
     principal: &Principal,
     tenant_id: &TenantId,
     id: TransactionId,
-) -> Result<TransactionHistory, GetTransactionError> {
+) -> Result<FoundTransaction, GetTransactionError> {
     use GetTransactionError as E;
     let access = principal.require_member(tenant_id).map_err(E::NotAMember)?;
     let books = ledger.open(&access).await.map_err(E::Storage)?;
-    let transaction = books
+    let found = books
         .transaction(&id)
         .await
         .map_err(E::Storage)?
         .ok_or(E::NotFound(TransactionNotFoundError { id: id.clone() }))?;
+    let transaction = match found {
+        AnyTransaction::User(transaction) => transaction,
+        AnyTransaction::System(transaction) => {
+            let names = Names::new(&books.own_items().await.map_err(E::Storage)?);
+            return Ok(FoundTransaction::System(NamedSystemTransaction {
+                transaction,
+                names,
+            }));
+        }
+    };
     let mut revisions = books.revisions(&id).await.map_err(E::Storage)?;
     // A write between the two reads may have appended a revision the transaction read does not show.
     revisions.retain(|revision| revision.number <= transaction.current().number);
     let names = Names::new(&books.own_items().await.map_err(E::Storage)?);
-    Ok(TransactionHistory {
+    Ok(FoundTransaction::User(TransactionHistory {
         transaction,
         revisions,
         names,
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -64,7 +87,11 @@ mod tests {
     };
 
     async fn get(ledger: &InMemoryLedger) -> Result<TransactionHistory, GetTransactionError> {
-        get_transaction(ledger, &alice(), &tenant(TENANT_A), transaction_id(1)).await
+        let id = transaction_id(1);
+        match get_transaction(ledger, &alice(), &tenant(TENANT_A), id).await? {
+            FoundTransaction::User(history) => Ok(history),
+            FoundTransaction::System(system) => panic!("{system:?}"),
+        }
     }
 
     fn revision(number: u64) -> RevisionNumber {

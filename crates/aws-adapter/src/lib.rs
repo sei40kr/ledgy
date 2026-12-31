@@ -10,8 +10,8 @@ pub use tenants::CognitoTenantDirectory;
 
 use application::ports::{
     AddError, Books, CreateError, Ledger, OwnItems, RenameError, SignedRequest, StorageError,
-    Stored, StoredFile, TransactionPage, TransactionQuery, TransactionWrite, UpdateError,
-    WriteError,
+    Stored, StoredFile, SystemTransactionWrite, TransactionPage, TransactionQuery,
+    TransactionWrite, UpdateError, WriteError,
 };
 use application::principal::TenantAccess;
 use aws_sdk_dynamodb::config::Credentials;
@@ -30,7 +30,7 @@ use domain::monthly_summary::MonthlySummary;
 use domain::partner::Partner;
 use domain::supporting_document::{LiveSupportingDocument, SupportingDocument};
 use domain::tag::Tag;
-use domain::transaction::{Revision, Transaction};
+use domain::transaction::{AnyTransaction, Revision};
 
 use crate::item::{Item, number, s};
 use crate::own::{ACCOUNT_TITLES, PARTNERS, TAGS};
@@ -249,7 +249,10 @@ impl Books for DynamoDbBooks {
         })
     }
 
-    async fn transaction(&self, id: &TransactionId) -> Result<Option<Transaction>, StorageError> {
+    async fn transaction(
+        &self,
+        id: &TransactionId,
+    ) -> Result<Option<AnyTransaction>, StorageError> {
         let item = self.get(transactions::sk(id)).await?;
         item.as_ref().map(transactions::transaction).transpose()
     }
@@ -273,6 +276,13 @@ impl Books for DynamoDbBooks {
 
     async fn write_transaction(&self, write: &TransactionWrite) -> Result<(), WriteError> {
         self.write(write).await
+    }
+
+    async fn write_system_transaction(
+        &self,
+        write: &SystemTransactionWrite,
+    ) -> Result<(), WriteError> {
+        self.write_system(write).await
     }
 
     async fn add_upload(&self, document: &LiveSupportingDocument) -> Result<(), CreateError> {

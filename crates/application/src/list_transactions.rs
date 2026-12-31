@@ -1,6 +1,6 @@
 use chrono::NaiveDate;
 use domain::ids::{AccountTitleId, PartnerId, TagId, TenantId};
-use domain::transaction::LiveTransaction;
+use domain::transaction::AnyLiveTransaction;
 
 use crate::names::Names;
 use crate::ports::{Books, Ledger, Position, StorageError, TransactionQuery};
@@ -49,7 +49,7 @@ pub enum ListTransactionsError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransactionList {
-    pub transactions: Vec<LiveTransaction>,
+    pub transactions: Vec<AnyLiveTransaction>,
     /// Where the next page starts, if more transactions may follow.
     pub next: Option<Position>,
     pub names: Names,
@@ -118,8 +118,8 @@ mod tests {
             .iter()
             .map(|t| {
                 (
-                    t.current.content.date(),
-                    (1..=9).find(|&n| transaction_id(n) == t.id).unwrap(),
+                    t.content().date(),
+                    (1..=9).find(|&n| transaction_id(n) == *t.id()).unwrap(),
                 )
             })
             .collect()
