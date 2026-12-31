@@ -1,53 +1,41 @@
-use domain::ids::TransactionId;
 use domain::monthly_summary::summary_deltas;
-use domain::transaction::{SystemTransaction, Transaction, TransactionContent, reference_changes};
+use domain::transaction::{SystemTransactionSource, TransactionContent, reference_changes};
 
 use crate::change_transaction::years;
-use crate::ports::{
-    Books, ConflictError, SystemTransactionChange, TransactionChange, TransactionWrite,
-};
-use crate::record_transaction::{TransactionIdTakenError, WriteTransactionError, refusal};
+use crate::ports::{Books, SystemTransactionChange, TransactionChange, TransactionWrite};
+use crate::record_transaction::{WriteTransactionError, shared_refusal};
 
 use WriteTransactionError as E;
 
 pub(crate) async fn save_system_transaction<B: Books>(
     books: &B,
-    id: TransactionId,
+    source: SystemTransactionSource,
     content: TransactionContent,
-) -> Result<SystemTransaction, E> {
-    let read = system_transaction(books, &id).await?;
-    let saved = SystemTransaction { id, content };
-    if read.as_ref() != Some(&saved) {
-        let saved = saved.clone();
-        write(books, SystemTransactionChange::Save { read, saved }).await?;
-    }
-    Ok(saved)
+) -> Result<(), E> {
+    let read = books
+        .system_transaction(&source)
+        .await
+        .map_err(E::Storage)?;
+    let change = match read {
+        Some(read) if read.content == content => return Ok(()),
+        Some(read) => SystemTransactionChange::Replace { read, content },
+        None => SystemTransactionChange::Create { source, content },
+    };
+    write(books, change).await
 }
 
 pub(crate) async fn delete_system_transaction<B: Books>(
     books: &B,
-    id: &TransactionId,
+    source: &SystemTransactionSource,
 ) -> Result<(), E> {
-    match system_transaction(books, id).await? {
+    match books.system_transaction(source).await.map_err(E::Storage)? {
         Some(read) => write(books, SystemTransactionChange::Delete { read }).await,
         None => Ok(()),
     }
 }
 
-async fn system_transaction<B: Books>(
-    books: &B,
-    id: &TransactionId,
-) -> Result<Option<SystemTransaction>, E> {
-    match books.transaction(id).await.map_err(E::Storage)? {
-        None => Ok(None),
-        Some(Transaction::System(system)) => Ok(Some(system)),
-        Some(Transaction::User(_)) => Err(E::IdTaken(TransactionIdTakenError { id: id.clone() })),
-    }
-}
-
 async fn write<B: Books>(books: &B, change: SystemTransactionChange) -> Result<(), E> {
-    let (before, after) = change.transition();
-    let (previous, next) = (before.map(|t| &t.content), after.map(|t| &t.content));
+    let (previous, next) = change.contents();
     let dates = [previous, next].into_iter().flatten().map(|c| c.date());
     let write = TransactionWrite {
         years: years(books, dates).await?,
@@ -57,10 +45,7 @@ async fn write<B: Books>(books: &B, change: SystemTransactionChange) -> Result<(
     };
     match books.write_transaction(&write).await {
         Ok(()) => Ok(()),
-        Err(error) => Err(match refusal(books, write.change.id(), None, error).await {
-            E::IdTaken(_) => E::Conflict(ConflictError),
-            error => error,
-        }),
+        Err(error) => Err(shared_refusal(books, error).await),
     }
 }
 
@@ -69,7 +54,7 @@ mod tests {
     use domain::fiscal_year::{ConsumptionTaxMethod, OpenFiscalYear};
     use domain::ids::{FiscalYearId, RevisionNumber, UserId};
     use domain::monthly_summary::Month;
-    use domain::transaction::LiveTransaction;
+    use domain::transaction::{LiveTransaction, SystemTransaction, Transaction};
 
     use super::*;
     use crate::change_transaction::{delete_transaction, update_transaction};
@@ -78,16 +63,23 @@ mod tests {
     use crate::general_ledger::get_general_ledger;
     use crate::get_transaction::get_transaction;
     use crate::list_transactions::{Limit, TransactionFilter, list_transactions};
-    use crate::ports::Ledger;
+    use crate::ports::{ConflictError, Ledger};
     use crate::record_transaction::tests::{
-        add_partner, alice, at, day, id_of, ledger, record, record_as, stored, supplies,
-        transaction_id,
+        add_partner, alice, at, day, id_of, ledger, record_as, supplies, transaction_id,
     };
-    use crate::record_transaction::{ContentInput, SystemTransactionError, content};
+    use crate::record_transaction::{
+        ContentInput, SystemTransactionError, TransactionIdTakenError, content,
+    };
 
     async fn books(ledger: &InMemoryLedger) -> InMemoryBooks {
         let access = alice().require_member(&tenant(TENANT_A)).unwrap();
         ledger.open(&access).await.unwrap()
+    }
+
+    fn source() -> SystemTransactionSource {
+        SystemTransactionSource::HouseholdApportionment {
+            year: FiscalYearId::new(2026),
+        }
     }
 
     async fn supplies_content(
@@ -101,7 +93,8 @@ mod tests {
 
     async fn save(books: &InMemoryBooks, month: u32, amount: i64) -> Result<SystemTransaction, E> {
         let content = supplies_content(books, month, amount).await;
-        save_system_transaction(books, transaction_id(1), content).await
+        save_system_transaction(books, source(), content).await?;
+        Ok(books.system_transaction(&source()).await.unwrap().unwrap())
     }
 
     fn debited(ledger: &InMemoryLedger, month: u32) -> i64 {
@@ -126,7 +119,7 @@ mod tests {
             &ledger,
             &alice(),
             &tenant(TENANT_A),
-            transaction_id(1),
+            saved.id.clone(),
             base,
             with_partner,
             at(2),
@@ -136,19 +129,19 @@ mod tests {
             &ledger,
             &alice(),
             &tenant(TENANT_A),
-            transaction_id(1),
+            saved.id.clone(),
             base,
             at(2),
         )
         .await;
 
         let refused = Err(E::SystemTransaction(SystemTransactionError {
-            id: transaction_id(1),
+            id: saved.id.clone(),
         }));
         assert_eq!(updated, refused);
         assert_eq!(deleted, refused);
         assert_eq!(
-            books.transaction(&transaction_id(1)).await.unwrap(),
+            books.transaction(&saved.id).await.unwrap(),
             Some(Transaction::System(saved))
         );
     }
@@ -165,9 +158,7 @@ mod tests {
         save(&books, 2, 1_200).await.unwrap();
         assert_eq!(totals(), (0, 1_200));
         for _ in 0..2 {
-            delete_system_transaction(&books, &transaction_id(1))
-                .await
-                .unwrap();
+            delete_system_transaction(&books, &source()).await.unwrap();
             assert_eq!(totals(), (0, 0));
         }
         save(&books, 1, 500).await.unwrap();
@@ -184,7 +175,7 @@ mod tests {
             .await
             .unwrap();
 
-        let found = get_transaction(&ledger, &alice(), &tenant_id, transaction_id(1))
+        let found = get_transaction(&ledger, &alice(), &tenant_id, system.id.clone())
             .await
             .unwrap();
         let filter = TransactionFilter {
@@ -214,38 +205,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn never_replaces_or_deletes_a_users_transaction() {
-        let ledger = ledger();
-        let books = books(&ledger).await;
-        let recorded = record(&ledger, supplies(day(2026, 1, 15), 1_000))
-            .await
-            .unwrap();
-
-        let saved = save(&books, 1, 1_000).await;
-        let deleted = delete_system_transaction(&books, &transaction_id(1)).await;
-
-        let taken = E::IdTaken(TransactionIdTakenError {
-            id: transaction_id(1),
-        });
-        assert_eq!(saved, Err(taken.clone()));
-        assert_eq!(deleted, Err(taken));
-        assert_eq!(stored(&ledger, &transaction_id(1)).await, Some(recorded));
-    }
-
-    #[tokio::test]
     async fn refuses_a_user_recording_under_the_id_of_a_system_transaction() {
         let ledger = ledger();
         let books = books(&ledger).await;
-        let taken = Err(E::IdTaken(TransactionIdTakenError {
-            id: transaction_id(1),
-        }));
+        let id = save(&books, 1, 1_000).await.unwrap().id;
+        let taken = Err(E::IdTaken(TransactionIdTakenError { id: id.clone() }));
 
-        save(&books, 1, 1_000).await.unwrap();
-        let while_live = record(&ledger, supplies(day(2026, 1, 15), 1_000)).await;
-        delete_system_transaction(&books, &transaction_id(1))
-            .await
-            .unwrap();
-        let once_deleted = record(&ledger, supplies(day(2026, 1, 15), 1_000)).await;
+        let while_live = record_as(&ledger, id.clone(), supplies(day(2026, 1, 15), 1_000)).await;
+        delete_system_transaction(&books, &source()).await.unwrap();
+        let once_deleted = record_as(&ledger, id, supplies(day(2026, 1, 15), 1_000)).await;
 
         assert_eq!(while_live, taken);
         assert_eq!(once_deleted, taken);
@@ -258,16 +226,17 @@ mod tests {
         let read = save(&books, 1, 1_000).await.unwrap();
         save(&books, 1, 1_200).await.unwrap();
 
-        let saved = SystemTransaction {
-            id: transaction_id(1),
-            content: supplies_content(&books, 1, 1_500).await,
+        let content = supplies_content(&books, 1, 1_500).await;
+        let created = SystemTransactionChange::Create {
+            source: source(),
+            content: content.clone(),
         };
-        let save_over = |read| SystemTransactionChange::Save {
-            read,
-            saved: saved.clone(),
+        let replaced = SystemTransactionChange::Replace {
+            read: read.clone(),
+            content,
         };
-        let replaced = write(&books, save_over(Some(read.clone()))).await;
-        let created = write(&books, save_over(None)).await;
+        let created = write(&books, created).await;
+        let replaced = write(&books, replaced).await;
         let deleted = write(&books, SystemTransactionChange::Delete { read }).await;
 
         assert_eq!(replaced, Err(E::Conflict(ConflictError)));
@@ -286,7 +255,7 @@ mod tests {
         ledger.put_fiscal_year(&tenant(TENANT_A), closed.into());
 
         let saved = save(&books, 1, 1_200).await;
-        let deleted = delete_system_transaction(&books, &transaction_id(1)).await;
+        let deleted = delete_system_transaction(&books, &source()).await;
 
         assert!(matches!(saved, Err(E::FiscalYearClosed(_))), "{saved:?}");
         assert!(

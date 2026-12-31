@@ -28,7 +28,8 @@
 //! A system transaction's item, at the same sort key, holds the attributes of
 //! its content (`date` to `supporting_document_ids`), those a transaction's item
 //! adds, and `system` (boolean, true), which no user's transaction has. It has
-//! no revision items.
+//! no revision items. Its ID is derived from its source, which is how it is
+//! found again ([`system_transaction_id`]).
 //!
 //! A month's summary, at sort key `MS#<YYYY-MM>`, holds one number attribute
 //! per account title and side, `debit#<account title ID>` and
@@ -80,8 +81,9 @@ use domain::money::{MonetaryAmount, PositiveMonetaryAmount};
 use domain::monthly_summary::{AccountTitleTotals, Month, MonthlySummary, SideTotals};
 use domain::transaction::{
     DeletedUserTransaction, Line, LineSides, LiveTransaction, LiveUserTransaction, Revision, Side,
-    SystemTransaction, Transaction, TransactionContent, UserTransaction,
+    SystemTransaction, SystemTransactionSource, Transaction, TransactionContent, UserTransaction,
 };
+use uuid::Uuid;
 
 use crate::item::{Item, list, malformed, number, s, string};
 use crate::own::{ACCOUNT_TITLES, PARTNERS, TAGS};
@@ -93,6 +95,21 @@ pub(crate) const LIVE_BY_DATE: &str = "live_by_date";
 const MAX_ACTIONS: usize = 100;
 
 const PREFIX: &str = "TX#";
+
+/// The namespace of the IDs of system transactions.
+const SYSTEM_TRANSACTIONS: Uuid = Uuid::from_u128(0x5d1b_3c0e_7f42_4a6b_9e58_c2a7_146f_d093);
+
+/// The ID of the system transaction made from `source`. A stored one is found
+/// by it, so what a source derives never changes.
+fn system_transaction_id(source: &SystemTransactionSource) -> TransactionId {
+    let name = match source {
+        SystemTransactionSource::HouseholdApportionment { year } => {
+            format!("householdApportionment/{}", year.year())
+        }
+    };
+    TransactionId::new(Uuid::new_v5(&SYSTEM_TRANSACTIONS, name.as_bytes()).to_string())
+        .expect("the uuid crate spells a UUID lowercase and hyphenated")
+}
 
 /// One action of a write, with what a failure of its condition refuses.
 type Action = (TransactWriteItem, Option<WriteError>);
@@ -268,8 +285,12 @@ impl DynamoDbBooks {
         item
     }
 
-    fn system_transaction_item(&self, transaction: &SystemTransaction, live: bool) -> Item {
-        let SystemTransaction { id, content } = transaction;
+    fn system_transaction_item(
+        &self,
+        id: &TransactionId,
+        content: &TransactionContent,
+        live: bool,
+    ) -> Item {
         let mut item = self.key(sk(id));
         item.extend(content_attributes(content));
         item.extend(standing_attributes(id, content, live));
@@ -305,25 +326,31 @@ impl DynamoDbBooks {
 
     fn system_put(&self, change: &SystemTransactionChange) -> Result<Action, BuildError> {
         let item = match change {
-            SystemTransactionChange::Save { saved, .. } => {
-                self.system_transaction_item(saved, true)
+            SystemTransactionChange::Create { source, content } => {
+                self.system_transaction_item(&system_transaction_id(source), content, true)
             }
-            SystemTransactionChange::Delete { read } => self.system_transaction_item(read, false),
+            SystemTransactionChange::Replace { read, content } => {
+                self.system_transaction_item(&read.id, content, true)
+            }
+            SystemTransactionChange::Delete { read } => {
+                self.system_transaction_item(&read.id, &read.content, false)
+            }
         };
         let put = Put::builder()
             .table_name(&self.table_name)
             .set_item(Some(item));
-        let (put, refusal) = match change.transition().0 {
-            None => (
+        let (put, refusal) = match change {
+            SystemTransactionChange::Create { .. } => (
                 put.condition_expression(NO_LIVE_SYSTEM_TRANSACTION)
                     .expression_attribute_names("#system", "system")
                     .expression_attribute_values(":true", AttributeValue::Bool(true)),
                 WriteError::Exists,
             ),
-            Some(read) => (
-                if_unchanged(put, &self.system_transaction_item(read, true)),
-                WriteError::Stale,
-            ),
+            SystemTransactionChange::Replace { read, .. }
+            | SystemTransactionChange::Delete { read } => {
+                let read = self.system_transaction_item(&read.id, &read.content, true);
+                (if_unchanged(put, &read), WriteError::Stale)
+            }
         };
         Ok((
             TransactWriteItem::builder().put(put.build()?).build(),
@@ -458,6 +485,23 @@ impl DynamoDbBooks {
             .set_expression_attribute_values(Some(values))
             .build()?;
         Ok(TransactWriteItem::builder().update(update).build())
+    }
+
+    pub(crate) async fn system_transaction_of(
+        &self,
+        source: &SystemTransactionSource,
+    ) -> Result<Option<SystemTransaction>, StorageError> {
+        let Some(item) = self.get(sk(&system_transaction_id(source))).await? else {
+            return Ok(None);
+        };
+        match transaction(&item)? {
+            Some(Transaction::System(system)) => Ok(Some(system)),
+            Some(Transaction::User(_)) => Err(malformed(
+                &item,
+                "a user transaction has the ID of a system transaction",
+            )),
+            None => Ok(None),
+        }
     }
 
     /// One page of the live transactions `query` selects, read from index
@@ -1248,6 +1292,12 @@ mod tests {
         );
     }
 
+    fn apportionment(year: i32) -> SystemTransactionSource {
+        SystemTransactionSource::HouseholdApportionment {
+            year: FiscalYearId::new(year),
+        }
+    }
+
     fn system(date: NaiveDate) -> SystemTransaction {
         SystemTransaction {
             id: transaction_id(1),
@@ -1256,8 +1306,7 @@ mod tests {
     }
 
     async fn sent_put(change: SystemTransactionChange) -> Put {
-        let (before, after) = change.transition();
-        let (previous, next) = (before.map(|t| &t.content), after.map(|t| &t.content));
+        let (previous, next) = change.contents();
         let write = TransactionWrite {
             years: vec![year()],
             summary_deltas: summary_deltas(previous, next),
@@ -1272,21 +1321,58 @@ mod tests {
         actions[0].put().unwrap().clone()
     }
 
-    #[tokio::test]
-    async fn saves_a_system_transaction_without_a_revision_and_reads_it_back() {
-        let saved = system(date(1, 15));
+    /// Books whose only stored item is `item`, whatever its key's tenant.
+    async fn holding(item: Item) -> DynamoDbBooks {
+        let found = mock!(aws_sdk_dynamodb::Client::get_item).then_output(move || {
+            GetItemOutput::builder()
+                .set_item(Some(item.clone()))
+                .build()
+        });
+        books(&[&found]).await
+    }
 
-        let put = sent_put(SystemTransactionChange::Save {
-            read: None,
-            saved: saved.clone(),
+    #[tokio::test]
+    async fn creates_a_system_transaction_without_a_revision_and_finds_it_by_its_source() {
+        let source = apportionment(2026);
+
+        let put = sent_put(SystemTransactionChange::Create {
+            source: source.clone(),
+            content: content(date(1, 15)),
         })
         .await;
 
         assert_eq!(put.condition_expression(), Some(NO_LIVE_SYSTEM_TRANSACTION));
         assert!(!put.item().contains_key("revision"));
-        assert_eq!(
-            transaction(put.item()),
-            Ok(Some(Transaction::System(saved)))
+        let sk = put.item()["sk"].clone();
+        let item = put.item().clone();
+        let found = mock!(aws_sdk_dynamodb::Client::get_item)
+            .match_requests(move |req| req.key().unwrap()["sk"] == sk)
+            .then_output(move || {
+                GetItemOutput::builder()
+                    .set_item(Some(item.clone()))
+                    .build()
+            });
+        let found = books(&[&found]).await.system_transaction(&source).await;
+        assert_eq!(found.unwrap().unwrap().content, content(date(1, 15)));
+    }
+
+    #[test]
+    fn gives_each_source_an_id_of_its_own() {
+        assert_ne!(
+            system_transaction_id(&apportionment(2025)),
+            system_transaction_id(&apportionment(2026))
+        );
+    }
+
+    #[tokio::test]
+    async fn fails_rather_than_taking_a_user_transaction_for_the_systems() {
+        let books = holding(indexed(1, date(1, 15)).await).await;
+
+        assert!(
+            books
+                .system_transaction(&apportionment(2026))
+                .await
+                .is_err()
         );
     }
 
@@ -1306,16 +1392,19 @@ mod tests {
     async fn replaces_a_system_transaction_only_while_every_attribute_is_as_read() {
         let read = system(date(1, 15));
 
-        let put = sent_put(SystemTransactionChange::Save {
-            read: Some(read.clone()),
-            saved: system(date(2, 1)),
+        let put = sent_put(SystemTransactionChange::Replace {
+            read: read.clone(),
+            content: content(date(2, 1)),
         })
         .await;
 
         let condition = put.condition_expression().unwrap();
         let names = put.expression_attribute_names().unwrap();
         let mut compared = put.expression_attribute_values().unwrap().clone();
-        for (name, value) in books(&[]).await.system_transaction_item(&read, true) {
+        for (name, value) in books(&[])
+            .await
+            .system_transaction_item(&read.id, &read.content, true)
+        {
             if name == "tenant_id" || name == "sk" {
                 continue;
             }

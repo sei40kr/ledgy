@@ -29,7 +29,7 @@ A **Transaction** a **Member** recorded. A Member may correct or delete it, and 
 _Avoid_: Manual transaction, ordinary transaction
 
 **System Transaction**:
-A **Transaction** Ledgy made on its own. No **Member** changes anything about it, its **Partners**, **Tags**, and **Supporting Documents** included. It has no **Revisions**: when Ledgy changes it, the new content replaces the old. In the balances and the ledgers it counts like any other Transaction.
+A **Transaction** Ledgy made on its own. No **Member** changes anything about it, its **Partners**, **Tags**, and **Supporting Documents** included. It has no **Revisions**: when Ledgy changes it, the new content replaces the old. It is made from one source, such as the household apportionment (家事按分) of a **Fiscal Year**, and a source has at most one. In the balances and the ledgers it counts like any other Transaction.
 _Avoid_: Automatic journal entry, generated transaction, locked transaction
 
 **Line**:

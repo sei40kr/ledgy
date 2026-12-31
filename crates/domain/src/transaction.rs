@@ -4,7 +4,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 
 use crate::account_title::{PurchaseTaxCategory, SalesTaxCategory, TaxCategory};
 use crate::ids::{
-    AccountTitleId, AssetAccountTitleId, EquityAccountTitleId, ExpenseAccountTitleId,
+    AccountTitleId, AssetAccountTitleId, EquityAccountTitleId, ExpenseAccountTitleId, FiscalYearId,
     LiabilityAccountTitleId, PartnerId, RevenueAccountTitleId, RevisionNumber,
     SupportingDocumentId, TagId, TransactionId, UserId,
 };
@@ -443,6 +443,13 @@ impl LiveUserTransaction {
             self.update(self.current.content.clone(), recorded_by, recorded_at);
         DeletedUserTransaction { id, current }
     }
+}
+
+/// What a system transaction is made from. Ledgy keeps at most one system
+/// transaction for each source.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SystemTransactionSource {
+    HouseholdApportionment { year: FiscalYearId },
 }
 
 /// A transaction Ledgy made on its own, which no user updates or deletes. It

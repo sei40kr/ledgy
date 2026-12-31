@@ -30,7 +30,7 @@ use domain::monthly_summary::MonthlySummary;
 use domain::partner::Partner;
 use domain::supporting_document::{LiveSupportingDocument, SupportingDocument};
 use domain::tag::Tag;
-use domain::transaction::{Revision, Transaction};
+use domain::transaction::{Revision, SystemTransaction, SystemTransactionSource, Transaction};
 
 use crate::item::{Item, number, s};
 use crate::own::{ACCOUNT_TITLES, PARTNERS, TAGS};
@@ -268,6 +268,13 @@ impl Books for DynamoDbBooks {
     async fn transaction(&self, id: &TransactionId) -> Result<Option<Transaction>, StorageError> {
         let item = self.get(transactions::sk(id)).await?;
         item.as_ref().map_or(Ok(None), transactions::transaction)
+    }
+
+    async fn system_transaction(
+        &self,
+        source: &SystemTransactionSource,
+    ) -> Result<Option<SystemTransaction>, StorageError> {
+        self.system_transaction_of(source).await
     }
 
     async fn revisions(&self, id: &TransactionId) -> Result<Vec<Revision>, StorageError> {

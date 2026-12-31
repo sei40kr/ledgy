@@ -18,8 +18,8 @@ use domain::partner::Partner;
 use domain::supporting_document::{LiveSupportingDocument, SupportingDocument};
 use domain::tag::Tag;
 use domain::transaction::{
-    LiveTransaction, LiveUserTransaction, OwnReferences, Revision, SystemTransaction, Transaction,
-    UserTransaction,
+    LiveTransaction, LiveUserTransaction, OwnReferences, Revision, SystemTransaction,
+    SystemTransactionSource, Transaction, UserTransaction,
 };
 
 use crate::ports::{
@@ -42,6 +42,8 @@ struct State {
     transactions: BTreeMap<(TenantId, TransactionId), Vec<Revision>>,
     /// Whether each stored transaction is deleted.
     deleted: BTreeMap<(TenantId, TransactionId), bool>,
+    /// The ID of the system transaction of each source that ever had one.
+    system_transaction_ids: BTreeMap<(TenantId, SystemTransactionSource), TransactionId>,
     /// Each stored system transaction, `None` once deleted.
     system_transactions: BTreeMap<(TenantId, TransactionId), Option<SystemTransaction>>,
     summaries: BTreeMap<(TenantId, Month), AccountTitleTotals>,
@@ -261,6 +263,16 @@ impl State {
         })
     }
 
+    fn system_transaction(
+        &self,
+        tenant_id: &TenantId,
+        source: &SystemTransactionSource,
+    ) -> Option<SystemTransaction> {
+        let source = (tenant_id.clone(), source.clone());
+        let id = self.system_transaction_ids.get(&source)?;
+        self.system_transactions[&(tenant_id.clone(), id.clone())].clone()
+    }
+
     fn any(&self, key: &(TenantId, TransactionId)) -> Option<Transaction> {
         match self.system_transactions.get(key) {
             Some(system) => system.clone().map(Transaction::System),
@@ -316,10 +328,13 @@ impl State {
         tenant_id: &TenantId,
         change: &SystemTransactionChange,
     ) -> Option<WriteError> {
-        let stored = self.any(&(tenant_id.clone(), change.id().clone()));
-        match change.transition().0 {
-            None => stored.map(|_| WriteError::Exists),
-            Some(read) => {
+        match change {
+            SystemTransactionChange::Create { source, .. } => self
+                .system_transaction(tenant_id, source)
+                .map(|_| WriteError::Exists),
+            SystemTransactionChange::Replace { read, .. }
+            | SystemTransactionChange::Delete { read } => {
+                let stored = self.any(&(tenant_id.clone(), read.id.clone()));
                 (stored != Some(Transaction::System(read.clone()))).then_some(WriteError::Stale)
             }
         }
@@ -692,6 +707,14 @@ impl Books for InMemoryBooks {
         Ok(state.any(&(self.tenant_id.clone(), id.clone())))
     }
 
+    async fn system_transaction(
+        &self,
+        source: &SystemTransactionSource,
+    ) -> Result<Option<SystemTransaction>, StorageError> {
+        let state = self.state.lock().unwrap();
+        Ok(state.system_transaction(&self.tenant_id, source))
+    }
+
     async fn revisions(&self, id: &TransactionId) -> Result<Vec<Revision>, StorageError> {
         let state = self.state.lock().unwrap();
         let key = (self.tenant_id.clone(), id.clone());
@@ -772,17 +795,35 @@ impl Books for InMemoryBooks {
             return Err(refusal);
         }
         state.apply_effects(tenant_id, write);
-        let key = (tenant_id.clone(), write.change.id().clone());
         match &write.change {
             TransactionChange::User { transaction, .. } => {
+                let key = (tenant_id.clone(), transaction.id().clone());
                 let deleted = matches!(transaction, UserTransaction::Deleted(_));
                 state.deleted.insert(key.clone(), deleted);
                 let revisions = state.transactions.entry(key).or_default();
                 revisions.push(transaction.current().clone());
             }
             TransactionChange::System(change) => {
-                let stored = change.transition().1.cloned();
-                state.system_transactions.insert(key, stored);
+                let id = match change {
+                    SystemTransactionChange::Create { source, .. } => {
+                        let n = state.system_transaction_ids.len();
+                        let source = (tenant_id.clone(), source.clone());
+                        let new = || {
+                            TransactionId::new(format!("ffffffff-0000-4000-8000-{n:012x}")).unwrap()
+                        };
+                        let ids = &mut state.system_transaction_ids;
+                        ids.entry(source).or_insert_with(new).clone()
+                    }
+                    SystemTransactionChange::Replace { read, .. }
+                    | SystemTransactionChange::Delete { read } => read.id.clone(),
+                };
+                let stored = change.contents().1.map(|content| SystemTransaction {
+                    id: id.clone(),
+                    content: content.clone(),
+                });
+                state
+                    .system_transactions
+                    .insert((tenant_id.clone(), id), stored);
             }
         }
         Ok(())

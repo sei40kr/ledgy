@@ -323,22 +323,26 @@ pub(crate) async fn commit<B: Books>(
     }
 }
 
-/// The refusal of a write to transaction `id`, which the storage turned down
-/// with `error`. `based_on` is the revision it was based on, if any. A
-/// failed condition is checked again against what is stored now, so the
-/// refusal names what changed; if that check passes, another write won.
-pub(crate) async fn refusal<B: Books>(
+/// The refusal of a write to user transaction `id`, which the storage turned
+/// down with `error`. `based_on` is the revision it was based on, if any.
+async fn refusal<B: Books>(
     books: &B,
     id: &TransactionId,
     based_on: Option<RevisionNumber>,
     error: WriteError,
 ) -> E {
+    match (error, based_on) {
+        (WriteError::Exists, _) => E::IdTaken(TransactionIdTakenError { id: id.clone() }),
+        (WriteError::Stale, Some(base)) => or_conflict(current(books, id, base).await),
+        (error, _) => shared_refusal(books, error).await,
+    }
+}
+
+/// The refusal of a write to a transaction of either kind. A failed condition
+/// is checked again against what is stored now, so the refusal names what
+/// changed; if that check passes, another write won.
+pub(crate) async fn shared_refusal<B: Books>(books: &B, error: WriteError) -> E {
     match error {
-        WriteError::Exists => E::IdTaken(TransactionIdTakenError { id: id.clone() }),
-        WriteError::Stale => match based_on {
-            Some(base) => or_conflict(current(books, id, base).await),
-            None => E::Conflict(ConflictError),
-        },
         WriteError::FiscalYearChanged(id) => or_conflict(open_year(books, id).await),
         WriteError::AccountTitleDeleted(id) => {
             E::AccountTitleNotFound(AccountTitleNotFoundError { id })
@@ -349,7 +353,7 @@ pub(crate) async fn refusal<B: Books>(
             E::SupportingDocumentNotFound(SupportingDocumentNotFoundError { id })
         }
         WriteError::TooLarge => E::TooManyChanges(TooManyChangesError),
-        WriteError::Conflict => E::Conflict(ConflictError),
+        WriteError::Exists | WriteError::Stale | WriteError::Conflict => E::Conflict(ConflictError),
         WriteError::Storage(error) => E::Storage(error),
     }
 }
@@ -1059,7 +1063,7 @@ pub(crate) mod tests {
 
         let unmoved = refusal(
             &books,
-            write.change.id(),
+            &transaction_id(1),
             Some(RevisionNumber::FIRST),
             WriteError::Stale,
         )
@@ -1067,7 +1071,7 @@ pub(crate) mod tests {
         books.write_transaction(&write).await.unwrap();
         let moved = refusal(
             &books,
-            write.change.id(),
+            &transaction_id(1),
             Some(RevisionNumber::FIRST),
             WriteError::Stale,
         )
@@ -1090,21 +1094,14 @@ pub(crate) mod tests {
         let access = alice().require_member(&tenant(TENANT_A)).unwrap();
         let books = ledger.open(&access).await.unwrap();
         let open = OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt);
-        let write = change(
-            None,
-            record(&ledger, supplies(day(2026, 1, 15), 1))
-                .await
-                .unwrap(),
-            vec![open.clone()],
-        );
         let changed = WriteError::FiscalYearChanged(FiscalYearId::new(2026));
 
-        let still_open = refusal(&books, write.change.id(), None, changed.clone()).await;
+        let still_open = refusal(&books, &transaction_id(1), None, changed.clone()).await;
         ledger.put_fiscal_year(
             &tenant(TENANT_A),
             FiscalYear::from(open.close(UserId::new("bob").unwrap(), at(5))),
         );
-        let now_closed = refusal(&books, write.change.id(), None, changed).await;
+        let now_closed = refusal(&books, &transaction_id(1), None, changed).await;
 
         assert_eq!(still_open, E::Conflict(ConflictError));
         assert_eq!(

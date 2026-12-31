@@ -13,7 +13,8 @@ use domain::partner::Partner;
 use domain::supporting_document::{LiveSupportingDocument, SupportingDocument};
 use domain::tag::Tag;
 use domain::transaction::{
-    LiveTransaction, ReferenceChanges, Revision, SystemTransaction, Transaction, UserTransaction,
+    LiveTransaction, ReferenceChanges, Revision, SystemTransaction, SystemTransactionSource,
+    Transaction, TransactionContent, UserTransaction,
 };
 
 use crate::principal::TenantAccess;
@@ -179,6 +180,12 @@ pub trait Books: Send + Sync {
         &self,
         id: &TransactionId,
     ) -> impl Future<Output = Result<Option<Transaction>, StorageError>> + Send;
+
+    /// The system transaction made from `source`, if any that is not deleted.
+    fn system_transaction(
+        &self,
+        source: &SystemTransactionSource,
+    ) -> impl Future<Output = Result<Option<SystemTransaction>, StorageError>> + Send;
 
     /// Every revision of the transaction with this ID, oldest first. A system
     /// transaction has none.
@@ -371,41 +378,32 @@ pub enum TransactionChange {
     System(SystemTransactionChange),
 }
 
-impl TransactionChange {
-    pub fn id(&self) -> &TransactionId {
-        match self {
-            Self::User { transaction, .. } => transaction.id(),
-            Self::System(change) => change.id(),
-        }
-    }
-}
-
 /// What a write does to a system transaction. `read` is the transaction as
 /// read before the write, which is refused if that changed since.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SystemTransactionChange {
-    Save {
-        read: Option<SystemTransaction>,
-        saved: SystemTransaction,
+    /// Creates the transaction of a source that has none. The storage gives it
+    /// its ID.
+    Create {
+        source: SystemTransactionSource,
+        content: TransactionContent,
     },
-    /// A soft delete. Saving the transaction again undoes it.
+    Replace {
+        read: SystemTransaction,
+        content: TransactionContent,
+    },
+    /// A soft delete, after which the source has no transaction.
     Delete { read: SystemTransaction },
 }
 
 impl SystemTransactionChange {
-    pub fn id(&self) -> &TransactionId {
+    /// The content before the change and after it, `None` where there is no
+    /// transaction.
+    pub fn contents(&self) -> (Option<&TransactionContent>, Option<&TransactionContent>) {
         match self {
-            Self::Save { saved, .. } => &saved.id,
-            Self::Delete { read } => &read.id,
-        }
-    }
-
-    /// The transaction before the change and after it, `None` where there is
-    /// none.
-    pub fn transition(&self) -> (Option<&SystemTransaction>, Option<&SystemTransaction>) {
-        match self {
-            Self::Save { read, saved } => (read.as_ref(), Some(saved)),
-            Self::Delete { read } => (Some(read), None),
+            Self::Create { content, .. } => (None, Some(content)),
+            Self::Replace { read, content } => (Some(&read.content), Some(content)),
+            Self::Delete { read } => (Some(&read.content), None),
         }
     }
 }
