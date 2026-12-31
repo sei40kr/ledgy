@@ -26,8 +26,7 @@ use crate::change_partner::PartnerNotFoundError;
 use crate::change_tag::TagNotFoundError;
 use crate::download_supporting_document::SupportingDocumentNotFoundError;
 use crate::ports::{
-    Books, ConflictError, Ledger, OwnItems, StorageError, TransactionChange, TransactionWrite,
-    WriteError,
+    Books, ConflictError, Ledger, OwnItems, StorageError, TransactionWrite, WriteError,
 };
 use crate::principal::{NotAMemberError, Principal};
 
@@ -138,7 +137,7 @@ pub async fn record_transaction<L: Ledger>(
     let year = open_year(&books, FiscalYearId::of(content.date())).await?;
     let recorded: UserTransaction =
         LiveUserTransaction::create(id, content, principal.user_id().clone(), at).into();
-    match commit(&books, None, recorded.clone(), vec![year]).await {
+    match commit(&books, change(None, recorded.clone(), vec![year])).await {
         Err(E::IdTaken(_)) => retried(&books, &recorded).await,
         result => result,
     }
@@ -283,7 +282,7 @@ pub(crate) async fn current<B: Books>(
 /// The write that makes `transaction` current over `read`, the transaction as
 /// read before (`None` when `transaction` is new), in the fiscal years
 /// `years` of its dates before and after.
-fn change(
+pub(crate) fn change(
     read: Option<&LiveUserTransaction>,
     transaction: UserTransaction,
     years: Vec<OpenFiscalYear>,
@@ -296,42 +295,29 @@ fn change(
     let summary_deltas = summary_deltas(previous, next);
     let references = reference_changes(previous, next);
     TransactionWrite {
-        change: TransactionChange::User {
-            based_on: read.map(|read| read.current.number),
-            transaction,
-        },
+        based_on: read.map(|read| read.current.number),
+        transaction,
         years,
         summary_deltas,
         references,
     }
 }
 
-/// Applies the [`change`] these describe, returning `transaction`.
+/// Applies `write`, returning its transaction.
 pub(crate) async fn commit<B: Books>(
     books: &B,
-    read: Option<&LiveUserTransaction>,
-    transaction: UserTransaction,
-    years: Vec<OpenFiscalYear>,
+    write: TransactionWrite,
 ) -> Result<UserTransaction, E> {
-    let write = change(read, transaction.clone(), years);
     match books.write_transaction(&write).await {
-        Ok(()) => Ok(transaction),
-        Err(error) => {
-            let based_on = read.map(|read| read.current.number);
-            Err(refusal(books, transaction.id(), based_on, error).await)
-        }
+        Ok(()) => Ok(write.transaction),
+        Err(error) => Err(refusal(books, &write, error).await),
     }
 }
 
-/// The refusal of a write to user transaction `id`, which the storage turned
-/// down with `error`. `based_on` is the revision it was based on, if any.
-async fn refusal<B: Books>(
-    books: &B,
-    id: &TransactionId,
-    based_on: Option<RevisionNumber>,
-    error: WriteError,
-) -> E {
-    match (error, based_on) {
+/// The refusal of `write`, which the storage turned down with `error`.
+async fn refusal<B: Books>(books: &B, write: &TransactionWrite, error: WriteError) -> E {
+    let id = write.transaction.id();
+    match (error, write.based_on) {
         (WriteError::Exists, _) => E::IdTaken(TransactionIdTakenError { id: id.clone() }),
         (WriteError::Stale, Some(base)) => or_conflict(current(books, id, base).await),
         (error, _) => shared_refusal(books, error).await,
@@ -1061,21 +1047,9 @@ pub(crate) mod tests {
         let access = alice().require_member(&tenant(TENANT_A)).unwrap();
         let books = ledger.open(&access).await.unwrap();
 
-        let unmoved = refusal(
-            &books,
-            &transaction_id(1),
-            Some(RevisionNumber::FIRST),
-            WriteError::Stale,
-        )
-        .await;
+        let unmoved = refusal(&books, &write, WriteError::Stale).await;
         books.write_transaction(&write).await.unwrap();
-        let moved = refusal(
-            &books,
-            &transaction_id(1),
-            Some(RevisionNumber::FIRST),
-            WriteError::Stale,
-        )
-        .await;
+        let moved = refusal(&books, &write, WriteError::Stale).await;
 
         assert_eq!(unmoved, E::Conflict(ConflictError));
         assert_eq!(
@@ -1094,14 +1068,21 @@ pub(crate) mod tests {
         let access = alice().require_member(&tenant(TENANT_A)).unwrap();
         let books = ledger.open(&access).await.unwrap();
         let open = OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt);
+        let write = change(
+            None,
+            record(&ledger, supplies(day(2026, 1, 15), 1))
+                .await
+                .unwrap(),
+            vec![open.clone()],
+        );
         let changed = WriteError::FiscalYearChanged(FiscalYearId::new(2026));
 
-        let still_open = refusal(&books, &transaction_id(1), None, changed.clone()).await;
+        let still_open = refusal(&books, &write, changed.clone()).await;
         ledger.put_fiscal_year(
             &tenant(TENANT_A),
             FiscalYear::from(open.close(UserId::new("bob").unwrap(), at(5))),
         );
-        let now_closed = refusal(&books, &transaction_id(1), None, changed).await;
+        let now_closed = refusal(&books, &write, changed).await;
 
         assert_eq!(still_open, E::Conflict(ConflictError));
         assert_eq!(

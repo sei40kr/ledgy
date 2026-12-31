@@ -11,7 +11,7 @@ use domain::transaction::UserTransaction;
 use crate::ports::{Books, Ledger};
 use crate::principal::Principal;
 use crate::record_transaction::{
-    ContentInput, WriteTransactionError, commit, content, current, open, open_year,
+    ContentInput, WriteTransactionError, change, commit, content, current, open, open_year,
 };
 
 /// Replaces the content of transaction `id`, whose current revision must be
@@ -35,7 +35,7 @@ pub async fn update_transaction<L: Ledger>(
     let content = content(input, &own)?;
     let years = years(&books, [read.current.content.date(), content.date()]).await?;
     let updated = read.update(content, principal.user_id().clone(), at);
-    commit(&books, Some(&read), updated.into(), years).await
+    commit(&books, change(Some(&read), updated.into(), years)).await
 }
 
 /// Soft-deletes transaction `id`, whose current revision must be `base` and
@@ -52,11 +52,11 @@ pub async fn delete_transaction<L: Ledger>(
     let read = current(&books, &id, base).await?;
     let years = years(&books, [read.current.content.date()]).await?;
     let deleted = read.delete(principal.user_id().clone(), at);
-    commit(&books, Some(&read), deleted.into(), years).await
+    commit(&books, change(Some(&read), deleted.into(), years)).await
 }
 
 /// The open fiscal years `dates` fall in, each once.
-pub(crate) async fn years<B: Books>(
+async fn years<B: Books>(
     books: &B,
     dates: impl IntoIterator<Item = NaiveDate>,
 ) -> Result<Vec<OpenFiscalYear>, WriteTransactionError> {

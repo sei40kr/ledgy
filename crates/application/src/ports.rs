@@ -13,8 +13,8 @@ use domain::partner::Partner;
 use domain::supporting_document::{LiveSupportingDocument, SupportingDocument};
 use domain::tag::Tag;
 use domain::transaction::{
-    LiveTransaction, ReferenceChanges, Revision, SystemTransaction, SystemTransactionSource,
-    Transaction, TransactionContent, UserTransaction,
+    LiveTransaction, ReferenceChanges, Revision, SystemTransactionSource, Transaction,
+    TransactionContent, UserTransaction,
 };
 
 use crate::principal::TenantAccess;
@@ -181,14 +181,6 @@ pub trait Books: Send + Sync {
         id: &TransactionId,
     ) -> impl Future<Output = Result<Option<Transaction>, StorageError>> + Send;
 
-    /// The system transaction made from `source` in `year`, if any that is not
-    /// deleted.
-    fn system_transaction(
-        &self,
-        year: FiscalYearId,
-        source: &SystemTransactionSource,
-    ) -> impl Future<Output = Result<Option<SystemTransaction>, StorageError>> + Send;
-
     /// Every revision of the transaction with this ID, oldest first. A system
     /// transaction has none.
     fn revisions(
@@ -212,6 +204,18 @@ pub trait Books: Send + Sync {
     fn write_transaction(
         &self,
         write: &TransactionWrite,
+    ) -> impl Future<Output = Result<(), WriteError>> + Send;
+
+    /// Makes `content`, dated in `year`, the content of the system transaction
+    /// made from `source` in `year`, or leaves the source without one when
+    /// `content` is `None`, whatever is stored before. The monthly summaries
+    /// and the references follow. Refused if `year`, as read open, changed
+    /// since.
+    fn set_system_transaction(
+        &self,
+        year: &OpenFiscalYear,
+        source: &SystemTransactionSource,
+        content: Option<&TransactionContent>,
     ) -> impl Future<Output = Result<(), WriteError>> + Send;
 
     /// Records the upload of the file `document` is to hold, only if the
@@ -356,58 +360,20 @@ pub struct TransactionPage {
     pub next: Option<Position>,
 }
 
-/// One write to a transaction, and what it does to the monthly summaries and
-/// to the references of the tenant's own items.
+/// One write to a user transaction: the revision it appends, and what that does
+/// to the monthly summaries and to the references of the tenant's own items.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransactionWrite {
-    pub change: TransactionChange,
+    /// The revision the write replaces as current, or `None` when it creates
+    /// the transaction.
+    pub based_on: Option<RevisionNumber>,
+    /// The transaction after the write, its new revision current.
+    pub transaction: UserTransaction,
     /// The fiscal years the transaction's dates fall in before and after the
     /// write, each as read open. The write is refused if any changed since.
     pub years: Vec<OpenFiscalYear>,
     pub summary_deltas: BTreeMap<Month, AccountTitleTotals>,
     pub references: ReferenceChanges,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TransactionChange {
-    User {
-        /// The revision the write replaces as current, or `None` when it
-        /// creates the transaction.
-        based_on: Option<RevisionNumber>,
-        /// The transaction after the write, its new revision current.
-        transaction: UserTransaction,
-    },
-    System(SystemTransactionChange),
-}
-
-/// What a write does to a system transaction. `read` is the transaction as
-/// read before the write, which is refused if that changed since.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SystemTransactionChange {
-    /// Creates the transaction of a source that has none in the fiscal year of
-    /// the content. The storage gives it its ID.
-    Create {
-        source: SystemTransactionSource,
-        content: TransactionContent,
-    },
-    Replace {
-        read: SystemTransaction,
-        content: TransactionContent,
-    },
-    /// A soft delete, after which the source has none in that fiscal year.
-    Delete { read: SystemTransaction },
-}
-
-impl SystemTransactionChange {
-    /// The content before the change and after it, `None` where there is no
-    /// transaction.
-    pub fn contents(&self) -> (Option<&TransactionContent>, Option<&TransactionContent>) {
-        match self {
-            Self::Create { content, .. } => (None, Some(content)),
-            Self::Replace { read, content } => (Some(&read.content), Some(content)),
-            Self::Delete { read } => (Some(&read.content), None),
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

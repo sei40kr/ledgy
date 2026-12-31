@@ -30,7 +30,7 @@ use domain::monthly_summary::MonthlySummary;
 use domain::partner::Partner;
 use domain::supporting_document::{LiveSupportingDocument, SupportingDocument};
 use domain::tag::Tag;
-use domain::transaction::{Revision, SystemTransaction, SystemTransactionSource, Transaction};
+use domain::transaction::{Revision, SystemTransactionSource, Transaction, TransactionContent};
 
 use crate::item::{Item, number, s};
 use crate::own::{ACCOUNT_TITLES, PARTNERS, TAGS};
@@ -270,14 +270,6 @@ impl Books for DynamoDbBooks {
         item.as_ref().map_or(Ok(None), transactions::transaction)
     }
 
-    async fn system_transaction(
-        &self,
-        year: FiscalYearId,
-        source: &SystemTransactionSource,
-    ) -> Result<Option<SystemTransaction>, StorageError> {
-        self.system_transaction_of(year, source).await
-    }
-
     async fn revisions(&self, id: &TransactionId) -> Result<Vec<Revision>, StorageError> {
         let items = self.query(&transactions::revisions_prefix(id)).await?;
         items.iter().map(transactions::revision).collect()
@@ -297,6 +289,15 @@ impl Books for DynamoDbBooks {
 
     async fn write_transaction(&self, write: &TransactionWrite) -> Result<(), WriteError> {
         self.write(write).await
+    }
+
+    async fn set_system_transaction(
+        &self,
+        year: &OpenFiscalYear,
+        source: &SystemTransactionSource,
+        content: Option<&TransactionContent>,
+    ) -> Result<(), WriteError> {
+        self.set_system(year, source, content).await
     }
 
     async fn add_upload(&self, document: &LiveSupportingDocument) -> Result<(), CreateError> {
