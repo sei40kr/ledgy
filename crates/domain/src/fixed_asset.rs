@@ -29,32 +29,21 @@ spellings!(FixedAssetKind {
     Intangible => "intangible",
 });
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum TangibleKind {
-    Building,
-    BuildingImprovement,
-    Structure,
-    Equipment,
-}
-
-impl From<TangibleKind> for FixedAssetKind {
-    fn from(kind: TangibleKind) -> Self {
-        match kind {
-            TangibleKind::Building => Self::Building,
-            TangibleKind::BuildingImprovement => Self::BuildingImprovement,
-            TangibleKind::Structure => Self::Structure,
-            TangibleKind::Equipment => Self::Equipment,
+impl FixedAssetKind {
+    fn is_tangible(self) -> bool {
+        match self {
+            Self::Building | Self::BuildingImprovement | Self::Structure | Self::Equipment => true,
+            Self::Intangible => false,
         }
     }
-}
 
-impl TangibleKind {
     /// 所得税法施行令120条 and 120条の2.
     fn allows_declining_balance(self, acquired_on: NaiveDate) -> bool {
         match self {
             Self::Building => acquired_on < day(1998, 4, 1),
             Self::BuildingImprovement | Self::Structure => acquired_on < day(2016, 4, 1),
             Self::Equipment => true,
+            Self::Intangible => false,
         }
     }
 }
@@ -152,77 +141,6 @@ impl DepreciationMethod {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum IntangibleDepreciationMethod {
-    StraightLine(UsefulLife),
-    LumpSum,
-    SmallAmount,
-}
-
-impl From<IntangibleDepreciationMethod> for DepreciationMethod {
-    fn from(method: IntangibleDepreciationMethod) -> Self {
-        match method {
-            IntangibleDepreciationMethod::StraightLine(life) => Self::StraightLine(life),
-            IntangibleDepreciationMethod::LumpSum => Self::LumpSum,
-            IntangibleDepreciationMethod::SmallAmount => Self::SmallAmount,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum KindAndMethod {
-    Tangible(TangibleKind, DepreciationMethod),
-    Intangible(IntangibleDepreciationMethod),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct IntangibleDecliningBalanceError;
-
-impl KindAndMethod {
-    pub fn new(
-        kind: FixedAssetKind,
-        method: DepreciationMethod,
-    ) -> Result<Self, IntangibleDecliningBalanceError> {
-        let tangible = |kind| Ok(Self::Tangible(kind, method));
-        match kind {
-            FixedAssetKind::Building => tangible(TangibleKind::Building),
-            FixedAssetKind::BuildingImprovement => tangible(TangibleKind::BuildingImprovement),
-            FixedAssetKind::Structure => tangible(TangibleKind::Structure),
-            FixedAssetKind::Equipment => tangible(TangibleKind::Equipment),
-            FixedAssetKind::Intangible => match method {
-                DepreciationMethod::StraightLine(life) => {
-                    Ok(IntangibleDepreciationMethod::StraightLine(life))
-                }
-                DepreciationMethod::DecliningBalance(_) => Err(IntangibleDecliningBalanceError),
-                DepreciationMethod::LumpSum => Ok(IntangibleDepreciationMethod::LumpSum),
-                DepreciationMethod::SmallAmount => Ok(IntangibleDepreciationMethod::SmallAmount),
-            }
-            .map(Self::Intangible),
-        }
-    }
-
-    pub fn kind(self) -> FixedAssetKind {
-        match self {
-            Self::Tangible(kind, _) => kind.into(),
-            Self::Intangible(_) => FixedAssetKind::Intangible,
-        }
-    }
-
-    pub fn method(self) -> DepreciationMethod {
-        match self {
-            Self::Tangible(_, method) => method,
-            Self::Intangible(method) => method.into(),
-        }
-    }
-
-    fn is_tangible(self) -> bool {
-        match self {
-            Self::Tangible(..) => true,
-            Self::Intangible(_) => false,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BusinessShare(u8);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,11 +165,12 @@ impl BusinessShare {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FixedAssetContent {
     pub name: Name,
-    pub kind_and_method: KindAndMethod,
+    pub kind: FixedAssetKind,
     pub account_title_id: AssetAccountTitleId,
     pub acquired_on: NaiveDate,
     pub in_service_on: NaiveDate,
     pub cost: PositiveMonetaryAmount,
+    pub method: DepreciationMethod,
     pub business_share: BusinessShare,
     pub disposed_on: Option<NaiveDate>,
 }
@@ -273,7 +192,7 @@ pub enum FixedAssetError {
         disposed_on: NaiveDate,
     },
     DecliningBalanceNotAllowed {
-        kind: TangibleKind,
+        kind: FixedAssetKind,
         acquired_on: NaiveDate,
     },
     SmallAmountNotInForce {
@@ -323,13 +242,15 @@ impl FixedAssetContent {
                 disposed_on,
             });
         }
-        if let KindAndMethod::Tangible(kind, DepreciationMethod::DecliningBalance(_)) =
-            self.kind_and_method
-            && !kind.allows_declining_balance(acquired_on)
+        let method = self.method.kind();
+        if method == MethodKind::DecliningBalance
+            && !self.kind.allows_declining_balance(acquired_on)
         {
-            return Err(FixedAssetError::DecliningBalanceNotAllowed { kind, acquired_on });
+            return Err(FixedAssetError::DecliningBalanceNotAllowed {
+                kind: self.kind,
+                acquired_on,
+            });
         }
-        let method = self.method().kind();
         // 租税特別措置法28条の2.
         let (from, until) = (day(2006, 4, 1), day(2029, 3, 31));
         if method == MethodKind::SmallAmount && !(from..=until).contains(&acquired_on) {
@@ -361,10 +282,6 @@ impl FixedAssetContent {
         }
     }
 
-    pub fn method(&self) -> DepreciationMethod {
-        self.kind_and_method.method()
-    }
-
     fn months_in_service(&self, year: i32) -> i64 {
         let first = month_index(self.in_service_on).max(year * 12);
         let december = year * 12 + 11;
@@ -377,7 +294,7 @@ impl FixedAssetContent {
     fn rule(&self) -> Rule {
         let before_2007_reform = self.acquired_on < day(2007, 4, 1);
         let before_2012_reform = self.acquired_on < day(2012, 4, 1);
-        match self.method() {
+        match self.method {
             DepreciationMethod::StraightLine(life) if before_2007_reform => {
                 Rule::OldStraightLine(rates(life).old_straight_line)
             }
@@ -398,17 +315,13 @@ impl FixedAssetContent {
 
     /// 備忘価額 (所得税法施行令134条).
     fn final_book_value(&self) -> i64 {
-        if self.kind_and_method.is_tangible() {
-            1
-        } else {
-            0
-        }
+        if self.kind.is_tangible() { 1 } else { 0 }
     }
 
     /// 所得税法施行令134条1項1号.
     fn old_accumulated_depreciation_limit(&self) -> i64 {
         let cost = self.cost.value();
-        if self.kind_and_method.is_tangible() {
+        if self.kind.is_tangible() {
             cost * 95 / 100
         } else {
             cost
@@ -417,7 +330,7 @@ impl FixedAssetContent {
 
     fn old_straight_line_base(&self) -> i64 {
         let cost = self.cost.value();
-        let residual_value = if self.kind_and_method.is_tangible() {
+        let residual_value = if self.kind.is_tangible() {
             cost / 10
         } else {
             0
@@ -428,7 +341,7 @@ impl FixedAssetContent {
     /// The value lost by an asset not used for the business before it entered
     /// service (所得税法施行令85条 and 135条).
     fn lost_while_idle(&self) -> i64 {
-        let Some(life) = self.method().useful_life() else {
+        let Some(life) = self.method.useful_life() else {
             return 0;
         };
         let years = (whole_months(self.acquired_on, self.in_service_on) + 6) / 12;
@@ -648,10 +561,7 @@ fn old_year(
 ) -> OldYear {
     let value_at_limit = asset.cost.value() - asset.old_accumulated_depreciation_limit();
     let first_year_of_equal_parts = 2008;
-    if asset.kind_and_method.is_tangible()
-        && opening <= value_at_limit
-        && year >= first_year_of_equal_parts
-    {
+    if asset.kind.is_tangible() && opening <= value_at_limit && year >= first_year_of_equal_parts {
         let floor = asset.final_book_value();
         return OldYear {
             annual: ceil_div(i128::from(value_at_limit - floor), 5),
@@ -670,7 +580,7 @@ fn old_year(
 
 pub fn depreciation(asset: &FixedAsset, year: FiscalYearId) -> Option<Depreciation> {
     let content = &asset.content;
-    let left_before = content.method() != DepreciationMethod::LumpSum
+    let left_before = content.method != DepreciationMethod::LumpSum
         && content
             .disposed_on
             .is_some_and(|disposed_on| FiscalYearId::of(disposed_on) < year);
@@ -696,7 +606,7 @@ pub fn depreciation(asset: &FixedAsset, year: FiscalYearId) -> Option<Depreciati
         .filter(|disposed_on| FiscalYearId::of(*disposed_on) <= year);
     Some(Depreciation {
         months_in_service: content
-            .method()
+            .method
             .useful_life()
             .map(|_| content.months_in_service(year.year())),
         asset_at_year_end,
@@ -736,7 +646,7 @@ pub fn check_full_year_small_amount_cap(
     let total: i64 = assets
         .iter()
         .map(FixedAsset::content)
-        .filter(|asset| asset.method() == DepreciationMethod::SmallAmount)
+        .filter(|asset| asset.method == DepreciationMethod::SmallAmount)
         .filter(|asset| FiscalYearId::of(asset.in_service_on) == year)
         .map(|asset| asset.cost.value())
         .sum();
@@ -842,11 +752,12 @@ mod tests {
     fn asset(cost: i64, method: DepreciationMethod, in_service: NaiveDate) -> FixedAssetContent {
         FixedAssetContent {
             name: Name::new("パソコン").unwrap(),
-            kind_and_method: KindAndMethod::Tangible(TangibleKind::Equipment, method),
+            kind: FixedAssetKind::Equipment,
             account_title_id: asset_title("工具器具備品"),
             acquired_on: in_service,
             in_service_on: in_service,
             cost: PositiveMonetaryAmount::new(MonetaryAmount::new(cost).unwrap()).unwrap(),
+            method,
             business_share: BusinessShare::new(100).unwrap(),
             disposed_on: None,
         }
@@ -1105,9 +1016,7 @@ mod tests {
     fn keeps_one_yen_of_a_tangible_asset_and_nothing_of_an_intangible_one() {
         let straight = DepreciationMethod::StraightLine(life(5));
         let intangible = |acquired_on| FixedAssetContent {
-            kind_and_method: KindAndMethod::Intangible(IntangibleDepreciationMethod::StraightLine(
-                life(5),
-            )),
+            kind: FixedAssetKind::Intangible,
             ..asset(500_000, straight, acquired_on)
         };
         let server = asset(500_000, straight, date(2020, 1, 1));
@@ -1292,12 +1201,15 @@ mod tests {
 
     #[test]
     fn refuses_the_declining_balance_method_where_the_law_does() {
-        use TangibleKind::*;
-        let declining = DepreciationMethod::DecliningBalance(life(15));
+        use FixedAssetKind::*;
         let check = |kind, acquired_on| {
             FixedAssetContent {
-                kind_and_method: KindAndMethod::Tangible(kind, declining),
-                ..asset(1_000_000, declining, acquired_on)
+                kind,
+                ..asset(
+                    1_000_000,
+                    DepreciationMethod::DecliningBalance(life(15)),
+                    acquired_on,
+                )
             }
             .check()
         };
@@ -1308,31 +1220,13 @@ mod tests {
         let (last, first) = (date(1998, 3, 31), date(1998, 4, 1));
         assert_eq!(check(Building, last), Ok(()));
         assert_eq!(check(Building, first), refused(Building, first));
+        assert_eq!(check(Intangible, last), refused(Intangible, last));
         let (last, first) = (date(2016, 3, 31), date(2016, 4, 1));
         for kind in [BuildingImprovement, Structure] {
             assert_eq!(check(kind, last), Ok(()));
             assert_eq!(check(kind, first), refused(kind, first));
         }
         assert_eq!(check(Equipment, first), Ok(()));
-        assert_eq!(
-            KindAndMethod::new(FixedAssetKind::Intangible, declining),
-            Err(IntangibleDecliningBalanceError)
-        );
-    }
-
-    #[test]
-    fn gives_back_the_kind_and_the_method_it_was_made_of() {
-        let methods = [
-            DepreciationMethod::StraightLine(life(5)),
-            DepreciationMethod::LumpSum,
-            DepreciationMethod::SmallAmount,
-        ];
-        for kind in FixedAssetKind::ALL.iter().copied() {
-            for method in methods {
-                let both = KindAndMethod::new(kind, method).unwrap();
-                assert_eq!((both.kind(), both.method()), (kind, method));
-            }
-        }
     }
 
     #[test]

@@ -12,8 +12,8 @@ use application::register_fixed_asset::{self, WriteFixedAssetError};
 use chrono::Datelike;
 use domain::fixed_asset::{
     BusinessShare, Depreciation, DepreciationEntryError, DepreciationMethod, FixedAsset,
-    FixedAssetContent, FixedAssetError, FixedAssetKind, IntangibleDecliningBalanceError,
-    KindAndMethod, MethodColumn, MethodKind, RateColumn, UsefulLife, UsefulLifeMismatchError,
+    FixedAssetContent, FixedAssetError, FixedAssetKind, MethodColumn, MethodKind, RateColumn,
+    UsefulLife, UsefulLifeMismatchError,
 };
 use domain::ids::{AccountTitleId, FiscalYearId, FixedAssetId, TenantId};
 use domain::money::{MAX_SAFE_YEN, MonetaryAmount, PositiveMonetaryAmount};
@@ -343,16 +343,6 @@ fn content(name: Name, fields: AssetFields) -> Result<FixedAssetContent, ErrorDa
             ),
         })
     })?;
-    let kind_and_method =
-        KindAndMethod::new(kind, method).map_err(|IntangibleDecliningBalanceError| {
-            invalid(format!(
-                "{}は{}では償却できません。{}（{}）を指定してください。",
-                kind_name(FixedAssetKind::Intangible),
-                method_name(MethodKind::DecliningBalance),
-                method_name(MethodKind::StraightLine),
-                MethodKind::StraightLine.spelling()
-            ))
-        })?;
     let business_share = BusinessShare::new(fields.business_share).map_err(|error| {
         invalid(format!(
             "事業専用割合「{}」は0以上100以下の整数（%）で指定してください。",
@@ -363,11 +353,12 @@ fn content(name: Name, fields: AssetFields) -> Result<FixedAssetContent, ErrorDa
     let (acquired_on, in_service_on) = (date(&fields.acquired_on)?, date(&fields.in_service_on)?);
     Ok(FixedAssetContent {
         name,
-        kind_and_method,
+        kind,
         account_title_id,
         acquired_on,
         in_service_on,
         cost,
+        method,
         business_share,
         disposed_on,
     })
@@ -398,14 +389,14 @@ fn asset_value(asset: &FixedAsset, names: &BTreeMap<AccountTitleId, String>) -> 
     json!({
         "id": asset.id().as_str(),
         "name": content.name.as_str(),
-        "assetKind": content.kind_and_method.kind().spelling(),
+        "assetKind": content.kind.spelling(),
         "accountTitleId": account_title_id.to_string(),
         "accountTitleName": names.get(&account_title_id),
         "acquiredOn": content.acquired_on.to_string(),
         "inServiceOn": content.in_service_on.to_string(),
         "cost": content.cost.value(),
-        "method": content.method().kind().spelling(),
-        "usefulLife": content.method().useful_life().map(UsefulLife::years),
+        "method": content.method.kind().spelling(),
+        "usefulLife": content.method.useful_life().map(UsefulLife::years),
         "businessShare": content.business_share.percent(),
         "disposedOn": content.disposed_on.map(|day| day.to_string()),
     })
@@ -422,7 +413,7 @@ fn depreciation_value(row: &Depreciation) -> Value {
         RateColumn::Blank => (None, None),
     };
     let mut notes = Vec::new();
-    if asset.method() == DepreciationMethod::SmallAmount {
+    if asset.method == DepreciationMethod::SmallAmount {
         notes.push("措法28の2".to_owned());
     }
     notes.extend(rate_note.map(str::to_owned));
@@ -448,9 +439,9 @@ fn depreciation_value(row: &Depreciation) -> Value {
         "cost": asset.cost.value(),
         "guaranteeAmount": row.guarantee_amount,
         "base": row.depreciation_base,
-        "method": asset.method().kind().spelling(),
+        "method": asset.method.kind().spelling(),
         "methodName": method_name,
-        "usefulLife": asset.method().useful_life().map(UsefulLife::years),
+        "usefulLife": asset.method.useful_life().map(UsefulLife::years),
         "rate": rate,
         "months": row.months_in_service,
         "depreciation": row.amount,
@@ -526,7 +517,7 @@ fn invalid(error: FixedAssetError) -> String {
         ),
         FixedAssetError::DecliningBalanceNotAllowed { kind, acquired_on } => format!(
             "{}（取得日: {acquired_on}）は定率法では償却できません。定額法を指定してください。",
-            kind_name(kind.into())
+            kind_name(kind)
         ),
         FixedAssetError::SmallAmountNotInForce {
             acquired_on,
@@ -863,9 +854,6 @@ mod tests {
             with("method", json!("lumpSum")),
         )
         .await;
-        let mut software = with("assetKind", json!("intangible"));
-        software["method"] = json!("decliningBalance");
-        let software = call(&ledger, "register_fixed_asset", software).await;
         let cash = call(
             &ledger,
             "register_fixed_asset",
@@ -898,13 +886,6 @@ mod tests {
         );
         assert_eq!(error(&kind).0, INVALID_PARAMS);
         assert!(error(&kind).1.starts_with("資産の種類「land」は "));
-        assert_eq!(
-            error(&software),
-            (
-                INVALID_PARAMS,
-                "無形固定資産は定率法では償却できません。定額法（straightLine）を指定してください。"
-            )
-        );
         assert_eq!(
             error(&missing),
             (
