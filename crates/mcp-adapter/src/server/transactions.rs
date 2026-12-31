@@ -1,9 +1,7 @@
 use std::num::NonZeroU64;
 
 use application::change_transaction;
-use application::get_transaction::{
-    self, FoundTransaction, GetTransactionError, TransactionHistory,
-};
+use application::get_transaction::{self, GetTransactionError, TransactionHistory};
 use application::list_transactions::{self, Limit, ListTransactionsError, TransactionFilter};
 use application::names::Names;
 use application::ports::{Ledger, Position, TenantDirectory};
@@ -14,8 +12,8 @@ use chrono::{NaiveDate, SecondsFormat, Utc};
 use domain::ids::{RevisionNumber, TransactionId};
 use domain::money::{MAX_SAFE_YEN, MonetaryAmount, PositiveMonetaryAmount};
 use domain::transaction::{
-    Line, LineSides, LiveTransaction, MAX_LINES, Side, SystemTransaction, TransactionContent,
-    TransactionContentError, UserTransaction,
+    Line, LineSides, LiveTransaction, MAX_LINES, Side, SystemTransaction, Transaction,
+    TransactionContent, TransactionContentError, UserTransaction,
 };
 use http::request::Parts;
 use rmcp::{
@@ -237,10 +235,7 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
         let tenant_id = tenant_id(params.tenant_id)?;
         let id = transaction_id(params.transaction_id)?;
         match get_transaction::get_transaction(&*self.ledger, &principal, &tenant_id, id).await {
-            Ok(FoundTransaction::User(found)) => answer(history(&found)),
-            Ok(FoundTransaction::System(found)) => {
-                answer(system_transaction(&found.transaction, &found.names))
-            }
+            Ok(found) => answer(history(&found)),
             Err(GetTransactionError::NotAMember(error)) => not_a_member(error),
             Err(GetTransactionError::NotFound(error)) => {
                 refused(format!("取引「{}」はありません。", error.id.as_str()))
@@ -513,14 +508,22 @@ fn system_transaction(transaction: &SystemTransaction, names: &Names) -> Value {
 }
 
 fn history(history: &TransactionHistory) -> Value {
-    let mut value = transaction(&history.transaction, &history.names);
+    let user = match &history.transaction {
+        Transaction::User(user) => user,
+        Transaction::System(system) => {
+            let mut value = system_transaction(system, &history.names);
+            value["revisions"] = json!([]);
+            return value;
+        }
+    };
+    let mut value = transaction(user, &history.names);
     value["revisions"] = history
         .revisions
         .iter()
         .map(|revision| {
             let mut entry = content_value(&revision.content, &history.names);
             entry["revision"] = json!(revision.number.get());
-            entry["action"] = json!(history.transaction.action(revision.number).spelling());
+            entry["action"] = json!(user.action(revision.number).spelling());
             entry["recordedBy"] = json!(revision.recorded_by.as_str());
             entry["recordedAt"] = json!(
                 revision
@@ -836,7 +839,7 @@ mod tests {
 
         let updated = call(&ledger, "update_transaction", correction).await;
         let deleted = call(&ledger, "delete_transaction", deletion).await;
-        let found = answer(&call(&ledger, "get_transaction", key).await);
+        let mut found = answer(&call(&ledger, "get_transaction", key).await);
         let tenant = json!({ "tenantId": TENANT_A });
         let listed = answer(&call(&ledger, "list_transactions", tenant).await);
 
@@ -848,6 +851,8 @@ mod tests {
             (&found["id"], &found["system"], &found["deleted"]),
             (&json!(ID), &json!(true), &json!(false))
         );
+        assert_eq!(found["revisions"], json!([]));
+        found.as_object_mut().unwrap().remove("revisions");
         assert_eq!(listed["transactions"], json!([found]));
     }
 

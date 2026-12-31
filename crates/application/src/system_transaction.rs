@@ -74,7 +74,7 @@ mod tests {
     use crate::fakes::{InMemoryBooks, InMemoryLedger};
     use crate::fixtures::{TENANT_A, tenant};
     use crate::general_ledger::get_general_ledger;
-    use crate::get_transaction::{FoundTransaction, get_transaction};
+    use crate::get_transaction::get_transaction;
     use crate::list_transactions::{Limit, TransactionFilter, list_transactions};
     use crate::ports::Ledger;
     use crate::record_transaction::tests::{
@@ -203,7 +203,8 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(matches!(found, FoundTransaction::System(found) if found.transaction == system));
+        assert_eq!(found.transaction, Transaction::System(system.clone()));
+        assert!(found.revisions.is_empty());
         assert_eq!(listed[0], LiveTransaction::System(system));
         assert!(matches!(listed[1], LiveTransaction::User(_)));
         let debits: Vec<_> = entered.entries.iter().map(|entry| entry.debit).collect();
