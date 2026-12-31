@@ -146,23 +146,22 @@ pub async fn record_transaction<L: Ledger>(
     let recorded =
         LiveTransaction::create(id, UserOrigin, content, principal.user_id().clone(), at);
     Ok(NamedTransaction {
-        transaction: create(&books, recorded.into()).await?,
+        transaction: create_or_retry(&books, recorded.into()).await?,
         names: Names::new(&own),
     })
 }
 
-/// Writes `recorded`, a new transaction dated in an open fiscal year, or
-/// returns the stored one it retries.
-pub(crate) async fn create<B: Books>(books: &B, recorded: Transaction) -> Result<Transaction, E> {
+pub(crate) async fn create_or_retry<B: Books>(
+    books: &B,
+    recorded: Transaction,
+) -> Result<Transaction, E> {
     let year = open_year(books, FiscalYearId::of(recorded.current().content.date())).await?;
-    match commit(books, change(None, recorded.clone(), vec![year])).await {
+    match commit(books, creation(recorded.clone(), year)).await {
         Err(E::IdTaken(_)) => retried(books, &recorded).await,
         result => result,
     }
 }
 
-/// The stored transaction `recorded` retries: one of the same origin whose
-/// first revision has the same content and was recorded by the same user.
 async fn retried<B: Books>(books: &B, recorded: &Transaction) -> Result<Transaction, E> {
     let id = recorded.id();
     let taken = || E::IdTaken(TransactionIdTakenError { id: id.clone() });
@@ -273,9 +272,7 @@ pub(crate) async fn open_year<B: Books>(books: &B, id: FiscalYearId) -> Result<O
         .map_err(E::FiscalYearClosed)
 }
 
-/// The live transaction `id`, if a user made it and `base` is its current
-/// revision.
-pub(crate) async fn current<B: Books>(
+pub(crate) async fn user_transaction_at<B: Books>(
     books: &B,
     id: &TransactionId,
     base: RevisionNumber,
@@ -310,10 +307,19 @@ fn require_current<O>(live: &LiveTransaction<O>, base: RevisionNumber) -> Result
     Ok(())
 }
 
-/// The write that makes `transaction` current over `read`, the revision that
-/// was current when read (`None` when `transaction` is new), in the fiscal
-/// years `years` of its dates before and after.
+fn creation(transaction: Transaction, year: OpenFiscalYear) -> TransactionWrite {
+    write_over(None, transaction, vec![year])
+}
+
 pub(crate) fn change(
+    read: &Revision,
+    transaction: Transaction,
+    years: Vec<OpenFiscalYear>,
+) -> TransactionWrite {
+    write_over(Some(read), transaction, years)
+}
+
+fn write_over(
     read: Option<&Revision>,
     transaction: Transaction,
     years: Vec<OpenFiscalYear>,
@@ -334,7 +340,6 @@ pub(crate) fn change(
     }
 }
 
-/// Applies `write`, returning its transaction.
 pub(crate) async fn commit<B: Books>(books: &B, write: TransactionWrite) -> Result<Transaction, E> {
     match books.write_transaction(&write).await {
         Ok(()) => Ok(write.transaction),
@@ -1073,7 +1078,7 @@ pub(crate) mod tests {
         let read = read.by_user().unwrap();
         let year = OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt);
         let write = change(
-            Some(&read.current),
+            &read.current,
             read.update(
                 read.current.content.clone(),
                 read.current.recorded_by.clone(),
@@ -1106,13 +1111,12 @@ pub(crate) mod tests {
         let access = alice().require_member(&tenant(TENANT_A)).unwrap();
         let books = ledger.open(&access).await.unwrap();
         let open = OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt);
-        let write = change(
-            None,
+        let write = creation(
             record(&ledger, supplies(day(2026, 1, 15), 1))
                 .await
                 .unwrap()
                 .transaction,
-            vec![open.clone()],
+            open.clone(),
         );
         let changed = WriteError::FiscalYearChanged(FiscalYearId::new(2026));
 

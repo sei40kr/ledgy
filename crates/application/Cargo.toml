@@ -8,12 +8,12 @@ workspace = true
 
 [features]
 # In-memory books for the tests of the inbound adapters.
-fakes = ["domain/fakes"]
+fakes = ["domain/test-origin"]
 
 [dependencies]
 domain.workspace = true
 chrono = { version = "0.4.46", default-features = false }
 
 [dev-dependencies]
-domain = { workspace = true, features = ["fakes"] }
+domain = { workspace = true, features = ["test-origin"] }
 tokio = { version = "1.55.0", features = ["macros", "rt"] }

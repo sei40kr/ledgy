@@ -85,6 +85,8 @@ const MAX_ACTIONS: usize = 100;
 
 const PREFIX: &str = "TX#";
 
+const SYSTEM_ORIGIN: &str = "system_origin";
+
 pub(crate) fn sk(id: &TransactionId) -> String {
     format!("{PREFIX}{}", id.as_str())
 }
@@ -209,7 +211,7 @@ impl DynamoDbBooks {
             ),
         ]);
         if let Some(origin) = transaction.origin().system() {
-            item.insert("system_origin".to_owned(), s(origin.spelling()));
+            item.insert(SYSTEM_ORIGIN.to_owned(), s(origin.spelling()));
         }
         if let Transaction::Live(_) = transaction {
             item.insert(
@@ -525,10 +527,10 @@ pub(crate) fn transaction(item: &Item) -> Result<Transaction, StorageError> {
 }
 
 fn origin(item: &Item) -> Result<Origin, StorageError> {
-    if !item.contains_key("system_origin") {
+    if !item.contains_key(SYSTEM_ORIGIN) {
         return Ok(Origin::User);
     }
-    SystemOrigin::from_spelling(string(item, "system_origin")?)
+    SystemOrigin::from_spelling(string(item, SYSTEM_ORIGIN)?)
         .map(Origin::System)
         .ok_or_else(|| malformed(item, "unknown system origin"))
 }

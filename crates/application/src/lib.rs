@@ -24,7 +24,8 @@ pub mod names;
 pub mod ports;
 pub mod principal;
 pub mod record_transaction;
-pub mod system_transaction;
+#[cfg(test)]
+mod system_transaction;
 pub mod trial_balance;
 pub mod upload_supporting_document;
 

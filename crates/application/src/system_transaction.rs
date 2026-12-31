@@ -1,15 +1,3 @@
-//! Transactions a feature of Ledgy makes on its own. No user updates or
-//! deletes one, and a feature reads, updates, and deletes only those of its own
-//! [`SystemOrigin`]. The usecases of this crate write them; no adapter can.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no feature makes system transactions yet"),
-    allow(
-        unused_variables,
-        reason = "SystemOrigin has no variant outside tests yet"
-    )
-)]
-
 use chrono::{DateTime, Utc};
 use domain::ids::TransactionId;
 use domain::transaction::{LiveTransaction, SystemOrigin, Transaction, TransactionContent};
@@ -17,18 +5,14 @@ use domain::transaction::{LiveTransaction, SystemOrigin, Transaction, Transactio
 use crate::change_transaction::years;
 use crate::ports::{Books, ConflictError, StorageError};
 use crate::principal::Principal;
-use crate::record_transaction::{WriteTransactionError, change, commit, create};
+use crate::record_transaction::{WriteTransactionError, change, commit, create_or_retry};
 
-/// What a feature finds under a transaction ID it derived.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SystemTransactionLookup {
-    /// Nothing is stored under the ID, so the feature may record there.
     Vacant,
-    /// The feature's own transaction.
     Live(LiveTransaction<SystemOrigin>),
-    /// The ID holds a deleted transaction, or one a user or another feature
-    /// made, so the feature has to derive another.
-    Unavailable,
+    Deleted,
+    OtherOrigin,
 }
 
 pub(crate) async fn find_system_transaction<B: Books>(
@@ -38,16 +22,14 @@ pub(crate) async fn find_system_transaction<B: Books>(
 ) -> Result<SystemTransactionLookup, StorageError> {
     Ok(match books.transaction(id).await? {
         None => SystemTransactionLookup::Vacant,
-        Some(Transaction::Deleted(_)) => SystemTransactionLookup::Unavailable,
+        Some(Transaction::Deleted(_)) => SystemTransactionLookup::Deleted,
         Some(Transaction::Live(live)) => live.by_system(origin).map_or(
-            SystemTransactionLookup::Unavailable,
+            SystemTransactionLookup::OtherOrigin,
             SystemTransactionLookup::Live,
         ),
     })
 }
 
-/// Records a transaction under `id`, found vacant, at the request of
-/// `principal`. Refuses with a conflict if something else took the ID since.
 pub(crate) async fn record_system_transaction<B: Books>(
     books: &B,
     principal: &Principal,
@@ -57,7 +39,7 @@ pub(crate) async fn record_system_transaction<B: Books>(
     at: DateTime<Utc>,
 ) -> Result<Transaction, WriteTransactionError> {
     let recorded = LiveTransaction::create(id, origin, content, principal.user_id().clone(), at);
-    create(books, recorded.into())
+    create_or_retry(books, recorded.into())
         .await
         .map_err(|error| match error {
             WriteTransactionError::IdTaken(_) => WriteTransactionError::Conflict(ConflictError),
@@ -65,8 +47,6 @@ pub(crate) async fn record_system_transaction<B: Books>(
         })
 }
 
-/// Replaces the content of `read`. Both the date it had and the date it gets
-/// must fall in open fiscal years.
 pub(crate) async fn update_system_transaction<B: Books>(
     books: &B,
     principal: &Principal,
@@ -76,10 +56,9 @@ pub(crate) async fn update_system_transaction<B: Books>(
 ) -> Result<Transaction, WriteTransactionError> {
     let years = years(books, [read.current.content.date(), content.date()]).await?;
     let updated = read.update(content, principal.user_id().clone(), at);
-    commit(books, change(Some(&read.current), updated.into(), years)).await
+    commit(books, change(&read.current, updated.into(), years)).await
 }
 
-/// Soft-deletes `read`, whose date must fall in an open fiscal year.
 pub(crate) async fn delete_system_transaction<B: Books>(
     books: &B,
     principal: &Principal,
@@ -88,7 +67,7 @@ pub(crate) async fn delete_system_transaction<B: Books>(
 ) -> Result<Transaction, WriteTransactionError> {
     let years = years(books, [read.current.content.date()]).await?;
     let deleted = read.delete(principal.user_id().clone(), at);
-    commit(books, change(Some(&read.current), deleted.into(), years)).await
+    commit(books, change(&read.current, deleted.into(), years)).await
 }
 
 #[cfg(test)]
@@ -110,7 +89,7 @@ mod tests {
         ContentInput, StaleRevisionError, SystemTransactionError, TransactionIdTakenError, content,
     };
 
-    use SystemTransactionLookup::{Live, Unavailable, Vacant};
+    use SystemTransactionLookup::{Deleted, Live, OtherOrigin, Vacant};
     use WriteTransactionError as E;
 
     async fn books(ledger: &InMemoryLedger) -> InMemoryBooks {
@@ -220,7 +199,7 @@ mod tests {
             .unwrap();
         assert_eq!(deleted.origin(), Origin::System(SystemOrigin::Test));
         assert_eq!(debited(&ledger, 2), 0);
-        assert_eq!(find(&books).await, Unavailable);
+        assert_eq!(find(&books).await, Deleted);
         assert_eq!(books.revisions(&transaction_id(1)).await.unwrap().len(), 3);
     }
 
@@ -232,7 +211,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(find(&books).await, Unavailable);
+        assert_eq!(find(&books).await, OtherOrigin);
         assert_eq!(
             record_by_system(&books, 1_000).await,
             Err(E::Conflict(ConflictError))

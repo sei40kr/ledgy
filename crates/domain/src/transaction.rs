@@ -328,12 +328,12 @@ pub struct UserOrigin;
 /// updates or deletes the transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SystemOrigin {
-    #[cfg(any(test, feature = "fakes"))]
+    #[cfg(any(test, feature = "test-origin"))]
     Test,
 }
 
 spellings!(SystemOrigin {
-    #[cfg(any(test, feature = "fakes"))]
+    #[cfg(any(test, feature = "test-origin"))]
     Test => "test",
 });
 
@@ -463,12 +463,10 @@ impl From<DeletedTransaction> for Transaction {
 }
 
 impl LiveTransaction {
-    /// The transaction, if a user made it.
     pub fn by_user(self) -> Option<LiveTransaction<UserOrigin>> {
         self.by(UserOrigin)
     }
 
-    /// The transaction, if the feature `origin` names made it.
     pub fn by_system(self, origin: SystemOrigin) -> Option<LiveTransaction<SystemOrigin>> {
         self.by(origin)
     }
