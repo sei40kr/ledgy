@@ -9,7 +9,7 @@ use domain::standard_account_titles::standard_account_titles;
 
 use crate::change_account_title::AccountTitleNotFoundError;
 use crate::change_fiscal_year::FiscalYearNotFoundError;
-use crate::ports::{Books, Ledger, OwnItems, StorageError};
+use crate::ports::{Books, Ledger, StorageError};
 use crate::principal::{NotAMemberError, Principal};
 
 /// Why a trial balance or a general ledger was refused. Only the general
@@ -45,7 +45,7 @@ pub async fn get_trial_balance<L: Ledger>(
         .open(&access)
         .await
         .map_err(GetBalancesError::Storage)?;
-    let (mut rows, _) = chart_rows(&books, year).await?;
+    let mut rows = chart_rows(&books, year).await?;
     rows.retain(|(_, row)| {
         row.opening != Balance::ZERO
             || row.debit != 0
@@ -57,12 +57,11 @@ pub async fn get_trial_balance<L: Ledger>(
 }
 
 /// The trial balance rows of `year` over the tenant's whole chart, each
-/// beside its account title, and the tenant's own items. A year the tenant
-/// does not have is refused.
+/// beside its account title. A year the tenant does not have is refused.
 pub(crate) async fn chart_rows<B: Books>(
     books: &B,
     year: FiscalYearId,
-) -> Result<(Vec<(AccountTitle, TrialBalanceRow)>, OwnItems), GetBalancesError> {
+) -> Result<Vec<(AccountTitle, TrialBalanceRow)>, GetBalancesError> {
     use GetBalancesError as E;
     books
         .fiscal_year(year)
@@ -73,8 +72,8 @@ pub(crate) async fn chart_rows<B: Books>(
     let summaries = books.monthly_summaries().await.map_err(E::Storage)?;
     let mut own_titles: Vec<_> = own
         .account_titles
-        .iter()
-        .map(|item| item.value.clone())
+        .into_iter()
+        .map(|item| item.value)
         .collect();
     own_titles.sort_by(|a, b| (a.category(), a.name()).cmp(&(b.category(), b.name())));
     let chart: Vec<_> = standard_account_titles()
@@ -86,7 +85,7 @@ pub(crate) async fn chart_rows<B: Books>(
             message: format!("the monthly summaries do not fit the chart: {error:?}"),
         })
     })?;
-    Ok((chart.into_iter().zip(rows).collect(), own))
+    Ok(chart.into_iter().zip(rows).collect())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

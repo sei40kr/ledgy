@@ -12,6 +12,10 @@ pub mod download_supporting_document;
 #[cfg(any(test, feature = "fakes"))]
 pub mod fakes;
 pub mod general_ledger;
+pub mod get_account_title_names;
+pub mod get_partner_names;
+pub mod get_supporting_document_file_names;
+pub mod get_tag_names;
 pub mod get_transaction;
 pub mod list_account_titles;
 pub mod list_fiscal_years;
@@ -20,7 +24,6 @@ pub mod list_supporting_documents;
 pub mod list_tags;
 pub mod list_tenants;
 pub mod list_transactions;
-pub mod names;
 pub mod ports;
 pub mod principal;
 pub mod record_transaction;

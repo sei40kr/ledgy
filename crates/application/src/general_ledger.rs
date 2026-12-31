@@ -5,7 +5,6 @@ use domain::money::Balance;
 
 use crate::change_account_title::AccountTitleNotFoundError;
 use crate::list_transactions::Limit;
-use crate::names::Names;
 use crate::ports::{Books, Ledger, TransactionQuery};
 use crate::principal::Principal;
 use crate::trial_balance::{GetBalancesError, chart_rows};
@@ -15,7 +14,6 @@ pub struct GeneralLedger {
     pub opening: Balance,
     pub entries: Vec<LedgerEntry>,
     pub closing: Balance,
-    pub names: Names,
 }
 
 /// The general ledger of one account title over `year`: its opening balance,
@@ -31,7 +29,7 @@ pub async fn get_general_ledger<L: Ledger>(
     use GetBalancesError as E;
     let access = principal.require_member(tenant_id).map_err(E::NotAMember)?;
     let books = ledger.open(&access).await.map_err(E::Storage)?;
-    let (rows, own) = chart_rows(&books, year).await?;
+    let rows = chart_rows(&books, year).await?;
     let opening = rows
         .iter()
         .find(|(account_title, _)| account_title.id() == account_title_id)
@@ -70,7 +68,6 @@ pub async fn get_general_ledger<L: Ledger>(
         opening,
         entries,
         closing,
-        names: Names::new(&own),
     })
 }
 
@@ -138,24 +135,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn names_the_counterparts_of_each_entry() {
+    async fn lists_the_counterparts_of_each_entry() {
         let ledger = two_years().await;
 
         let cash = get(&ledger, 2025, id_of("現金")).await.unwrap();
 
-        let counterparts: Vec<Vec<&str>> = cash
+        let counterparts: Vec<_> = cash
             .entries
             .iter()
-            .map(|entry| {
-                let names = &cash.names.account_titles;
-                entry
-                    .counterparts
-                    .iter()
-                    .map(|id| names[id].as_str())
-                    .collect()
-            })
+            .map(|entry| entry.counterparts.clone())
             .collect();
-        assert_eq!(counterparts, [["売上高"], ["消耗品費"]]);
+        assert_eq!(counterparts, [[id_of("売上高")], [id_of("消耗品費")]]);
     }
 
     #[tokio::test]
