@@ -254,7 +254,7 @@ impl Books for DynamoDbBooks {
         id: &TransactionId,
     ) -> Result<Option<AnyTransaction>, StorageError> {
         let item = self.get(transactions::sk(id)).await?;
-        item.as_ref().map(transactions::transaction).transpose()
+        item.as_ref().map_or(Ok(None), transactions::transaction)
     }
 
     async fn revisions(&self, id: &TransactionId) -> Result<Vec<Revision>, StorageError> {

@@ -444,45 +444,9 @@ impl LiveTransaction {
 /// A transaction Ledgy made on its own, which no user updates or deletes. It
 /// has no revisions: a change replaces its content.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SystemTransaction {
-    Live(LiveSystemTransaction),
-    Deleted(DeletedSystemTransaction),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LiveSystemTransaction {
+pub struct SystemTransaction {
     pub id: TransactionId,
     pub content: TransactionContent,
-}
-
-/// A soft-deleted system transaction, with the content it had.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeletedSystemTransaction {
-    pub id: TransactionId,
-    pub content: TransactionContent,
-}
-
-impl LiveSystemTransaction {
-    pub fn delete(self) -> DeletedSystemTransaction {
-        let Self { id, content } = self;
-        DeletedSystemTransaction { id, content }
-    }
-}
-
-impl SystemTransaction {
-    pub fn id(&self) -> &TransactionId {
-        match self {
-            Self::Live(live) => &live.id,
-            Self::Deleted(deleted) => &deleted.id,
-        }
-    }
-
-    pub fn content(&self) -> &TransactionContent {
-        match self {
-            Self::Live(live) => &live.content,
-            Self::Deleted(deleted) => &deleted.content,
-        }
-    }
 }
 
 /// A transaction a user made, or one the system made.
@@ -496,7 +460,7 @@ pub enum AnyTransaction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AnyLiveTransaction {
     User(LiveTransaction),
-    System(LiveSystemTransaction),
+    System(SystemTransaction),
 }
 
 impl AnyLiveTransaction {

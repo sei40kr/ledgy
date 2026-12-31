@@ -33,8 +33,8 @@ pub enum FoundTransaction {
     System(NamedSystemTransaction),
 }
 
-/// Transaction `id`, live or deleted, with its whole history when a user made
-/// it.
+/// Transaction `id`: a user's, live or deleted, with its whole history, or a
+/// system transaction that is not deleted.
 pub async fn get_transaction<L: Ledger>(
     ledger: &L,
     principal: &Principal,

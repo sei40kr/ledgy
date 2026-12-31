@@ -1,11 +1,11 @@
 use domain::ids::TransactionId;
 use domain::monthly_summary::summary_deltas;
 use domain::transaction::{
-    AnyTransaction, LiveSystemTransaction, SystemTransaction, TransactionContent, reference_changes,
+    AnyTransaction, SystemTransaction, TransactionContent, reference_changes,
 };
 
 use crate::change_transaction::years;
-use crate::ports::{Books, ConflictError, SystemTransactionWrite};
+use crate::ports::{Books, ConflictError, SystemTransactionChange, SystemTransactionWrite};
 use crate::record_transaction::{TransactionIdTakenError, WriteTransactionError, refusal};
 
 use WriteTransactionError as E;
@@ -14,12 +14,12 @@ pub(crate) async fn save_system_transaction<B: Books>(
     books: &B,
     id: TransactionId,
     content: TransactionContent,
-) -> Result<LiveSystemTransaction, E> {
+) -> Result<SystemTransaction, E> {
     let read = system_transaction(books, &id).await?;
-    let saved = LiveSystemTransaction { id, content };
-    let next = SystemTransaction::Live(saved.clone());
-    if read.as_ref() != Some(&next) {
-        write(books, read, next).await?;
+    let saved = SystemTransaction { id, content };
+    if read.as_ref() != Some(&saved) {
+        let saved = saved.clone();
+        write(books, SystemTransactionChange::Save { read, saved }).await?;
     }
     Ok(saved)
 }
@@ -29,11 +29,8 @@ pub(crate) async fn delete_system_transaction<B: Books>(
     id: &TransactionId,
 ) -> Result<(), E> {
     match system_transaction(books, id).await? {
-        Some(SystemTransaction::Live(live)) => {
-            let deleted = SystemTransaction::Deleted(live.clone().delete());
-            write(books, Some(SystemTransaction::Live(live)), deleted).await
-        }
-        Some(SystemTransaction::Deleted(_)) | None => Ok(()),
+        Some(read) => write(books, SystemTransactionChange::Delete { read }).await,
+        None => Ok(()),
     }
 }
 
@@ -50,36 +47,22 @@ async fn system_transaction<B: Books>(
     }
 }
 
-async fn write<B: Books>(
-    books: &B,
-    read: Option<SystemTransaction>,
-    transaction: SystemTransaction,
-) -> Result<(), E> {
-    let previous = read.as_ref().and_then(live_content);
-    let next = live_content(&transaction);
+async fn write<B: Books>(books: &B, change: SystemTransactionChange) -> Result<(), E> {
+    let (before, after) = change.transition();
+    let (previous, next) = (before.map(|t| &t.content), after.map(|t| &t.content));
     let dates = [previous, next].into_iter().flatten().map(|c| c.date());
     let write = SystemTransactionWrite {
         years: years(books, dates).await?,
         summary_deltas: summary_deltas(previous, next),
         references: reference_changes(previous, next),
-        read,
-        transaction,
+        change,
     };
     match books.write_system_transaction(&write).await {
         Ok(()) => Ok(()),
-        Err(error) => Err(
-            match refusal(books, write.transaction.id(), None, error).await {
-                E::IdTaken(_) => E::Conflict(ConflictError),
-                error => error,
-            },
-        ),
-    }
-}
-
-fn live_content(transaction: &SystemTransaction) -> Option<&TransactionContent> {
-    match transaction {
-        SystemTransaction::Live(live) => Some(&live.content),
-        SystemTransaction::Deleted(_) => None,
+        Err(error) => Err(match refusal(books, write.change.id(), None, error).await {
+            E::IdTaken(_) => E::Conflict(ConflictError),
+            error => error,
+        }),
     }
 }
 
@@ -118,11 +101,7 @@ mod tests {
         content(supplies(day(2026, month, 15), amount), &own).unwrap()
     }
 
-    async fn save(
-        books: &InMemoryBooks,
-        month: u32,
-        amount: i64,
-    ) -> Result<LiveSystemTransaction, E> {
+    async fn save(books: &InMemoryBooks, month: u32, amount: i64) -> Result<SystemTransaction, E> {
         let content = supplies_content(books, month, amount).await;
         save_system_transaction(books, transaction_id(1), content).await
     }
@@ -172,7 +151,7 @@ mod tests {
         assert_eq!(deleted, refused);
         assert_eq!(
             books.transaction(&transaction_id(1)).await.unwrap(),
-            Some(AnyTransaction::System(SystemTransaction::Live(saved)))
+            Some(AnyTransaction::System(saved))
         );
     }
 
@@ -228,9 +207,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(
-            matches!(found, FoundTransaction::System(found) if found.transaction == SystemTransaction::Live(system.clone()))
-        );
+        assert!(matches!(found, FoundTransaction::System(found) if found.transaction == system));
         assert_eq!(listed[0], AnyLiveTransaction::System(system));
         assert!(matches!(listed[1], AnyLiveTransaction::User(_)));
         let debits: Vec<_> = entered.entries.iter().map(|entry| entry.debit).collect();
@@ -262,34 +239,44 @@ mod tests {
     #[tokio::test]
     async fn refuses_a_user_recording_under_the_id_of_a_system_transaction() {
         let ledger = ledger();
-        save(&books(&ledger).await, 1, 1_000).await.unwrap();
+        let books = books(&ledger).await;
+        let taken = Err(E::IdTaken(TransactionIdTakenError {
+            id: transaction_id(1),
+        }));
 
-        let recorded = record(&ledger, supplies(day(2026, 1, 15), 1_000)).await;
+        save(&books, 1, 1_000).await.unwrap();
+        let while_live = record(&ledger, supplies(day(2026, 1, 15), 1_000)).await;
+        delete_system_transaction(&books, &transaction_id(1))
+            .await
+            .unwrap();
+        let once_deleted = record(&ledger, supplies(day(2026, 1, 15), 1_000)).await;
 
-        assert_eq!(
-            recorded,
-            Err(E::IdTaken(TransactionIdTakenError {
-                id: transaction_id(1)
-            }))
-        );
+        assert_eq!(while_live, taken);
+        assert_eq!(once_deleted, taken);
     }
 
     #[tokio::test]
     async fn refuses_a_write_based_on_content_that_was_replaced_since() {
         let ledger = ledger();
         let books = books(&ledger).await;
-        let read = SystemTransaction::Live(save(&books, 1, 1_000).await.unwrap());
+        let read = save(&books, 1, 1_000).await.unwrap();
         save(&books, 1, 1_200).await.unwrap();
 
-        let next = SystemTransaction::Live(LiveSystemTransaction {
+        let saved = SystemTransaction {
             id: transaction_id(1),
             content: supplies_content(&books, 1, 1_500).await,
-        });
-        let replaced = write(&books, Some(read), next.clone()).await;
-        let created = write(&books, None, next).await;
+        };
+        let save_over = |read| SystemTransactionChange::Save {
+            read,
+            saved: saved.clone(),
+        };
+        let replaced = write(&books, save_over(Some(read.clone()))).await;
+        let created = write(&books, save_over(None)).await;
+        let deleted = write(&books, SystemTransactionChange::Delete { read }).await;
 
         assert_eq!(replaced, Err(E::Conflict(ConflictError)));
         assert_eq!(created, Err(E::Conflict(ConflictError)));
+        assert_eq!(deleted, Err(E::Conflict(ConflictError)));
         assert_eq!(debited(&ledger, 1), 1_200);
     }
 

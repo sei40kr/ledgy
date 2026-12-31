@@ -149,8 +149,8 @@ pub trait Books: Send + Sync {
     /// supporting documents, deleted ones included, in no particular order.
     fn own_items(&self) -> impl Future<Output = Result<OwnItems, StorageError>> + Send;
 
-    /// The transaction with this ID as it stands, live or deleted, whether a
-    /// user or the system made it.
+    /// The transaction with this ID as it stands: a user's, live or deleted, or
+    /// a system transaction that is not deleted.
     fn transaction(
         &self,
         id: &TransactionId,
@@ -349,13 +349,40 @@ pub struct TransactionWrite {
 /// the books as a [`TransactionWrite`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemTransactionWrite {
-    /// The transaction as read before the write, or `None` when nothing was
-    /// stored under its ID. The write is refused if that changed since.
-    pub read: Option<SystemTransaction>,
-    pub transaction: SystemTransaction,
+    pub change: SystemTransactionChange,
     pub years: Vec<OpenFiscalYear>,
     pub summary_deltas: BTreeMap<Month, AccountTitleTotals>,
     pub references: ReferenceChanges,
+}
+
+/// What a write does to a system transaction. `read` is the transaction as
+/// read before the write, which is refused if that changed since.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SystemTransactionChange {
+    Save {
+        read: Option<SystemTransaction>,
+        saved: SystemTransaction,
+    },
+    /// A soft delete. Saving the transaction again undoes it.
+    Delete { read: SystemTransaction },
+}
+
+impl SystemTransactionChange {
+    pub fn id(&self) -> &TransactionId {
+        match self {
+            Self::Save { saved, .. } => &saved.id,
+            Self::Delete { read } => &read.id,
+        }
+    }
+
+    /// The transaction before the change and after it, `None` where there is
+    /// none.
+    pub fn transition(&self) -> (Option<&SystemTransaction>, Option<&SystemTransaction>) {
+        match self {
+            Self::Save { read, saved } => (read.as_ref(), Some(saved)),
+            Self::Delete { read } => (Some(read), None),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -285,8 +285,8 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
                     .into_iter()
                     .map(|live| match live {
                         AnyLiveTransaction::User(live) => transaction(&live.into(), &list.names),
-                        AnyLiveTransaction::System(live) => {
-                            system_transaction(&SystemTransaction::Live(live), &list.names)
+                        AnyLiveTransaction::System(system) => {
+                            system_transaction(&system, &list.names)
                         }
                     })
                     .collect::<Vec<_>>(),
@@ -505,9 +505,9 @@ fn transaction(transaction: &Transaction, names: &Names) -> Value {
 }
 
 fn system_transaction(transaction: &SystemTransaction, names: &Names) -> Value {
-    let mut value = content_value(transaction.content(), names);
-    value["id"] = json!(transaction.id().as_str());
-    value["deleted"] = json!(matches!(transaction, SystemTransaction::Deleted(_)));
+    let mut value = content_value(&transaction.content, names);
+    value["id"] = json!(transaction.id.as_str());
+    value["deleted"] = json!(false);
     value["system"] = json!(true);
     value
 }
@@ -590,7 +590,6 @@ mod tests {
     use domain::account_title::TaxCategory;
     use domain::fiscal_year::{ConsumptionTaxMethod, OpenFiscalYear};
     use domain::ids::{FiscalYearId, TenantId};
-    use domain::transaction::LiveSystemTransaction;
 
     use crate::server::supporting_documents::tests::uploaded;
     use crate::testing::{INVALID_PARAMS, TENANT_A, TENANT_B, answer, call, error, refusal};
@@ -799,7 +798,7 @@ mod tests {
         assert!(chrono::DateTime::parse_from_rfc3339(at).is_ok(), "{at}");
     }
 
-    fn supplies_by_system() -> LiveSystemTransaction {
+    fn supplies_by_system() -> SystemTransaction {
         let amount = PositiveMonetaryAmount::new(MonetaryAmount::new(1_000).unwrap()).unwrap();
         let side = |id: &str| {
             record_transaction::side(id.parse().unwrap(), amount, TaxCategory::OutOfScope).unwrap()
@@ -819,7 +818,7 @@ mod tests {
             BTreeSet::new(),
         )
         .unwrap();
-        LiveSystemTransaction {
+        SystemTransaction {
             id: transaction_id(ID.to_owned()).unwrap(),
             content,
         }

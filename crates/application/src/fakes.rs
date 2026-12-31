@@ -17,14 +17,14 @@ use domain::partner::Partner;
 use domain::supporting_document::{LiveSupportingDocument, SupportingDocument};
 use domain::tag::Tag;
 use domain::transaction::{
-    AnyLiveTransaction, AnyTransaction, LiveSystemTransaction, LiveTransaction, OwnReferences,
-    ReferenceChanges, Revision, SystemTransaction, Transaction,
+    AnyLiveTransaction, AnyTransaction, LiveTransaction, OwnReferences, ReferenceChanges, Revision,
+    SystemTransaction, Transaction,
 };
 
 use crate::ports::{
     AddError, Books, CreateError, Ledger, OwnItem, OwnItems, Position, RenameError, SignedRequest,
-    StorageError, Stored, StoredFile, SystemTransactionWrite, TenantDirectory, TransactionPage,
-    TransactionQuery, TransactionWrite, UpdateError, WriteError,
+    StorageError, Stored, StoredFile, SystemTransactionChange, SystemTransactionWrite,
+    TenantDirectory, TransactionPage, TransactionQuery, TransactionWrite, UpdateError, WriteError,
 };
 use crate::principal::TenantAccess;
 
@@ -41,7 +41,8 @@ struct State {
     transactions: BTreeMap<(TenantId, TransactionId), Vec<Revision>>,
     /// Whether each stored transaction is deleted.
     deleted: BTreeMap<(TenantId, TransactionId), bool>,
-    system_transactions: BTreeMap<(TenantId, TransactionId), SystemTransaction>,
+    /// Each stored system transaction, `None` once deleted.
+    system_transactions: BTreeMap<(TenantId, TransactionId), Option<SystemTransaction>>,
     summaries: BTreeMap<(TenantId, Month), AccountTitleTotals>,
     uploads: BTreeMap<(TenantId, SupportingDocumentId), LiveSupportingDocument>,
     supporting_documents: Own<SupportingDocumentId, LiveSupportingDocument>,
@@ -271,9 +272,10 @@ impl State {
     }
 
     fn any(&self, key: &(TenantId, TransactionId)) -> Option<AnyTransaction> {
-        let system = self.system_transactions.get(key).cloned();
-        let user = || self.current(key).map(AnyTransaction::User);
-        system.map(AnyTransaction::System).or_else(user)
+        match self.system_transactions.get(key) {
+            Some(system) => system.clone().map(AnyTransaction::System),
+            None => self.current(key).map(AnyTransaction::User),
+        }
     }
 
     /// What the storage adapter would refuse `write` for, checked in the
@@ -285,6 +287,9 @@ impl State {
         let key = (tenant_id.clone(), write.transaction.id().clone());
         match (write.based_on, self.any(&key)) {
             (None, Some(_)) => return Some(WriteError::Exists),
+            (None, None) if self.system_transactions.contains_key(&key) => {
+                return Some(WriteError::Exists);
+            }
             (Some(base), Some(AnyTransaction::User(Transaction::Live(live))))
                 if live.current.number == base => {}
             (Some(_), _) => return Some(WriteError::Stale),
@@ -301,8 +306,8 @@ impl State {
         if actions(1, &write.years, &write.references, &write.summary_deltas) > MAX_ACTIONS {
             return Some(WriteError::TooLarge);
         }
-        let stored = self.any(&(tenant_id.clone(), write.transaction.id().clone()));
-        match &write.read {
+        let stored = self.any(&(tenant_id.clone(), write.change.id().clone()));
+        match write.change.transition().0 {
             None if stored.is_some() => return Some(WriteError::Exists),
             Some(read) if stored != Some(AnyTransaction::System(read.clone())) => {
                 return Some(WriteError::Stale);
@@ -433,11 +438,10 @@ impl InMemoryLedger {
 
     /// Stores `transaction` alone: it counts toward no summary and references
     /// nothing.
-    pub fn put_system_transaction(&self, tenant_id: &TenantId, transaction: LiveSystemTransaction) {
+    pub fn put_system_transaction(&self, tenant_id: &TenantId, transaction: SystemTransaction) {
         let mut state = self.state.lock().unwrap();
         let key = (tenant_id.clone(), transaction.id.clone());
-        let transaction = SystemTransaction::Live(transaction);
-        state.system_transactions.insert(key, transaction);
+        state.system_transactions.insert(key, Some(transaction));
     }
 }
 
@@ -664,11 +668,8 @@ impl Books for InMemoryBooks {
                 AnyTransaction::User(Transaction::Live(live)) => {
                     Some(AnyLiveTransaction::User(live))
                 }
-                AnyTransaction::System(SystemTransaction::Live(live)) => {
-                    Some(AnyLiveTransaction::System(live))
-                }
-                AnyTransaction::User(Transaction::Deleted(_))
-                | AnyTransaction::System(SystemTransaction::Deleted(_)) => None,
+                AnyTransaction::System(system) => Some(AnyLiveTransaction::System(system)),
+                AnyTransaction::User(Transaction::Deleted(_)) => None,
             })
             .filter(|live| {
                 let content = live.content();
@@ -750,10 +751,12 @@ impl Books for InMemoryBooks {
             return Err(refusal);
         }
         state.apply(&self.tenant_id, &write.references, &write.summary_deltas);
-        let key = (self.tenant_id.clone(), write.transaction.id().clone());
-        state
-            .system_transactions
-            .insert(key, write.transaction.clone());
+        let key = (self.tenant_id.clone(), write.change.id().clone());
+        let stored = match &write.change {
+            SystemTransactionChange::Save { saved, .. } => Some(saved.clone()),
+            SystemTransactionChange::Delete { .. } => None,
+        };
+        state.system_transactions.insert(key, stored);
         Ok(())
     }
 

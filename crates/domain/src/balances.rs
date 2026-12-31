@@ -209,7 +209,7 @@ pub fn general_ledger(
 mod tests {
     use super::*;
     use crate::fixtures::*;
-    use crate::transaction::{Line, LiveSystemTransaction, LiveTransaction};
+    use crate::transaction::{Line, LiveTransaction, SystemTransaction};
 
     fn activity(
         account_title: AccountTitle,
@@ -343,7 +343,7 @@ mod tests {
                 }],
             ),
         );
-        let early = AnyLiveTransaction::System(LiveSystemTransaction {
+        let early = AnyLiveTransaction::System(SystemTransaction {
             id: transaction_id(3),
             content: content(date(2026, 1, 5), vec![journal(&cash, &sales(), 5_000)]),
         });
