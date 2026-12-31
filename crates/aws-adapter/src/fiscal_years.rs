@@ -76,7 +76,9 @@ pub(crate) fn parse(item: &Item) -> Result<FiscalYear, StorageError> {
         .ok_or_else(|| malformed(item, "the sort key holds no year"))?;
     let method = ConsumptionTaxMethod::from_spelling(string(item, "consumption_tax_method")?)
         .ok_or_else(|| malformed(item, "unknown consumption tax method"))?;
-    let mut year = FiscalYear::Open(OpenFiscalYear::new(id, method));
+    let mut year = OpenFiscalYear::new(id, method)
+        .map(FiscalYear::Open)
+        .map_err(|_| malformed(item, "the year is out of range"))?;
     for record in list(item, "closing_records")? {
         let record = record
             .as_m()
@@ -110,8 +112,6 @@ fn closing_record(item: &Item, record: &Item) -> Result<ClosingRecord, StorageEr
 
 #[cfg(test)]
 mod tests {
-    use domain::ids::CreatableFiscalYearId;
-
     use super::*;
     use crate::tests::TENANT_A;
 
@@ -124,7 +124,7 @@ mod tests {
     }
 
     fn open(method: ConsumptionTaxMethod) -> OpenFiscalYear {
-        OpenFiscalYear::new(FiscalYearId::new(2026), method)
+        OpenFiscalYear::new(FiscalYearId::new(2026), method).unwrap()
     }
 
     fn record(action: &str, by: &str, at: &str) -> AttributeValue {
@@ -171,14 +171,19 @@ mod tests {
     }
 
     #[test]
-    fn reads_back_a_stored_year_that_could_not_be_created_today() {
-        let tenant_id = TenantId::new(TENANT_A).unwrap();
-        for year in [1949, 2_000_000_000] {
-            assert!(CreatableFiscalYearId::new(year).is_err());
-            let year = OpenFiscalYear::new(FiscalYearId::new(year), ConsumptionTaxMethod::Exempt);
-            let year = FiscalYear::from(year);
-            assert_eq!(parse(&item(&tenant_id, &year)), Ok(year));
-        }
+    fn refuses_a_year_out_of_range() {
+        let mut item = item(
+            &TenantId::new(TENANT_A).unwrap(),
+            &open(ConsumptionTaxMethod::Exempt).into(),
+        );
+        item.insert("sk".to_owned(), s("FY#2101"));
+
+        assert_eq!(
+            parse(&item),
+            Err(StorageError {
+                message: "item FY#2101 is malformed: the year is out of range".to_owned()
+            })
+        );
     }
 
     #[test]

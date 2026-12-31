@@ -3,8 +3,8 @@ use application::create_fiscal_year::{self, CreateFiscalYearError};
 use application::list_fiscal_years::{self, ListFiscalYearsError};
 use application::ports::{Ledger, TenantDirectory};
 use chrono::{SecondsFormat, Utc};
-use domain::fiscal_year::{ConsumptionTaxMethod, FiscalYear};
-use domain::ids::{CreatableFiscalYearId, FiscalYearId};
+use domain::fiscal_year::{ConsumptionTaxMethod, FiscalYear, OpenFiscalYear};
+use domain::ids::FiscalYearId;
 use http::request::Parts;
 use rmcp::{
     ErrorData,
@@ -54,19 +54,24 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
     ) -> Result<CallToolResult, ErrorData> {
         let principal = principal(&parts)?;
         let tenant_id = tenant_id(params.tenant_id)?;
-        let year = creatable_year(params.year)?;
         let method = consumption_tax_method(&params.consumption_tax_method)?;
         let result = create_fiscal_year::create_fiscal_year(
             &*self.ledger,
             &principal,
             &tenant_id,
-            year,
+            FiscalYearId::new(params.year),
             method,
         )
         .await;
         match result {
             Ok(year) => answer(fiscal_year(&year.into())),
             Err(CreateFiscalYearError::NotAMember(error)) => not_a_member(error),
+            Err(CreateFiscalYearError::OutOfRange(error)) => refused(format!(
+                "{}年の会計年度は作成できません。{}年から{}年までの年を指定してください。",
+                error.id.year(),
+                OpenFiscalYear::MIN_YEAR,
+                OpenFiscalYear::MAX_YEAR
+            )),
             Err(CreateFiscalYearError::Exists(error)) => refused(format!(
                 "{}年の会計年度はすでに作成されています。",
                 error.id.year()
@@ -168,20 +173,6 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
             )
         })
     }
-}
-
-fn creatable_year(year: i32) -> Result<CreatableFiscalYearId, ErrorData> {
-    CreatableFiscalYearId::new(year).map_err(|error| {
-        ErrorData::invalid_params(
-            format!(
-                "{}年の会計年度は作成できません。{}年から{}年までの年を指定してください。",
-                error.year,
-                CreatableFiscalYearId::MIN,
-                CreatableFiscalYearId::MAX
-            ),
-            None,
-        )
-    })
 }
 
 fn consumption_tax_method(spelling: &str) -> Result<ConsumptionTaxMethod, ErrorData> {
@@ -307,7 +298,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn creates_only_a_year_in_range_and_stores_nothing_otherwise() {
+    async fn creates_only_a_year_in_range() {
         let ledger = InMemoryLedger::default();
         let create = |year: i32| {
             call(
@@ -321,37 +312,16 @@ mod tests {
             )
         };
 
-        let too_early = create(1949).await;
-        let earliest = create(1950).await;
-        let latest = create(2100).await;
-        let too_late = create(2101).await;
-        let listed = answer(
-            &call(
-                &ledger,
-                "list_fiscal_years",
-                json!({ "tenantId": TENANT_A }),
-            )
-            .await,
-        );
-
         assert_eq!(
-            error(&too_early),
-            (
-                INVALID_PARAMS,
-                "1949年の会計年度は作成できません。1950年から2100年までの年を指定してください。"
-            )
+            refusal(&create(1949).await),
+            "1949年の会計年度は作成できません。1950年から2100年までの年を指定してください。"
         );
         assert_eq!(
-            error(&too_late),
-            (
-                INVALID_PARAMS,
-                "2101年の会計年度は作成できません。1950年から2100年までの年を指定してください。"
-            )
+            refusal(&create(2101).await),
+            "2101年の会計年度は作成できません。1950年から2100年までの年を指定してください。"
         );
-        assert_eq!(
-            listed,
-            json!({ "fiscalYears": [answer(&earliest), answer(&latest)] })
-        );
+        assert_eq!(answer(&create(1950).await)["fiscalYear"], json!(1950));
+        assert_eq!(answer(&create(2100).await)["fiscalYear"], json!(2100));
     }
 
     #[tokio::test]

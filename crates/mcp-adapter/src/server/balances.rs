@@ -166,7 +166,8 @@ mod tests {
     /// of 消耗品費 paid in cash on 2026-01-15.
     async fn ledger() -> InMemoryLedger {
         let ledger = InMemoryLedger::default();
-        let year = OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt);
+        let year =
+            OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt).unwrap();
         ledger.put_fiscal_year(&TenantId::new(TENANT_A).unwrap(), year.into());
         let recorded = call(
             &ledger,

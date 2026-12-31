@@ -68,6 +68,13 @@ pub enum FiscalYear {
     Closed(ClosedFiscalYear),
 }
 
+/// The year is not from [`OpenFiscalYear::MIN_YEAR`] to
+/// [`OpenFiscalYear::MAX_YEAR`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FiscalYearOutOfRangeError {
+    pub id: FiscalYearId,
+}
+
 /// The fiscal year is closed, so it cannot be closed again or have its
 /// consumption tax method changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,12 +139,22 @@ impl From<ClosedFiscalYear> for FiscalYear {
 }
 
 impl OpenFiscalYear {
-    pub fn new(id: FiscalYearId, consumption_tax_method: ConsumptionTaxMethod) -> Self {
-        Self {
+    /// 青色申告 began with the 1950 tax reform.
+    pub const MIN_YEAR: i32 = 1950;
+    pub const MAX_YEAR: i32 = 2100;
+
+    pub fn new(
+        id: FiscalYearId,
+        consumption_tax_method: ConsumptionTaxMethod,
+    ) -> Result<Self, FiscalYearOutOfRangeError> {
+        if !(Self::MIN_YEAR..=Self::MAX_YEAR).contains(&id.year()) {
+            return Err(FiscalYearOutOfRangeError { id });
+        }
+        Ok(Self {
             id,
             consumption_tax_method,
             closing_records: Vec::new(),
-        }
+        })
     }
 
     pub fn id(&self) -> FiscalYearId {
@@ -205,7 +222,19 @@ mod tests {
     use crate::fixtures::{at, user};
 
     fn year() -> OpenFiscalYear {
-        OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt)
+        OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt).unwrap()
+    }
+
+    #[test]
+    fn takes_only_the_years_1950_to_2100() {
+        let new = |year| OpenFiscalYear::new(FiscalYearId::new(year), ConsumptionTaxMethod::Exempt);
+        for year in [1950, 2100] {
+            assert_eq!(new(year).unwrap().id(), FiscalYearId::new(year));
+        }
+        for year in [i32::MIN, 1949, 2101, i32::MAX] {
+            let id = FiscalYearId::new(year);
+            assert_eq!(new(year), Err(FiscalYearOutOfRangeError { id }));
+        }
     }
 
     #[test]

@@ -125,7 +125,7 @@ mod tests {
     }
 
     fn open_year() -> OpenFiscalYear {
-        OpenFiscalYear::new(id(), ConsumptionTaxMethod::Exempt)
+        OpenFiscalYear::new(id(), ConsumptionTaxMethod::Exempt).unwrap()
     }
 
     /// A ledger where tenant `TENANT_A` has fiscal year 2026, open and exempt.

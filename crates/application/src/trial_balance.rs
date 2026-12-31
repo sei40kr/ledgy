@@ -150,7 +150,8 @@ pub(crate) mod tests {
     /// in 2026.
     pub(crate) async fn two_years() -> InMemoryLedger {
         let ledger = ledger();
-        let year = OpenFiscalYear::new(FiscalYearId::new(2025), ConsumptionTaxMethod::Exempt);
+        let year =
+            OpenFiscalYear::new(FiscalYearId::new(2025), ConsumptionTaxMethod::Exempt).unwrap();
         ledger.put_fiscal_year(&tenant(TENANT_A), year.into());
         let sale =
             |date, amount| input(date, vec![journal(id_of("現金"), id_of("売上高"), amount)]);

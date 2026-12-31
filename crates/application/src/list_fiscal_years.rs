@@ -41,7 +41,9 @@ mod tests {
     use crate::fixtures::{TENANT_A, TENANT_B, member_of, tenant};
 
     fn year(year: i32) -> FiscalYear {
-        OpenFiscalYear::new(FiscalYearId::new(year), ConsumptionTaxMethod::Exempt).into()
+        OpenFiscalYear::new(FiscalYearId::new(year), ConsumptionTaxMethod::Exempt)
+            .unwrap()
+            .into()
     }
 
     #[tokio::test]
