@@ -1,8 +1,10 @@
 # Depreciation is computed from the register, and a register write may not change a closed year
 
-Each fixed asset's depreciation is computed from the register alone, never stored: `domain` walks the calendar years from the one the asset entered service in, so an asset older than the books needs no fiscal years before them. Booking a fiscal year sets the content of its one system transaction whose source is depreciation, so running it again after a correction makes the books match the register.
+Each fixed asset's depreciation is computed from the register alone, never stored: `domain` walks the calendar years from the one the asset entered service in, so an asset older than the books needs no fiscal years before them. A fiscal year books it as its one system transaction whose source is depreciation.
 
-Because the 減価償却費の計算 is recomputed, a closed year's figures would drift from its books if the register changed under it. A register write (registering, correcting, or soft-deleting an asset) is therefore refused if it would change any closed fiscal year's row for the asset, name included, and it carries a condition check of each open year whose row it changes, so a concurrent close cannot slip past. Every write also puts the register's version item on a condition, so register writes never interleave: the 少額減価償却資産 cap spans every asset entering service in a year, and a per-asset lock could not hold it.
+Every register write carries the new content of that transaction for each open fiscal year it changes, in the same `TransactWriteItems` as the asset, so no failure leaves the register and the books apart. Several years may start or stop referencing the same own account title, and `TransactWriteItems` takes one action per item, so the write adds up their counts. A write that would need more than 100 actions is refused, which takes more than about 30 open fiscal years. A fiscal year created after its assets has no entry until it is booked by hand or a register write changes it.
+
+Because the 減価償却費の計算 is recomputed, a closed year's figures would drift from its books if the register changed under it. A register write (registering, correcting, or soft-deleting an asset) is therefore refused if it would change any closed fiscal year's row for the asset, name included, and it carries a condition check of each open year whose row it changes, so a concurrent close cannot slip past. Every write, a booking by hand included, also puts the register's next version on a condition, so register writes never interleave and a booking computed from an older register never lands: the 少額減価償却資産 cap spans every asset entering service in a year, and a per-asset lock could not hold it.
 
 The transaction credits each account title once, by the depreciation of all its assets, since a transaction takes at most 50 lines and a register may hold more assets than that.
 
@@ -24,6 +26,7 @@ Ledgy books no 割増(特別)償却費 and does not take the elections of the 20
 
 ## Considered Options
 
+- Writing the register first and each year's entry after it: a failure in between would leave an entry that no longer matches the register, and nothing would say so.
 - Storing each year's depreciation: an asset older than the books would need its earlier years entered by hand, and a correction would have to rewrite every stored year.
 - Walking the tenant's fiscal years instead of calendar years: an asset older than the books would have no years to walk.
 - A revision history per asset, like transactions: the closed-year rule already keeps every filed report reproducible, and the register's own history is not a book the law requires.

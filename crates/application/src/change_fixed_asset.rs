@@ -5,7 +5,7 @@ use crate::ports::{Books, Ledger};
 use crate::principal::Principal;
 use crate::register_fixed_asset::{
     WriteFixedAssetError, check_account_title_depreciates, check_small_amount_cap_with, find, open,
-    open_changed_years, write,
+    write,
 };
 
 use WriteFixedAssetError as E;
@@ -19,12 +19,11 @@ pub async fn correct_fixed_asset<L: Ledger>(
 ) -> Result<FixedAsset, WriteFixedAssetError> {
     let books = open(ledger, principal, tenant_id).await?;
     let register = books.fixed_assets().await.map_err(E::Storage)?;
-    let before = find(&register, &id)?;
+    find(&register, &id)?;
     let after = FixedAsset::new(id, content).map_err(E::Invalid)?;
     check_account_title_depreciates(&books, &after).await?;
     check_small_amount_cap_with(&register, &after)?;
-    let years = open_changed_years(&books, Some(before), Some(&after)).await?;
-    write(&books, &register, after, false, years).await
+    write(&books, &register, after, false).await
 }
 
 pub async fn delete_fixed_asset<L: Ledger>(
@@ -35,11 +34,8 @@ pub async fn delete_fixed_asset<L: Ledger>(
 ) -> Result<(), WriteFixedAssetError> {
     let books = open(ledger, principal, tenant_id).await?;
     let register = books.fixed_assets().await.map_err(E::Storage)?;
-    let before = find(&register, id)?;
-    let years = open_changed_years(&books, Some(before), None).await?;
-    write(&books, &register, before.clone(), true, years)
-        .await
-        .map(|_| ())
+    let asset = find(&register, id)?.clone();
+    write(&books, &register, asset, true).await.map(|_| ())
 }
 
 #[cfg(test)]

@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
-use application::book_depreciation::{self, BookDepreciationError, BookedDepreciation};
+use application::book_depreciation::{
+    self, BookDepreciationError, BookedDepreciation, DepreciationNotBookableError,
+};
 use application::change_fixed_asset;
 use application::get_account_title_names::get_account_title_names;
 use application::list_fixed_assets::{self, ListFixedAssetsError};
@@ -9,13 +11,14 @@ use application::principal::Principal;
 use application::register_fixed_asset::{self, WriteFixedAssetError};
 use chrono::Datelike;
 use domain::fixed_asset::{
-    BusinessShare, Depreciation, DepreciationMethod, FixedAsset, FixedAssetContent,
-    FixedAssetError, FixedAssetKind, MethodColumn, MethodKind, RateColumn, UsefulLife,
-    UsefulLifeMismatchError,
+    BusinessShare, Depreciation, DepreciationEntryError, DepreciationMethod, FixedAsset,
+    FixedAssetContent, FixedAssetError, FixedAssetKind, MethodColumn, MethodKind, RateColumn,
+    UsefulLife, UsefulLifeMismatchError,
 };
 use domain::ids::{AccountTitleId, FiscalYearId, FixedAssetId, TenantId};
 use domain::money::{MAX_SAFE_YEN, MonetaryAmount, PositiveMonetaryAmount};
 use domain::name::Name;
+use domain::transaction::{MAX_LINES, TransactionContentError};
 use http::request::Parts;
 use rmcp::{
     ErrorData,
@@ -109,7 +112,7 @@ struct FixedAssetParams {
 #[tool_router(router = fixed_asset_router, vis = "pub(super)")]
 impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServer<L, D> {
     #[tool(
-        description = "Register a fixed asset (固定資産) in the tenant's register, from which book_depreciation computes its depreciation. The server issues its ID. Book its acquisition with record_transaction as usual, debiting its account title. Refused if it would change the depreciation of a closed fiscal year, or if the smallAmount assets entering service in one year would cost more than 3,000,000 yen. In the year the business starts or ends the law prorates that cap by month, which is not checked."
+        description = "Register a fixed asset (固定資産) in the tenant's register, from which its depreciation is computed. The depreciation entry (減価償却の仕訳) of every open fiscal year it depreciates in is booked or updated with it. The server issues its ID. Book its acquisition with record_transaction as usual, debiting its account title. Refused if it would change the depreciation of a closed fiscal year, or if the smallAmount assets entering service in one year would cost more than 3,000,000 yen. In the year the business starts or ends the law prorates that cap by month, which is not checked."
     )]
     async fn register_fixed_asset(
         &self,
@@ -167,7 +170,7 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
     }
 
     #[tool(
-        description = "Correct a fixed asset by giving every field again, or record its disposal (sale, scrapping, or turning to household use) with disposedOn: depreciation in that year runs to the month of disposal. Book the sale or the loss of the remaining book value with record_transaction. Refused if it would change the asset's row in a closed fiscal year's 減価償却費の計算, name included; reopen that year first. Run book_depreciation again for each open year it changes."
+        description = "Correct a fixed asset by giving every field again, or record its disposal (sale, scrapping, or turning to household use) with disposedOn: depreciation in that year runs to the month of disposal. Book the sale or the loss of the remaining book value with record_transaction. The depreciation entry of every open fiscal year it changes is updated with it. Refused if it would change the asset's row in a closed fiscal year's 減価償却費の計算, name included; reopen that year first."
     )]
     async fn correct_fixed_asset(
         &self,
@@ -195,7 +198,7 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
     }
 
     #[tool(
-        description = "Delete a fixed asset registered by mistake. Record a disposal with correct_fixed_asset instead. Refused if a closed fiscal year shows its depreciation. Run book_depreciation again for each open year it changes."
+        description = "Delete a fixed asset registered by mistake. Record a disposal with correct_fixed_asset instead. The depreciation entry of every open fiscal year it changes is updated with it, or removed once nothing depreciates. Refused if a closed fiscal year shows its depreciation."
     )]
     async fn delete_fixed_asset(
         &self,
@@ -215,7 +218,7 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
     }
 
     #[tool(
-        description = "Book an open fiscal year's depreciation (減価償却), computed from the fixed asset register, as one system transaction dated December 31, which no user updates or deletes. It debits 減価償却費 by the business parts (each asset's depreciation × 事業専用割合, rounded up) and 事業主貸 by the rest, and credits each account title by the whole depreciation of its assets. A year's depreciation is the full-year amount × the months in service / 12, a partial month counting whole, every yen fraction rounded up, leaving 1 yen of a tangible asset under straightLine and decliningBalance. Run it again after any correction to the register: it makes the transaction match, and removes it once nothing depreciates. Returns the year's 減価償却費の計算, a row per asset, and the content of the transaction, null when there is none."
+        description = "Book an open fiscal year's depreciation (減価償却), computed from the fixed asset register, as one system transaction dated December 31, which no user updates or deletes. It debits 減価償却費 by the business parts (each asset's depreciation × 事業専用割合, rounded up) and 事業主貸 by the rest, and credits each account title by the whole depreciation of its assets. A year's depreciation is the full-year amount × the months in service / 12, a partial month counting whole, every yen fraction rounded up, leaving 1 yen of a tangible asset under straightLine and decliningBalance. Registering, correcting, and deleting a fixed asset already keep the transaction of every open year up to date, so it is only needed for a fiscal year created after the assets were registered, or to see the figures. Returns the year's 減価償却費の計算, a row per asset, and the content of the transaction, null when there is none."
     )]
     async fn book_depreciation(
         &self,
@@ -244,11 +247,7 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
                     "entry": entry,
                 }))
             }
-            Err(BookDepreciationError::AmountOutOfRange(error)) => refused(format!(
-                "{}年の減価償却費（{}円）が大きすぎるため、記帳できません。",
-                year.year(),
-                error.value
-            )),
+            Err(BookDepreciationError::NotBookable(error)) => refused(not_bookable(error)),
             Err(BookDepreciationError::Write(error)) => write_refusal("book_depreciation", error),
         }
     }
@@ -477,7 +476,29 @@ fn refusal(tool: &str, error: WriteFixedAssetError) -> Result<CallToolResult, Er
             "{}年の会計年度は締められているため、その年の減価償却が変わる登録・訂正・削除はできません。先にその年度を再開してください。",
             error.id.year()
         ),
+        E::DepreciationNotBookable(error) => not_bookable(error),
+        E::TooManyChanges(_) => {
+            "この変更で減価償却の仕訳が変わる会計年度が多すぎるため、保存できません。".to_owned()
+        }
     })
+}
+
+fn not_bookable(error: DepreciationNotBookableError) -> String {
+    let year = error.year.year();
+    match error.error {
+        DepreciationEntryError::AmountOutOfRange(error) => format!(
+            "{year}年の減価償却費（{}円）が大きすぎるため、記帳できません。",
+            error.value
+        ),
+        DepreciationEntryError::Invalid(TransactionContentError::TooManyLines { count }) => {
+            format!(
+                "{year}年の減価償却の仕訳が{count}行になり、上限の{MAX_LINES}行を超えるため、記帳できません。固定資産の勘定科目をまとめてください。"
+            )
+        }
+        DepreciationEntryError::Invalid(
+            TransactionContentError::NoLines | TransactionContentError::Unbalanced { .. },
+        ) => format!("{year}年の減価償却の仕訳を作成できません。"),
+    }
 }
 
 fn invalid(error: FixedAssetError) -> String {
@@ -596,13 +617,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn books_the_years_depreciation_and_refuses_to_change_the_entry_by_hand() {
+    async fn books_the_depreciation_as_it_registers_and_refuses_to_change_it_by_hand() {
         let ledger = with_2026();
         call(&ledger, "register_fixed_asset", machine()).await;
         let year = json!({ "tenantId": TENANT_A, "year": 2026 });
 
-        let booked = answer(&call(&ledger, "book_depreciation", year).await);
-        let entry = &booked["entry"];
         let listed = call(
             &ledger,
             "list_transactions",
@@ -610,6 +629,8 @@ mod tests {
         )
         .await;
         let stored = &answer(&listed)["transactions"][0];
+        let booked = answer(&call(&ledger, "book_depreciation", year).await);
+        let entry = &booked["entry"];
         let mut deletion = json!({ "tenantId": TENANT_A, "baseRevision": 1 });
         deletion["transactionId"] = stored["id"].clone();
         let deleted = call(&ledger, "delete_transaction", deletion).await;

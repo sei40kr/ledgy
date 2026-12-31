@@ -10,8 +10,8 @@ mod transactions;
 pub use tenants::CognitoTenantDirectory;
 
 use application::ports::{
-    AddError, Books, CreateError, FixedAssetRegister, FixedAssetWrite, Ledger, OwnItem, OwnItems,
-    RenameError, SignedRequest, StorageError, Stored, StoredFile, TransactionPage,
+    AddError, Books, CreateError, FixedAssetRegister, FixedAssetRegisterWrite, Ledger, OwnItem,
+    OwnItems, RenameError, SignedRequest, StorageError, Stored, StoredFile, TransactionPage,
     TransactionQuery, TransactionWrite, UpdateError, WriteError,
 };
 use application::principal::TenantAccess;
@@ -305,7 +305,10 @@ impl Books for DynamoDbBooks {
         self.register().await
     }
 
-    async fn write_fixed_asset(&self, write: &FixedAssetWrite) -> Result<(), UpdateError> {
+    async fn write_fixed_asset_register(
+        &self,
+        write: &FixedAssetRegisterWrite,
+    ) -> Result<(), WriteError> {
         self.write_register(write).await
     }
 

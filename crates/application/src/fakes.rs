@@ -27,9 +27,10 @@ use domain::transaction::{
 };
 
 use crate::ports::{
-    AddError, Books, CreateError, FixedAssetRegister, FixedAssetWrite, Ledger, OwnItem, OwnItems,
-    Position, RenameError, SignedRequest, StorageError, Stored, StoredFile, TenantDirectory,
-    TransactionPage, TransactionQuery, TransactionWrite, UpdateError, WriteError,
+    AddError, Books, CreateError, FixedAssetRegister, FixedAssetRegisterWrite, FixedAssetWrite,
+    Ledger, OwnItem, OwnItems, Position, RenameError, SignedRequest, StorageError, Stored,
+    StoredFile, TenantDirectory, TransactionPage, TransactionQuery, TransactionWrite, UpdateError,
+    WriteError,
 };
 use crate::principal::TenantAccess;
 
@@ -328,6 +329,55 @@ impl State {
             return Some(WriteError::TooLarge);
         }
         id_refusal.or_else(|| self.effects_refusal(tenant_id, &write.years, &write.references))
+    }
+
+    /// The actions the storage adapter takes to make `content` that of the
+    /// system transaction, or what it refuses them for.
+    fn check_system_transaction(
+        &self,
+        tenant_id: &TenantId,
+        year: &OpenFiscalYear,
+        source: &SystemTransactionSource,
+        content: Option<&TransactionContent>,
+    ) -> Result<usize, WriteError> {
+        let read = self.system_transaction(tenant_id, year.id(), source);
+        let previous = read.as_ref().map(|read| &read.content);
+        let years = std::slice::from_ref(year);
+        let references = reference_changes(previous, content);
+        match self.effects_refusal(tenant_id, years, &references) {
+            Some(refusal) => Err(refusal),
+            None => Ok(1 + actions(years, &references, &summary_deltas(previous, content))),
+        }
+    }
+
+    fn apply_system_transaction(
+        &mut self,
+        tenant_id: &TenantId,
+        year: FiscalYearId,
+        source: &SystemTransactionSource,
+        content: Option<&TransactionContent>,
+    ) {
+        let read = self.system_transaction(tenant_id, year, source);
+        let previous = read.as_ref().map(|read| &read.content);
+        if previous == content {
+            return;
+        }
+        let references = reference_changes(previous, content);
+        self.apply_effects(tenant_id, &references, &summary_deltas(previous, content));
+        let n = self.system_transaction_ids.len();
+        let id = self
+            .system_transaction_ids
+            .entry((tenant_id.clone(), year, source.clone()))
+            .or_insert_with(|| {
+                TransactionId::new(format!("ffffffff-0000-4000-8000-{n:012x}")).unwrap()
+            })
+            .clone();
+        let stored = content.map(|content| SystemTransaction {
+            id: id.clone(),
+            content: content.clone(),
+        });
+        self.system_transactions
+            .insert((tenant_id.clone(), id), stored);
     }
 
     fn effects_refusal(
@@ -796,37 +846,11 @@ impl Books for InMemoryBooks {
         content: Option<&TransactionContent>,
     ) -> Result<(), WriteError> {
         let mut state = self.state.lock().unwrap();
-        let tenant_id = &self.tenant_id;
-        let read = state.system_transaction(tenant_id, year.id(), source);
-        let previous = read.as_ref().map(|read| &read.content);
-        if previous == content {
-            return Ok(());
-        }
-        let years = std::slice::from_ref(year);
-        let references = reference_changes(previous, content);
-        let summary_deltas = summary_deltas(previous, content);
-        if 1 + actions(years, &references, &summary_deltas) > MAX_ACTIONS {
+        let actions = state.check_system_transaction(&self.tenant_id, year, source, content)?;
+        if actions > MAX_ACTIONS {
             return Err(WriteError::TooLarge);
         }
-        if let Some(refusal) = state.effects_refusal(tenant_id, years, &references) {
-            return Err(refusal);
-        }
-        state.apply_effects(tenant_id, &references, &summary_deltas);
-        let n = state.system_transaction_ids.len();
-        let id = state
-            .system_transaction_ids
-            .entry((tenant_id.clone(), year.id(), source.clone()))
-            .or_insert_with(|| {
-                TransactionId::new(format!("ffffffff-0000-4000-8000-{n:012x}")).unwrap()
-            })
-            .clone();
-        let stored = content.map(|content| SystemTransaction {
-            id: id.clone(),
-            content: content.clone(),
-        });
-        state
-            .system_transactions
-            .insert((tenant_id.clone(), id), stored);
+        state.apply_system_transaction(&self.tenant_id, year.id(), source, content);
         Ok(())
     }
 
@@ -845,25 +869,40 @@ impl Books for InMemoryBooks {
         })
     }
 
-    async fn write_fixed_asset(&self, write: &FixedAssetWrite) -> Result<(), UpdateError> {
+    async fn write_fixed_asset_register(
+        &self,
+        write: &FixedAssetRegisterWrite,
+    ) -> Result<(), WriteError> {
         let mut state = self.state.lock().unwrap();
         let version = state.register_versions.get(&self.tenant_id).copied();
-        let years_unchanged = write.changed_years.iter().all(|year| {
-            let key = (self.tenant_id.clone(), year.id());
-            state.fiscal_years.get(&key) == Some(&year.clone().into())
-        });
-        if version.unwrap_or_default() != write.based_on_version || !years_unchanged {
-            return Err(UpdateError::Conflict);
+        if version.unwrap_or_default() != write.based_on_version {
+            return Err(WriteError::Conflict);
+        }
+        let source = SystemTransactionSource::Depreciation;
+        let mut actions = 1 + usize::from(write.changed_asset.is_some());
+        for entry in &write.depreciation_entries {
+            let content = entry.content.as_ref();
+            actions +=
+                state.check_system_transaction(&self.tenant_id, &entry.year, &source, content)?;
+        }
+        if actions > MAX_ACTIONS {
+            return Err(WriteError::TooLarge);
+        }
+        for entry in &write.depreciation_entries {
+            let content = entry.content.as_ref();
+            state.apply_system_transaction(&self.tenant_id, entry.year.id(), &source, content);
         }
         state
             .register_versions
             .insert(self.tenant_id.clone(), write.based_on_version + 1);
-        let key = (self.tenant_id.clone(), write.asset.id().clone());
-        let stored = StoredFixedAsset {
-            asset: write.asset.clone(),
-            deleted: write.deleted,
-        };
-        state.fixed_assets.insert(key, stored);
+        if let Some(FixedAssetWrite { asset, deleted }) = &write.changed_asset {
+            let key = (self.tenant_id.clone(), asset.id().clone());
+            let stored = StoredFixedAsset {
+                asset: asset.clone(),
+                deleted: *deleted,
+            };
+            state.fixed_assets.insert(key, stored);
+        }
         Ok(())
     }
 

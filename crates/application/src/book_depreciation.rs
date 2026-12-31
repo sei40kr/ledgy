@@ -1,14 +1,13 @@
+use domain::fiscal_year::OpenFiscalYear;
 use domain::fixed_asset::{
-    Depreciation, DepreciationEntryError, depreciation_entry, depreciation_rows,
+    Depreciation, DepreciationEntryError, FixedAsset, depreciation_entry, depreciation_rows,
 };
 use domain::ids::{FiscalYearId, TenantId};
-use domain::money::MonetaryAmountOutOfRangeError;
-use domain::transaction::{SystemTransactionSource, TransactionContent};
+use domain::transaction::TransactionContent;
 
-use crate::ports::{Books, Ledger};
+use crate::ports::{Books, DepreciationEntry, FixedAssetRegisterWrite, Ledger};
 use crate::principal::Principal;
-use crate::record_transaction::{WriteTransactionError, open, open_year};
-use crate::system_transaction::set_system_transaction;
+use crate::record_transaction::{WriteTransactionError, open, open_year, shared_refusal};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BookedDepreciation {
@@ -16,9 +15,15 @@ pub struct BookedDepreciation {
     pub entry: Option<TransactionContent>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DepreciationNotBookableError {
+    pub year: FiscalYearId,
+    pub error: DepreciationEntryError,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BookDepreciationError {
-    AmountOutOfRange(MonetaryAmountOutOfRangeError),
+    NotBookable(DepreciationNotBookableError),
     Write(WriteTransactionError),
 }
 
@@ -30,21 +35,52 @@ pub async fn book_depreciation<L: Ledger>(
 ) -> Result<BookedDepreciation, BookDepreciationError> {
     use BookDepreciationError as E;
     let books = open(ledger, principal, tenant_id).await.map_err(E::Write)?;
-    open_year(&books, year).await.map_err(E::Write)?;
+    let year = open_year(&books, year).await.map_err(E::Write)?;
     let register = books
         .fixed_assets()
         .await
         .map_err(|error| E::Write(WriteTransactionError::Storage(error)))?;
-    let rows = depreciation_rows(&register.assets, year);
-    let entry = depreciation_entry(year, &rows).map_err(|error| match error {
-        DepreciationEntryError::AmountOutOfRange(error) => E::AmountOutOfRange(error),
-        DepreciationEntryError::Invalid(error) => E::Write(WriteTransactionError::Invalid(error)),
-    })?;
-    let source = SystemTransactionSource::Depreciation;
-    set_system_transaction(&books, year, &source, entry.as_ref())
-        .await
-        .map_err(E::Write)?;
-    Ok(BookedDepreciation { rows, entry })
+    let rows = depreciation_rows(&register.assets, year.id());
+    let entry = entry_for(year, &rows).map_err(E::NotBookable)?;
+    let content = entry.content.clone();
+    let write = FixedAssetRegisterWrite {
+        based_on_version: register.version,
+        changed_asset: None,
+        depreciation_entries: vec![entry],
+    };
+    match books.write_fixed_asset_register(&write).await {
+        Ok(()) => Ok(BookedDepreciation {
+            rows,
+            entry: content,
+        }),
+        Err(error) => Err(E::Write(shared_refusal(&books, error).await)),
+    }
+}
+
+pub(crate) fn entries_for(
+    years: Vec<OpenFiscalYear>,
+    assets: &[FixedAsset],
+) -> Result<Vec<DepreciationEntry>, DepreciationNotBookableError> {
+    years
+        .into_iter()
+        .map(|year| {
+            let rows = depreciation_rows(assets, year.id());
+            entry_for(year, &rows)
+        })
+        .collect()
+}
+
+fn entry_for(
+    year: OpenFiscalYear,
+    rows: &[Depreciation],
+) -> Result<DepreciationEntry, DepreciationNotBookableError> {
+    match depreciation_entry(year.id(), rows) {
+        Ok(content) => Ok(DepreciationEntry { year, content }),
+        Err(error) => Err(DepreciationNotBookableError {
+            year: year.id(),
+            error,
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -71,8 +107,25 @@ mod tests {
         book_depreciation(ledger, &alice(), &tenant(TENANT_A), year).await
     }
 
+    fn open_2027(ledger: &InMemoryLedger) {
+        let year =
+            OpenFiscalYear::new(FiscalYearId::new(2027), ConsumptionTaxMethod::Exempt).unwrap();
+        ledger.put_fiscal_year(&tenant(TENANT_A), year.into());
+    }
+
     fn december(ledger: &InMemoryLedger) -> AccountTitleTotals {
-        ledger.monthly_summary(&tenant(TENANT_A), Month::of(day(2026, 12, 1)))
+        december_of(ledger, 2026)
+    }
+
+    fn december_of(ledger: &InMemoryLedger, year: i32) -> AccountTitleTotals {
+        ledger.monthly_summary(&tenant(TENANT_A), Month::of(day(year, 12, 1)))
+    }
+
+    fn wholly_business(amount: i64) -> AccountTitleTotals {
+        AccountTitleTotals::from([
+            (id_of("減価償却費"), debit(amount)),
+            (id_of("機械装置"), credit(amount)),
+        ])
     }
 
     fn debit(debit: i64) -> SideTotals {
@@ -123,31 +176,52 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn follows_the_register_as_assets_are_corrected_and_deleted() {
+    async fn every_open_years_entry_follows_the_register_without_being_booked() {
         let ledger = ledger();
+        open_2027(&ledger);
         let (tenant_id, id) = (tenant(TENANT_A), fixed_asset_id(1));
-        register(&ledger, 1, car(60)).await.unwrap();
-        book(&ledger, 2026).await.unwrap();
+        let totals = || (december_of(&ledger, 2026), december_of(&ledger, 2027));
 
-        correct_fixed_asset(&ledger, &alice(), &tenant_id, id.clone(), car(100))
+        register(&ledger, 1, car(100)).await.unwrap();
+        let registered = totals();
+        register(&ledger, 2, car(100)).await.unwrap();
+        let second_registered = totals();
+        let disposed = FixedAssetContent {
+            disposed_on: Some(day(2027, 6, 30)),
+            ..car(100)
+        };
+        correct_fixed_asset(&ledger, &alice(), &tenant_id, id.clone(), disposed)
             .await
             .unwrap();
-        book(&ledger, 2026).await.unwrap();
-        let corrected = december(&ledger);
+        let corrected = totals();
         delete_fixed_asset(&ledger, &alice(), &tenant_id, &id)
             .await
             .unwrap();
-        let emptied = book(&ledger, 2026).await.unwrap();
+        let first_deleted = totals();
+        delete_fixed_asset(&ledger, &alice(), &tenant_id, &fixed_asset_id(2))
+            .await
+            .unwrap();
+        let emptied = totals();
 
-        assert_eq!(
-            corrected,
-            AccountTitleTotals::from([
-                (id_of("減価償却費"), debit(37_500)),
-                (id_of("機械装置"), credit(37_500)),
-            ])
-        );
-        assert_eq!(emptied.entry, None);
-        assert_eq!(december(&ledger), AccountTitleTotals::new());
+        let both = |in_2026, in_2027| (wholly_business(in_2026), wholly_business(in_2027));
+        assert_eq!(registered, both(37_500, 150_000));
+        assert_eq!(second_registered, both(75_000, 300_000));
+        assert_eq!(corrected, both(75_000, 225_000));
+        assert_eq!(first_deleted, both(37_500, 150_000));
+        assert_eq!(emptied, Default::default());
+    }
+
+    #[tokio::test]
+    async fn books_a_year_created_after_its_assets_were_registered() {
+        let ledger = ledger();
+        register(&ledger, 1, car(100)).await.unwrap();
+        open_2027(&ledger);
+        let before = december_of(&ledger, 2027);
+
+        book(&ledger, 2027).await.unwrap();
+
+        assert_eq!(before, AccountTitleTotals::new());
+        assert_eq!(december_of(&ledger, 2027), wholly_business(150_000));
     }
 
     #[tokio::test]
@@ -158,6 +232,7 @@ mod tests {
             OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt).unwrap();
         let closed = open.close(UserId::new("bob").unwrap(), at(0));
         ledger.put_fiscal_year(&tenant(TENANT_A), closed.into());
+        let booked = december(&ledger);
 
         let refused = |error| Err(BookDepreciationError::Write(error));
         assert_eq!(
@@ -176,7 +251,7 @@ mod tests {
                 }
             ))
         );
-        assert_eq!(december(&ledger), AccountTitleTotals::new());
+        assert_eq!(december(&ledger), booked);
     }
 
     #[tokio::test]

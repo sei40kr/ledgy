@@ -1,4 +1,6 @@
-use application::ports::{FixedAssetRegister, FixedAssetWrite, StorageError, UpdateError};
+use application::ports::{
+    FixedAssetRegister, FixedAssetRegisterWrite, FixedAssetWrite, StorageError, WriteError,
+};
 use aws_sdk_dynamodb::error::BuildError;
 use aws_sdk_dynamodb::types::{AttributeValue, Put, TransactWriteItem};
 use chrono::NaiveDate;
@@ -8,10 +10,12 @@ use domain::fixed_asset::{
 };
 use domain::ids::{AccountTitleId, FixedAssetId};
 use domain::money::{MonetaryAmount, PositiveMonetaryAmount};
+use domain::transaction::SystemTransactionSource;
 
+use crate::DynamoDbBooks;
 use crate::item::{Item, malformed, number, s, string};
-use crate::own::{condition_failed, conflicted, deleted, name};
-use crate::{DynamoDbBooks, storage_error};
+use crate::own::{deleted, name};
+use crate::transactions::{Action, SystemChange};
 
 const PREFIX: &str = "FA#";
 const REGISTER_VERSION: &str = "FAREG";
@@ -33,44 +37,56 @@ impl DynamoDbBooks {
         Ok(FixedAssetRegister { version, assets })
     }
 
-    pub(crate) async fn write_register(&self, write: &FixedAssetWrite) -> Result<(), UpdateError> {
-        let actions = || -> Result<Vec<TransactWriteItem>, BuildError> {
-            let mut register = self.key(REGISTER_VERSION.to_owned());
-            let next = AttributeValue::N((write.based_on_version + 1).to_string());
-            register.insert("version".to_owned(), next);
-            let register = Put::builder()
-                .table_name(&self.table_name)
-                .set_item(Some(register));
-            let register = match write.based_on_version {
-                0 => register.condition_expression("attribute_not_exists(sk)"),
-                base => register
-                    .condition_expression("version = :base")
-                    .expression_attribute_values(":base", AttributeValue::N(base.to_string())),
-            };
-            let mut item = self.key(format!("{PREFIX}{}", write.asset.id().as_str()));
-            item.extend(attributes(write.asset.content(), write.deleted));
-            let asset = Put::builder()
+    pub(crate) async fn write_register(
+        &self,
+        write: &FixedAssetRegisterWrite,
+    ) -> Result<(), WriteError> {
+        let source = SystemTransactionSource::Depreciation;
+        let mut changes = Vec::new();
+        for entry in &write.depreciation_entries {
+            let change = self
+                .system_change(entry.year.id(), &source, entry.content.as_ref())
+                .await
+                .map_err(WriteError::Storage)?;
+            changes.extend(change);
+        }
+        self.apply(self.register_actions(write, &changes)).await
+    }
+
+    fn register_actions(
+        &self,
+        write: &FixedAssetRegisterWrite,
+        changes: &[SystemChange],
+    ) -> Result<Vec<Action>, BuildError> {
+        let mut version = self.key(REGISTER_VERSION.to_owned());
+        let next = AttributeValue::N((write.based_on_version + 1).to_string());
+        version.insert("version".to_owned(), next);
+        let version = Put::builder()
+            .table_name(&self.table_name)
+            .set_item(Some(version));
+        let version = match write.based_on_version {
+            0 => version.condition_expression("attribute_not_exists(sk)"),
+            base => version
+                .condition_expression("version = :base")
+                .expression_attribute_values(":base", AttributeValue::N(base.to_string())),
+        };
+        let mut actions = vec![(
+            TransactWriteItem::builder().put(version.build()?).build(),
+            Some(WriteError::Conflict),
+        )];
+        if let Some(FixedAssetWrite { asset, deleted }) = &write.changed_asset {
+            let mut item = self.key(format!("{PREFIX}{}", asset.id().as_str()));
+            item.extend(attributes(asset.content(), *deleted));
+            let put = Put::builder()
                 .table_name(&self.table_name)
                 .set_item(Some(item))
                 .build()?;
-            let mut actions = vec![
-                TransactWriteItem::builder().put(register.build()?).build(),
-                TransactWriteItem::builder().put(asset).build(),
-            ];
-            for year in &write.changed_years {
-                actions.push(self.year_unchanged(year)?);
-            }
-            Ok(actions)
-        };
-        let actions = actions().map_err(|error| UpdateError::Storage(storage_error(error)))?;
-        let count = actions.len();
-        self.transact(actions).await.map_err(|error| {
-            if (0..count).any(|n| condition_failed(&error, n) || conflicted(&error, n)) {
-                UpdateError::Conflict
-            } else {
-                UpdateError::Storage(storage_error(error))
-            }
-        })
+            actions.push((TransactWriteItem::builder().put(put).build(), None));
+        }
+        let entries = write.depreciation_entries.iter();
+        let years: Vec<_> = entries.map(|entry| entry.year.clone()).collect();
+        actions.extend(self.system_actions(&years, changes)?);
+        Ok(actions)
     }
 }
 
@@ -156,11 +172,13 @@ fn asset(item: &Item) -> Result<FixedAsset, StorageError> {
 
 #[cfg(test)]
 mod tests {
-    use application::ports::Books;
+    use application::ports::{Books, DepreciationEntry};
     use aws_sdk_dynamodb::operation::get_item::GetItemOutput;
     use aws_sdk_dynamodb::operation::query::QueryOutput;
-    use aws_smithy_mocks::mock;
+    use aws_smithy_mocks::{Rule, mock};
     use domain::fiscal_year::ConsumptionTaxMethod;
+    use domain::fixed_asset::{Depreciation, depreciation_entry, depreciation_rows};
+    use domain::ids::{AccountTitleIdSuffix, AssetAccountTitleId, FiscalYearId};
     use domain::name::Name;
 
     use super::*;
@@ -209,38 +227,86 @@ mod tests {
         machine(NaiveDate::from_ymd_opt(2027, 6, 30))
     }
 
+    const SOFTWARE: &str = "asset_software-1";
+
+    fn software(amount: i64) -> Vec<Depreciation> {
+        let content = FixedAssetContent {
+            account_title_id: AssetAccountTitleId::new(
+                AccountTitleIdSuffix::new("software-1").unwrap(),
+            ),
+            cost: PositiveMonetaryAmount::new(MonetaryAmount::new(amount * 5).unwrap()).unwrap(),
+            method: DepreciationMethod::StraightLine(UsefulLife::new(5).unwrap()),
+            business_share: BusinessShare::new(100).unwrap(),
+            acquired_on: NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+            in_service_on: NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+            ..machine(None).content().clone()
+        };
+        let asset = FixedAsset::new(FixedAssetId::new(ID).unwrap(), content).unwrap();
+        depreciation_rows(&[asset], FiscalYearId::new(2026))
+    }
+
+    fn entry(id: i32, amount: Option<i64>) -> DepreciationEntry {
+        DepreciationEntry {
+            year: year(id, ConsumptionTaxMethod::General),
+            content: amount.and_then(|amount| {
+                depreciation_entry(FiscalYearId::new(id), &software(amount)).unwrap()
+            }),
+        }
+    }
+
+    fn nothing_booked() -> Rule {
+        mock!(aws_sdk_dynamodb::Client::get_item)
+            .match_requests(|req| {
+                let AttributeValue::S(sk) = &req.key().unwrap()["sk"] else {
+                    return false;
+                };
+                sk.starts_with("TX#")
+            })
+            .then_output(|| GetItemOutput::builder().build())
+    }
+
+    fn keys(actions: &[TransactWriteItem]) -> Vec<String> {
+        let sk = |action: &TransactWriteItem| {
+            let item = match (action.put(), action.update(), action.condition_check()) {
+                (Some(put), _, _) => put.item(),
+                (_, Some(update), _) => update.key(),
+                (_, _, Some(check)) => check.key(),
+                _ => unreachable!("{action:?}"),
+            };
+            item["sk"].as_s().unwrap().clone()
+        };
+        actions.iter().map(sk).collect()
+    }
+
     #[tokio::test]
     async fn puts_the_asset_and_the_next_register_version_in_one_transaction() {
         let sent = Transactions::default();
         let books = books(&[
             &transact(&sent).then_output(committed),
+            &nothing_booked(),
             &transact(&sent).then_output(committed),
-            &transact(&sent).then_error(canceled(&["ConditionalCheckFailed", "None", "None"])),
-            &transact(&sent).then_error(canceled(&["TransactionConflict", "None", "None"])),
-            &transact(&sent).then_error(canceled(&["None", "None", "ConditionalCheckFailed"])),
         ])
         .await;
-        let first = FixedAssetWrite {
+        let first = FixedAssetRegisterWrite {
             based_on_version: 0,
-            asset: machine(None),
-            deleted: false,
-            changed_years: Vec::new(),
+            changed_asset: Some(FixedAssetWrite {
+                asset: machine(None),
+                deleted: false,
+            }),
+            depreciation_entries: Vec::new(),
         };
-        let second = FixedAssetWrite {
+        let second = FixedAssetRegisterWrite {
             based_on_version: 4,
-            asset: disposed(),
-            deleted: true,
-            changed_years: vec![year(2027, ConsumptionTaxMethod::General)],
+            changed_asset: Some(FixedAssetWrite {
+                asset: disposed(),
+                deleted: true,
+            }),
+            depreciation_entries: vec![entry(2027, None)],
         };
 
-        assert_eq!(books.write_fixed_asset(&first).await, Ok(()));
-        assert_eq!(books.write_fixed_asset(&second).await, Ok(()));
-        for _ in 0..3 {
-            assert_eq!(
-                books.write_fixed_asset(&second).await,
-                Err(UpdateError::Conflict)
-            );
-        }
+        assert_eq!(books.write_fixed_asset_register(&first).await, Ok(()));
+        assert_eq!(books.write_fixed_asset_register(&second).await, Ok(()));
+
         let sent = sent.lock().unwrap();
         let [register, asset] = sent[0].as_slice() else {
             panic!("{:?}", sent[0]);
@@ -272,6 +338,81 @@ mod tests {
         );
         assert_eq!(asset.put().unwrap().item(), &disposed_machine_item(true));
         assert_eq!(check.condition_check().unwrap().key(), &key("FY#2027"));
+    }
+
+    #[tokio::test]
+    async fn books_every_years_entry_in_the_same_transaction_as_the_asset() {
+        let sent = Transactions::default();
+        let books = books(&[
+            &nothing_booked(),
+            &nothing_booked(),
+            &transact(&sent).then_output(committed),
+        ])
+        .await;
+        let write = FixedAssetRegisterWrite {
+            based_on_version: 4,
+            changed_asset: Some(FixedAssetWrite {
+                asset: machine(None),
+                deleted: false,
+            }),
+            depreciation_entries: vec![entry(2026, Some(1_000)), entry(2027, Some(2_000))],
+        };
+
+        assert_eq!(books.write_fixed_asset_register(&write).await, Ok(()));
+
+        let sent = sent.lock().unwrap();
+        let keys = keys(&sent[0]);
+        assert_eq!(keys[..2], ["FAREG".to_owned(), format!("FA#{ID}")]);
+        assert!(keys[2].starts_with("TX#") && keys[3].starts_with("TX#"));
+        assert_ne!(keys[2], keys[3]);
+        assert_eq!(
+            keys[4..],
+            [
+                "FY#2026",
+                "FY#2027",
+                &format!("AT#{SOFTWARE}"),
+                "MS#2026-12",
+                "MS#2027-12"
+            ]
+        );
+        let references = sent[0][6].update().unwrap();
+        assert_eq!(
+            references.expression_attribute_values().unwrap()[":delta"],
+            AttributeValue::N("2".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_a_write_by_what_changed_since_it_was_read() {
+        let write = FixedAssetRegisterWrite {
+            based_on_version: 4,
+            changed_asset: None,
+            depreciation_entries: vec![entry(2026, Some(1_000))],
+        };
+        let id = SOFTWARE.parse().unwrap();
+        let year_changed = WriteError::FiscalYearChanged(FiscalYearId::new(2026));
+        let cases: [(&'static [&'static str], _); 5] = [
+            (&["ConditionalCheckFailed"], WriteError::Conflict),
+            (&["TransactionConflict"], WriteError::Conflict),
+            (&["None", "ConditionalCheckFailed"], WriteError::Exists),
+            (&["None", "None", "ConditionalCheckFailed"], year_changed),
+            (
+                &["None", "None", "None", "ConditionalCheckFailed"],
+                WriteError::AccountTitleDeleted(id),
+            ),
+        ];
+        for (reasons, refusal) in cases {
+            let sent = Transactions::default();
+            let books = books(&[
+                &nothing_booked(),
+                &transact(&sent).then_error(canceled(reasons)),
+            ])
+            .await;
+
+            let refused = books.write_fixed_asset_register(&write).await;
+
+            assert_eq!(refused, Err(refusal));
+        }
     }
 
     #[tokio::test]

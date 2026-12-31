@@ -7,11 +7,14 @@ use domain::fixed_asset::{
 use domain::ids::{AccountTitleId, FiscalYearId, FixedAssetId, TenantId};
 use domain::standard_account_titles::standard_account_titles;
 
+use crate::book_depreciation::{DepreciationNotBookableError, entries_for};
 use crate::change_account_title::AccountTitleNotFoundError;
 use crate::ports::{
-    Books, ConflictError, FixedAssetRegister, FixedAssetWrite, Ledger, StorageError, UpdateError,
+    Books, ConflictError, FixedAssetRegister, FixedAssetRegisterWrite, FixedAssetWrite, Ledger,
+    StorageError, WriteError,
 };
 use crate::principal::{NotAMemberError, Principal};
+use crate::record_transaction::TooManyChangesError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FixedAssetNotFoundError {
@@ -32,6 +35,8 @@ pub enum WriteFixedAssetError {
     AccountTitleNotDepreciated(AccountTitleNotDepreciatedError),
     SmallAmountCapExceeded(SmallAmountCapExceededError),
     FiscalYearClosed(FiscalYearClosedError),
+    DepreciationNotBookable(DepreciationNotBookableError),
+    TooManyChanges(TooManyChangesError),
     Conflict(ConflictError),
     Storage(StorageError),
 }
@@ -53,8 +58,7 @@ pub async fn register_fixed_asset<L: Ledger>(
     let asset = FixedAsset::new(id, content).map_err(E::Invalid)?;
     check_account_title_depreciates(&books, &asset).await?;
     check_small_amount_cap_with(&register, &asset)?;
-    let years = open_changed_years(&books, None, Some(&asset)).await?;
-    write(&books, &register, asset, false, years).await
+    write(&books, &register, asset, false).await
 }
 
 pub(crate) async fn open<L: Ledger>(
@@ -104,16 +108,24 @@ pub(crate) fn check_small_amount_cap_with(
     if content.method != DepreciationMethod::SmallAmount {
         return Ok(());
     }
-    let others = register
-        .assets
-        .iter()
-        .filter(|other| other.id() != asset.id());
-    let assets: Vec<FixedAsset> = others.chain([asset]).cloned().collect();
+    let assets = assets_after(register, asset, false);
     check_full_year_small_amount_cap(&assets, FiscalYearId::of(content.in_service_on))
         .map_err(E::SmallAmountCapExceeded)
 }
 
-pub(crate) async fn open_changed_years<B: Books>(
+fn assets_after(
+    register: &FixedAssetRegister,
+    asset: &FixedAsset,
+    deleted: bool,
+) -> Vec<FixedAsset> {
+    let others = register
+        .assets
+        .iter()
+        .filter(|other| other.id() != asset.id());
+    others.chain((!deleted).then_some(asset)).cloned().collect()
+}
+
+async fn open_changed_years<B: Books>(
     books: &B,
     before: Option<&FixedAsset>,
     after: Option<&FixedAsset>,
@@ -134,18 +146,39 @@ pub(crate) async fn write<B: Books>(
     register: &FixedAssetRegister,
     asset: FixedAsset,
     deleted: bool,
-    changed_years: Vec<OpenFiscalYear>,
 ) -> Result<FixedAsset, E> {
-    let write = FixedAssetWrite {
+    let before = find(register, asset.id()).ok();
+    let after = (!deleted).then_some(&asset);
+    let years = open_changed_years(books, before, after).await?;
+    let assets = assets_after(register, &asset, deleted);
+    let write = FixedAssetRegisterWrite {
         based_on_version: register.version,
-        asset,
-        deleted,
-        changed_years,
+        changed_asset: Some(FixedAssetWrite {
+            asset: asset.clone(),
+            deleted,
+        }),
+        depreciation_entries: entries_for(years, &assets).map_err(E::DepreciationNotBookable)?,
     };
-    match books.write_fixed_asset(&write).await {
-        Ok(()) => Ok(write.asset),
-        Err(UpdateError::Conflict) => Err(E::Conflict(ConflictError)),
-        Err(UpdateError::Storage(error)) => Err(E::Storage(error)),
+    match books.write_fixed_asset_register(&write).await {
+        Ok(()) => Ok(asset),
+        Err(error) => Err(refusal(error)),
+    }
+}
+
+fn refusal(error: WriteError) -> E {
+    match error {
+        WriteError::AccountTitleDeleted(id) => {
+            E::AccountTitleNotFound(AccountTitleNotFoundError { id })
+        }
+        WriteError::TooLarge => E::TooManyChanges(TooManyChangesError),
+        WriteError::Storage(error) => E::Storage(error),
+        WriteError::Exists
+        | WriteError::Stale
+        | WriteError::FiscalYearChanged(_)
+        | WriteError::PartnerDeleted(_)
+        | WriteError::TagDeleted(_)
+        | WriteError::SupportingDocumentDeleted(_)
+        | WriteError::Conflict => E::Conflict(ConflictError),
     }
 }
 

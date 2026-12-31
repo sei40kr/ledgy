@@ -222,13 +222,15 @@ pub trait Books: Send + Sync {
     fn fixed_assets(&self)
     -> impl Future<Output = Result<FixedAssetRegister, StorageError>> + Send;
 
-    /// Applies `write` only if the register is still at the version it is
-    /// based on and each of its fiscal years is unchanged since it was read
-    /// open.
-    fn write_fixed_asset(
+    /// Applies `write` all at once, or nothing of it, only if the register is
+    /// still at the version it is based on and each of its fiscal years is
+    /// unchanged since it was read open. The register moves to the next
+    /// version even when no asset changes. The entries replace whatever is
+    /// booked before, and the monthly summaries and the references follow.
+    fn write_fixed_asset_register(
         &self,
-        write: &FixedAssetWrite,
-    ) -> impl Future<Output = Result<(), UpdateError>> + Send;
+        write: &FixedAssetRegisterWrite,
+    ) -> impl Future<Output = Result<(), WriteError>> + Send;
 
     /// Records the upload of the file `document` is to hold, only if the
     /// tenant has no upload with its ID. It never changes.
@@ -301,11 +303,22 @@ pub struct FixedAssetRegister {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FixedAssetWrite {
+pub struct FixedAssetRegisterWrite {
     pub based_on_version: u64,
+    pub changed_asset: Option<FixedAssetWrite>,
+    pub depreciation_entries: Vec<DepreciationEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FixedAssetWrite {
     pub asset: FixedAsset,
     pub deleted: bool,
-    pub changed_years: Vec<OpenFiscalYear>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DepreciationEntry {
+    pub year: OpenFiscalYear,
+    pub content: Option<TransactionContent>,
 }
 
 /// An HTTP request signed for the client to send as is.

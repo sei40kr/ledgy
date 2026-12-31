@@ -31,6 +31,7 @@ pub mod ports;
 pub mod principal;
 pub mod record_transaction;
 pub mod register_fixed_asset;
+#[cfg(test)]
 mod system_transaction;
 pub mod trial_balance;
 pub mod upload_supporting_document;
