@@ -72,8 +72,8 @@ pub trait Books: Send + Sync {
         updated: &FiscalYear,
     ) -> impl Future<Output = Result<(), UpdateError>> + Send;
 
-    /// Replaces the stored year `read` with `updated`, the same year under
-    /// another household apportionment, and applies `entry` with it.
+    /// Replaces the stored year `read` with `updated`, the same year after one
+    /// household apportionment changed, and applies `entry` with it.
     fn update_household_apportionment(
         &self,
         read: &Versioned<FiscalYear>,

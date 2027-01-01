@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 
 use application::get_account_title_names::get_account_title_names;
-use application::get_household_apportionment::{self, GetHouseholdApportionmentError};
 use application::household_apportionment::HouseholdApportionmentNotBookableError;
+use application::list_household_apportionments::{self, ListHouseholdApportionmentsError};
 use application::ports::{Ledger, TenantDirectory};
 use application::set_household_apportionment::{self, SetHouseholdApportionmentError};
 use domain::business_share::BusinessShare;
-use domain::household_apportionment::{HouseholdApportionment, HouseholdApportionmentError};
+use domain::household_apportionment::HouseholdApportionment;
 use domain::ids::{AccountTitleId, FiscalYearId};
 use domain::transaction::MAX_LINES;
 use http::request::Parts;
@@ -45,7 +45,7 @@ struct HouseholdApportionmentParams {
 #[tool_router(router = household_apportionment_router, vis = "pub(super)")]
 impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServer<L, D> {
     #[tool(
-        description = "Set the business share (事業専用割合) of one expense account title in an open fiscal year's household apportionment (家事按分), such as rent or a phone plan partly for the household. Record the expense's whole amount with record_transaction: the household part of its balance over the year is moved to 事業主貸 by one system transaction dated December 31, which follows every later change to the apportionment and to the expense's transactions. The business part is rounded up to the yen. Do not use it for an expense whose transactions already leave out the household part. An expense with no share is wholly business, and a new fiscal year starts with no shares. 減価償却費 is refused: a fixed asset has a share of its own. Returns the year's whole household apportionment."
+        description = "Set the household apportionment (家事按分) of one expense account title in an open fiscal year: its business share (事業専用割合), such as for rent or a phone plan partly for the household. A fiscal year has one for each expense, and setting it again replaces it. Record the expense's whole amount with record_transaction: the household part of its balance over the year is moved to 事業主貸 by the year's one system transaction dated December 31, which follows every later change to the household apportionments and to the expenses' transactions. The business part is rounded up to the yen. Do not use it for an expense whose transactions already leave out the household part. An expense with none is wholly business, and a new fiscal year starts with none. 減価償却費 is refused: a fixed asset has a business share of its own."
     )]
     async fn set_household_apportionment(
         &self,
@@ -88,13 +88,13 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
                 );
                 BTreeMap::new()
             });
-        answer(household_apportionment(year, &apportionment, &names))
+        answer(household_apportionment(&apportionment, &names))
     }
 
     #[tool(
-        description = "Get the household apportionment (家事按分) of a fiscal year: each expense account title with a business share (事業専用割合), and the share in percent. The amounts moved to 事業主貸 are in the system transaction dated December 31, which list_transactions returns."
+        description = "List the household apportionments (家事按分) of a fiscal year: the business share (事業専用割合), in percent, of each expense account title that has one. The amounts moved to 事業主貸 are in the system transaction dated December 31, which list_transactions returns."
     )]
-    async fn get_household_apportionment(
+    async fn list_household_apportionments(
         &self,
         Extension(parts): Extension<Parts>,
         Parameters(params): Parameters<FiscalYearParams>,
@@ -102,23 +102,28 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
         let principal = principal(&parts)?;
         let tenant_id = tenant_id(params.tenant_id)?;
         let year = FiscalYearId::new(params.year);
-        let result = get_household_apportionment::get_household_apportionment(
+        let result = list_household_apportionments::list_household_apportionments(
             &*self.ledger,
             &principal,
             &tenant_id,
             year,
         )
         .await;
-        use GetHouseholdApportionmentError as E;
-        let apportionment = match result {
-            Ok(apportionment) => apportionment,
+        use ListHouseholdApportionmentsError as E;
+        let apportionments = match result {
+            Ok(apportionments) => apportionments,
             Err(E::NotAMember(error)) => return not_a_member(error),
             Err(E::FiscalYearNotFound(error)) => return refused(no_fiscal_year(error.id)),
-            Err(E::Storage(error)) => return read_failure("get_household_apportionment", error),
+            Err(E::Storage(error)) => return read_failure("list_household_apportionments", error),
         };
         match get_account_title_names(&*self.ledger, &principal, &tenant_id).await {
-            Ok(names) => answer(household_apportionment(year, &apportionment, &names)),
-            Err(error) => names_refusal("get_household_apportionment", error),
+            Ok(names) => answer(json!({
+                "householdApportionments": apportionments
+                    .iter()
+                    .map(|apportionment| household_apportionment(apportionment, &names))
+                    .collect::<Vec<_>>(),
+            })),
+            Err(error) => names_refusal("list_household_apportionments", error),
         }
     }
 }
@@ -136,23 +141,15 @@ pub(super) fn business_share(percent: u64) -> Result<BusinessShare, ErrorData> {
 }
 
 fn household_apportionment(
-    year: FiscalYearId,
     apportionment: &HouseholdApportionment,
     names: &BTreeMap<AccountTitleId, String>,
 ) -> Value {
-    let business_shares: Vec<Value> = apportionment
-        .business_shares()
-        .iter()
-        .map(|(id, share)| {
-            let id = AccountTitleId::Expense(id.clone());
-            json!({
-                "accountTitleId": id.to_string(),
-                "accountTitleName": names.get(&id),
-                "businessShare": share.percent(),
-            })
-        })
-        .collect();
-    json!({ "fiscalYear": year.year(), "businessShares": business_shares })
+    let id = AccountTitleId::Expense(apportionment.expense_id().clone());
+    json!({
+        "accountTitleId": id.to_string(),
+        "accountTitleName": names.get(&id),
+        "businessShare": apportionment.business_share().percent(),
+    })
 }
 
 fn no_fiscal_year(id: FiscalYearId) -> String {
@@ -174,13 +171,14 @@ fn set_refusal(error: SetHouseholdApportionmentError) -> Result<CallToolResult, 
             error.id.year()
         ),
         E::AccountTitleNotFound(error) => format!("勘定科目「{}」はありません。", error.id),
-        E::Invalid(HouseholdApportionmentError::DepreciationExpense { id }) => format!(
+        E::DepreciationExpense(error) => format!(
             "勘定科目「{}」は減価償却費のため、家事按分できません。固定資産ごとの事業専用割合を correct_fixed_asset で指定してください。",
-            AccountTitleId::Expense(id)
+            AccountTitleId::Expense(error.id)
         ),
-        E::Invalid(HouseholdApportionmentError::TooManyExpenses { count }) => {
-            format!("家事按分する勘定科目は{MAX_LINES}科目までです（{count}科目になります）。")
-        }
+        E::TooManyHouseholdApportionments(error) => format!(
+            "家事按分する勘定科目は{MAX_LINES}科目までです（{}科目になります）。",
+            error.count
+        ),
         E::NotBookable(error) => not_bookable(error),
     })
 }
@@ -247,22 +245,19 @@ mod tests {
         });
         answer(&call(&ledger, "record_transaction", rent).await);
 
-        let got = answer(&call(&ledger, "get_household_apportionment", year()).await);
+        let listed = answer(&call(&ledger, "list_household_apportionments", year()).await);
         let december = json!({ "tenantId": TENANT_A, "from": "2026-12-31" });
         let booked = answer(&call(&ledger, "list_transactions", december).await);
 
         assert_eq!(
             set,
             json!({
-                "fiscalYear": 2026,
-                "businessShares": [{
-                    "accountTitleId": "expense_rent",
-                    "accountTitleName": "地代家賃",
-                    "businessShare": 60,
-                }],
+                "accountTitleId": "expense_rent",
+                "accountTitleName": "地代家賃",
+                "businessShare": 60,
             })
         );
-        assert_eq!(got, set);
+        assert_eq!(listed, json!({ "householdApportionments": [set] }));
         let household = &booked["transactions"][0];
         assert_eq!(household["system"], true);
         assert_eq!(
@@ -284,7 +279,7 @@ mod tests {
         let closed = set(share("expense_rent", 50)).await;
         let missing = call(
             &ledger,
-            "get_household_apportionment",
+            "list_household_apportionments",
             json!({ "tenantId": TENANT_A, "year": 2030 }),
         )
         .await;

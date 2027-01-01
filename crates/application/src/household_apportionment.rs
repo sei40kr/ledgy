@@ -1,8 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use domain::account_title::{AccountTitle, Expense};
 use domain::fiscal_year::OpenFiscalYear;
-use domain::household_apportionment::HouseholdApportionmentEntryError;
+use domain::household_apportionment::{
+    HouseholdApportionmentEntryError, household_apportionment_entry,
+};
 use domain::ids::{AccountTitleId, FiscalYearId};
 use domain::money::MonetaryAmountOutOfRangeError;
 use domain::monthly_summary::{AccountTitleTotals, Month, summary_deltas};
@@ -26,12 +28,16 @@ pub(crate) fn splits_any(
     year: &OpenFiscalYear,
     deltas: &BTreeMap<Month, AccountTitleTotals>,
 ) -> bool {
-    let apportionment = year.household_apportionment();
+    let split: BTreeSet<_> = year
+        .household_apportionments()
+        .iter()
+        .filter(|apportionment| apportionment.has_household_part())
+        .map(|apportionment| AccountTitleId::Expense(apportionment.expense_id().clone()))
+        .collect();
     deltas
         .iter()
         .filter(|(month, _)| month.fiscal_year() == year.id())
-        .flat_map(|(_, totals)| totals.keys())
-        .any(|id| matches!(id, AccountTitleId::Expense(id) if apportionment.splits(id)))
+        .any(|(_, totals)| totals.keys().any(|id| split.contains(id)))
 }
 
 pub(crate) async fn entry<B: Books>(
@@ -67,15 +73,13 @@ pub(crate) async fn entry<B: Books>(
         .map(|summary| (summary.value.month, &summary.value.totals))
         .chain(deltas.iter().map(|(month, totals)| (*month, totals)))
         .chain(without_read.iter().map(|(month, totals)| (*month, totals)));
-    let content = year
-        .household_apportionment()
-        .entry(id, &expenses, totals)
-        .map_err(|error| match error {
+    let content =
+        household_apportionment_entry(year, &expenses, totals).map_err(|error| match error {
             HouseholdApportionmentEntryError::AmountOutOfRange(error) => {
                 EntryError::NotBookable(HouseholdApportionmentNotBookableError { year: id, error })
             }
             HouseholdApportionmentEntryError::UnknownExpense { id } => {
-                let message = format!("the household apportionment names no account title: {id}");
+                let message = format!("a household apportionment names no account title: {id}");
                 EntryError::Storage(StorageError { message })
             }
         })?;

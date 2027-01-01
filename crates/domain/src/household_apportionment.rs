@@ -4,23 +4,61 @@ use chrono::NaiveDate;
 
 use crate::account_title::{Expense, ExpenseLine, PurchaseTaxCategory};
 use crate::business_share::BusinessShare;
-use crate::ids::{AccountTitleId, ExpenseAccountTitleId, FiscalYearId};
+use crate::fiscal_year::OpenFiscalYear;
+use crate::ids::{AccountTitleId, ExpenseAccountTitleId};
 use crate::money::{
     Balance, MonetaryAmount, MonetaryAmountOutOfRangeError, PositiveMonetaryAmount,
 };
 use crate::monthly_summary::{AccountTitleTotals, Month};
 use crate::standard_account_titles::owner_drawings_id;
-use crate::transaction::{Line, LineSides, MAX_LINES, Side, TransactionContent};
+use crate::transaction::{Line, LineSides, Side, TransactionContent};
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HouseholdApportionment {
-    business_shares: BTreeMap<ExpenseAccountTitleId, BusinessShare>,
+    expense_id: ExpenseAccountTitleId,
+    business_share: BusinessShare,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HouseholdApportionmentError {
-    DepreciationExpense { id: ExpenseAccountTitleId },
-    TooManyExpenses { count: usize },
+pub struct DepreciationExpenseError {
+    pub id: ExpenseAccountTitleId,
+}
+
+impl HouseholdApportionment {
+    pub fn new(
+        expense: &Expense,
+        business_share: BusinessShare,
+    ) -> Result<Self, DepreciationExpenseError> {
+        let id = expense.id().clone();
+        if expense.line() == ExpenseLine::DepreciationExpense {
+            return Err(DepreciationExpenseError { id });
+        }
+        Ok(Self::restored(id, business_share))
+    }
+
+    pub fn restored(expense_id: ExpenseAccountTitleId, business_share: BusinessShare) -> Self {
+        Self {
+            expense_id,
+            business_share,
+        }
+    }
+
+    pub fn expense_id(&self) -> &ExpenseAccountTitleId {
+        &self.expense_id
+    }
+
+    pub fn business_share(&self) -> BusinessShare {
+        self.business_share
+    }
+
+    pub fn has_household_part(&self) -> bool {
+        self.business_share.percent() < 100
+    }
+
+    fn household_part_of(&self, balance: Balance) -> i64 {
+        let balance = balance.value().max(0);
+        balance - self.business_share.of_rounded_up(balance)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,111 +67,81 @@ pub enum HouseholdApportionmentEntryError {
     UnknownExpense { id: ExpenseAccountTitleId },
 }
 
-impl HouseholdApportionment {
-    pub fn new(
-        business_shares: BTreeMap<ExpenseAccountTitleId, BusinessShare>,
-    ) -> Result<Self, HouseholdApportionmentError> {
-        let apportionment = Self { business_shares };
-        let ids = apportionment.business_shares.keys();
-        let count = ids.filter(|id| apportionment.splits(id)).count();
-        if count > MAX_LINES {
-            return Err(HouseholdApportionmentError::TooManyExpenses { count });
-        }
-        Ok(apportionment)
+pub fn household_apportionment_entry<'a>(
+    year: &OpenFiscalYear,
+    expenses: &[Expense],
+    totals: impl IntoIterator<Item = (Month, &'a AccountTitleTotals)>,
+) -> Result<Option<TransactionContent>, HouseholdApportionmentEntryError> {
+    use HouseholdApportionmentEntryError as E;
+    let mut balances: BTreeMap<&AccountTitleId, Balance> = BTreeMap::new();
+    let in_year = totals
+        .into_iter()
+        .filter(|(month, _)| month.fiscal_year() == year.id());
+    for (id, totals) in in_year.flat_map(|(_, totals)| totals) {
+        let balance = balances.entry(id).or_default();
+        *balance = balance.after(totals.debit, totals.credit);
     }
-
-    pub fn with(
-        &self,
-        expense: &Expense,
-        business_share: BusinessShare,
-    ) -> Result<Self, HouseholdApportionmentError> {
-        let id = expense.id().clone();
-        if expense.line() == ExpenseLine::DepreciationExpense {
-            return Err(HouseholdApportionmentError::DepreciationExpense { id });
-        }
-        let mut business_shares = self.business_shares.clone();
-        business_shares.insert(id, business_share);
-        Self::new(business_shares)
-    }
-
-    pub fn business_shares(&self) -> &BTreeMap<ExpenseAccountTitleId, BusinessShare> {
-        &self.business_shares
-    }
-
-    pub fn splits(&self, id: &ExpenseAccountTitleId) -> bool {
-        let business_share = self.business_shares.get(id);
-        business_share.is_some_and(|share| share.percent() < 100)
-    }
-
-    pub fn entry<'a>(
-        &self,
-        year: FiscalYearId,
-        expenses: &[Expense],
-        totals: impl IntoIterator<Item = (Month, &'a AccountTitleTotals)>,
-    ) -> Result<Option<TransactionContent>, HouseholdApportionmentEntryError> {
-        use HouseholdApportionmentEntryError as E;
-        let mut balances: BTreeMap<&AccountTitleId, Balance> = BTreeMap::new();
-        let in_year = totals
-            .into_iter()
-            .filter(|(month, _)| month.fiscal_year() == year);
-        for (id, totals) in in_year.flat_map(|(_, totals)| totals) {
-            let balance = balances.entry(id).or_default();
-            *balance = balance.after(totals.debit, totals.credit);
-        }
-        let mut lines = Vec::new();
-        for (id, business_share) in &self.business_shares {
-            let expense = expenses
-                .iter()
-                .find(|expense| expense.id() == id)
-                .ok_or_else(|| E::UnknownExpense { id: id.clone() })?;
-            let balance = balances.get(&AccountTitleId::Expense(id.clone()));
-            let balance = balance.map_or(0, |balance| balance.value().max(0));
-            let household = MonetaryAmount::new(balance - business_share.of_rounded_up(balance))
-                .map_err(E::AmountOutOfRange)?;
-            let Ok(amount) = PositiveMonetaryAmount::new(household) else {
-                continue;
-            };
-            lines.push(Line {
-                sides: LineSides::Both {
-                    debit: Side::Asset {
-                        account_title_id: owner_drawings_id(),
-                        tax_category: PurchaseTaxCategory::OutOfScope,
-                        amount,
-                    },
-                    credit: Side::Expense {
-                        account_title_id: id.clone(),
-                        tax_category: expense.default_tax_category(),
-                        amount,
-                    },
+    let mut lines = Vec::new();
+    for apportionment in year.household_apportionments() {
+        let id = apportionment.expense_id();
+        let expense = expenses
+            .iter()
+            .find(|expense| expense.id() == id)
+            .ok_or_else(|| E::UnknownExpense { id: id.clone() })?;
+        let balance = balances.get(&AccountTitleId::Expense(id.clone()));
+        let household_part = apportionment.household_part_of(balance.copied().unwrap_or_default());
+        let household_part = MonetaryAmount::new(household_part).map_err(E::AmountOutOfRange)?;
+        let Ok(amount) = PositiveMonetaryAmount::new(household_part) else {
+            continue;
+        };
+        lines.push(Line {
+            sides: LineSides::Both {
+                debit: Side::Asset {
+                    account_title_id: owner_drawings_id(),
+                    tax_category: PurchaseTaxCategory::OutOfScope,
+                    amount,
                 },
-                memo: String::new(),
-            });
-        }
-        if lines.is_empty() {
-            return Ok(None);
-        }
-        let last_day = NaiveDate::from_ymd_opt(year.year(), 12, 31)
-            .expect("a fiscal year is in chrono's range");
-        let (partners, tags, documents) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-        let content = TransactionContent::new(last_day, lines, partners, tags, documents)
-            .expect("each line balances, and no more expenses are split than lines allowed");
-        Ok(Some(content))
+                credit: Side::Expense {
+                    account_title_id: id.clone(),
+                    tax_category: expense.default_tax_category(),
+                    amount,
+                },
+            },
+            memo: String::new(),
+        });
     }
+    if lines.is_empty() {
+        return Ok(None);
+    }
+    let last_day = NaiveDate::from_ymd_opt(year.id().year(), 12, 31)
+        .expect("a fiscal year is in chrono's range");
+    let (partners, tags, documents) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let content = TransactionContent::new(last_day, lines, partners, tags, documents)
+        .expect("each line balances, and a year splits no more expenses than lines allowed");
+    Ok(Some(content))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::account_title::AccountTitle;
+    use crate::fiscal_year::ConsumptionTaxMethod;
     use crate::fixtures::{account_title_id, cash, content, date, journal, rent, supplies};
-    use crate::ids::AccountTitleIdSuffix;
+    use crate::ids::{AccountTitleIdSuffix, FiscalYearId};
     use crate::money::MAX_SAFE_YEN;
     use crate::monthly_summary::{SideTotals, summary_deltas};
     use crate::name::Name;
     use crate::standard_account_titles::standard_account_titles;
 
-    fn year() -> FiscalYearId {
-        FiscalYearId::new(2026)
+    fn year(apportionments: &[(AccountTitle, u64)]) -> OpenFiscalYear {
+        let id = FiscalYearId::new(2026);
+        let mut year = OpenFiscalYear::new(id, ConsumptionTaxMethod::Exempt).unwrap();
+        for (title, percent) in apportionments {
+            let apportionment =
+                HouseholdApportionment::new(&expense(title.clone()), share(*percent)).unwrap();
+            year.set_household_apportionment(apportionment).unwrap();
+        }
+        year
     }
 
     fn share(percent: u64) -> BusinessShare {
@@ -147,34 +155,15 @@ mod tests {
         expense
     }
 
-    fn own(n: usize, line: ExpenseLine) -> Expense {
-        Expense::new(
-            ExpenseAccountTitleId::new(AccountTitleIdSuffix::new(format!("own-{n}")).unwrap()),
-            Name::new(format!("科目{n}")).unwrap(),
-            true,
-            line,
-            PurchaseTaxCategory::Taxable10,
-        )
-    }
-
-    fn rent_at(percent: u64) -> HouseholdApportionment {
-        HouseholdApportionment::default()
-            .with(&expense(rent()), share(percent))
-            .unwrap()
-    }
-
     fn rent_totals(debit: i64, credit: i64) -> AccountTitleTotals {
         AccountTitleTotals::from([(rent().id(), SideTotals { debit, credit })])
     }
 
-    fn moved_to_drawings(
-        apportionment: &HouseholdApportionment,
-        totals: &AccountTitleTotals,
-    ) -> i64 {
+    fn moved_to_drawings(rent_percent: u64, totals: &AccountTitleTotals) -> i64 {
         let january = Month::of(date(2026, 1, 1));
-        let content = apportionment
-            .entry(year(), &[expense(rent())], [(january, totals)])
-            .unwrap();
+        let year = year(&[(rent(), rent_percent)]);
+        let content =
+            household_apportionment_entry(&year, &[expense(rent())], [(january, totals)]).unwrap();
         content.map_or(0, |content| {
             let credit = content.lines()[0].sides.credit().unwrap();
             credit.amount().value()
@@ -194,7 +183,7 @@ mod tests {
         ];
         for (balance, percent, household) in cases {
             assert_eq!(
-                moved_to_drawings(&rent_at(percent), &rent_totals(balance, 0)),
+                moved_to_drawings(percent, &rent_totals(balance, 0)),
                 household,
                 "{balance} at {percent}%"
             );
@@ -203,7 +192,7 @@ mod tests {
 
     #[test]
     fn moves_nothing_of_a_credit_balance() {
-        assert_eq!(moved_to_drawings(&rent_at(60), &rent_totals(500, 1_000)), 0);
+        assert_eq!(moved_to_drawings(60, &rent_totals(500, 1_000)), 0);
     }
 
     #[test]
@@ -211,7 +200,9 @@ mod tests {
         let january = Month::of(date(2026, 1, 1));
         let totals = rent_totals(MAX_SAFE_YEN + 1, 0);
 
-        let refused = rent_at(0).entry(year(), &[expense(rent())], [(january, &totals)]);
+        let year = year(&[(rent(), 0)]);
+        let refused =
+            household_apportionment_entry(&year, &[expense(rent())], [(january, &totals)]);
 
         assert_eq!(
             refused,
@@ -241,10 +232,10 @@ mod tests {
             .flatten()
             .map(|(month, totals)| (*month, totals));
 
-        let content = rent_at(0)
-            .entry(year(), &[expense(rent())], totals)
-            .unwrap()
-            .unwrap();
+        let content =
+            household_apportionment_entry(&year(&[(rent(), 0)]), &[expense(rent())], totals)
+                .unwrap()
+                .unwrap();
 
         let credit = content.lines()[0].sides.credit().unwrap();
         assert_eq!(credit.amount().value(), 1_250);
@@ -252,7 +243,7 @@ mod tests {
 
     #[test]
     fn debits_owner_drawings_for_each_expense_split_on_the_last_day() {
-        let apportionment = rent_at(60).with(&expense(supplies()), share(100)).unwrap();
+        let year = year(&[(rent(), 60), (supplies(), 100)]);
         let mut totals = rent_totals(10_000, 0);
         let bought = SideTotals {
             debit: 800,
@@ -261,12 +252,8 @@ mod tests {
         totals.insert(supplies().id(), bought);
         let january = Month::of(date(2026, 1, 1));
 
-        let content = apportionment
-            .entry(
-                year(),
-                &[expense(rent()), expense(supplies())],
-                [(january, &totals)],
-            )
+        let expenses = [expense(rent()), expense(supplies())];
+        let content = household_apportionment_entry(&year, &expenses, [(january, &totals)])
             .unwrap()
             .unwrap();
 
@@ -282,39 +269,23 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_share_of_an_expense_reported_as_depreciation() {
+    fn refuses_an_expense_reported_as_depreciation() {
         let standard = standard_account_titles()
             .into_iter()
             .find(|title| title.name() == "減価償却費");
-        for depreciation in [
-            expense(standard.unwrap()),
-            own(1, ExpenseLine::DepreciationExpense),
-        ] {
-            let refused = HouseholdApportionment::default().with(&depreciation, share(50));
+        let own = Expense::new(
+            ExpenseAccountTitleId::new(AccountTitleIdSuffix::new("own-1").unwrap()),
+            Name::new("建物の償却").unwrap(),
+            true,
+            ExpenseLine::DepreciationExpense,
+            PurchaseTaxCategory::OutOfScope,
+        );
+        for depreciation in [expense(standard.unwrap()), own] {
             let id = depreciation.id().clone();
             assert_eq!(
-                refused,
-                Err(HouseholdApportionmentError::DepreciationExpense { id })
+                HouseholdApportionment::new(&depreciation, share(50)),
+                Err(DepreciationExpenseError { id })
             );
         }
-    }
-
-    #[test]
-    fn splits_no_more_expenses_than_a_transaction_has_lines() {
-        let mut apportionment = HouseholdApportionment::default();
-        for n in 0..MAX_LINES {
-            apportionment = apportionment
-                .with(&own(n, ExpenseLine::OtherExpenses), share(50))
-                .unwrap();
-        }
-        let one_more = own(MAX_LINES, ExpenseLine::OtherExpenses);
-
-        assert!(apportionment.with(&one_more, share(100)).is_ok());
-        assert_eq!(
-            apportionment.with(&one_more, share(99)),
-            Err(HouseholdApportionmentError::TooManyExpenses {
-                count: MAX_LINES + 1
-            })
-        );
     }
 }

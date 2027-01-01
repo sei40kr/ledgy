@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use domain::account_title::AccountTitle;
 use domain::business_share::BusinessShare;
-use domain::fiscal_year::{FiscalYear, FiscalYearClosedError};
-use domain::household_apportionment::{HouseholdApportionment, HouseholdApportionmentError};
+use domain::fiscal_year::{FiscalYear, FiscalYearClosedError, TooManyHouseholdApportionmentsError};
+use domain::household_apportionment::{DepreciationExpenseError, HouseholdApportionment};
 use domain::ids::{AccountTitleId, ExpenseAccountTitleId, FiscalYearId, TenantId};
 use domain::standard_account_titles::standard_account_titles;
 
@@ -20,7 +20,8 @@ pub enum SetHouseholdApportionmentError {
     FiscalYearNotFound(FiscalYearNotFoundError),
     FiscalYearClosed(FiscalYearClosedError),
     AccountTitleNotFound(AccountTitleNotFoundError),
-    Invalid(HouseholdApportionmentError),
+    DepreciationExpense(DepreciationExpenseError),
+    TooManyHouseholdApportionments(TooManyHouseholdApportionmentsError),
     NotBookable(HouseholdApportionmentNotBookableError),
     Conflict(ConflictError),
     Storage(StorageError),
@@ -73,11 +74,11 @@ async fn set<B: Books>(
             let id = AccountTitleId::Expense(expense_id.clone());
             E::AccountTitleNotFound(AccountTitleNotFoundError { id })
         })?;
-    let apportionment = updated
-        .household_apportionment()
-        .with(&expense, business_share)
-        .map_err(E::Invalid)?;
-    updated.set_household_apportionment(apportionment.clone());
+    let apportionment =
+        HouseholdApportionment::new(&expense, business_share).map_err(E::DepreciationExpense)?;
+    updated
+        .set_household_apportionment(apportionment.clone())
+        .map_err(E::TooManyHouseholdApportionments)?;
     let entry = entry(books, &updated, &BTreeMap::new())
         .await
         .map_err(|error| match error {
@@ -211,11 +212,11 @@ pub(crate) mod tests {
         let ledger = ledger();
         pay_rent(&ledger, 1, 1, 10_000).await;
 
-        let split = set_share(&ledger, &expense_id("地代家賃"), 60)
+        let set = set_share(&ledger, &expense_id("地代家賃"), 60)
             .await
             .unwrap();
-        let id = expense_id("地代家賃");
-        assert_eq!(split.business_shares()[&id].percent(), 60);
+        assert_eq!(set.expense_id(), &expense_id("地代家賃"));
+        assert_eq!(set.business_share().percent(), 60);
         assert_eq!(household(&ledger, 2026).await, rent_only(4_000));
 
         set_share(&ledger, &expense_id("地代家賃"), 30)
@@ -386,12 +387,7 @@ pub(crate) mod tests {
             }))
         );
         assert!(
-            matches!(
-                depreciation,
-                Err(E::Invalid(
-                    HouseholdApportionmentError::DepreciationExpense { .. }
-                ))
-            ),
+            matches!(depreciation, Err(E::DepreciationExpense(_))),
             "{depreciation:?}"
         );
     }

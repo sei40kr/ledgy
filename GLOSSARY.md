@@ -69,7 +69,7 @@ The whole percent of a **Fixed Asset**'s use, or of an expense **Account Title**
 _Avoid_: Ratio, rate, business percentage
 
 **Household Apportionment**:
-A **Fiscal Year**'s setting for the expenses it shares with the household (家事按分): a **Business Share** for each such expense **Account Title**. Ledgy moves the household part to 事業主貸 by one **System Transaction** dated the Fiscal Year's last day.
+The **Business Share** of one expense **Account Title** in a **Fiscal Year** (家事按分). A Fiscal Year has at most one for each Account Title, and Ledgy moves the household part of them all to 事業主貸 by one **System Transaction** dated its last day.
 _Avoid_: Allocation, proration, private use adjustment
 
 **Depreciation**:

@@ -3,6 +3,7 @@ use chrono::{DateTime, Utc};
 use crate::household_apportionment::HouseholdApportionment;
 use crate::ids::{FiscalYearId, UserId};
 use crate::spelling::spellings;
+use crate::transaction::MAX_LINES;
 
 /// How the business stands toward consumption tax (消費税の課税方式) for a
 /// year. Ledgy records it but does not compute the tax due.
@@ -50,7 +51,7 @@ pub struct ClosingRecord {
 pub struct OpenFiscalYear {
     id: FiscalYearId,
     consumption_tax_method: ConsumptionTaxMethod,
-    household_apportionment: HouseholdApportionment,
+    household_apportionments: Vec<HouseholdApportionment>,
     closing_records: Vec<ClosingRecord>,
 }
 
@@ -60,7 +61,7 @@ pub struct OpenFiscalYear {
 pub struct ClosedFiscalYear {
     id: FiscalYearId,
     consumption_tax_method: ConsumptionTaxMethod,
-    household_apportionment: HouseholdApportionment,
+    household_apportionments: Vec<HouseholdApportionment>,
     closing_records: Vec<ClosingRecord>,
 }
 
@@ -85,6 +86,11 @@ pub struct FiscalYearClosedError {
     pub id: FiscalYearId,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TooManyHouseholdApportionmentsError {
+    pub count: usize,
+}
+
 /// The fiscal year is open, so it cannot be reopened.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FiscalYearOpenError {
@@ -106,10 +112,10 @@ impl FiscalYear {
         }
     }
 
-    pub fn household_apportionment(&self) -> &HouseholdApportionment {
+    pub fn household_apportionments(&self) -> &[HouseholdApportionment] {
         match self {
-            Self::Open(year) => year.household_apportionment(),
-            Self::Closed(year) => year.household_apportionment(),
+            Self::Open(year) => year.household_apportionments(),
+            Self::Closed(year) => year.household_apportionments(),
         }
     }
 
@@ -163,7 +169,7 @@ impl OpenFiscalYear {
         Ok(Self {
             id,
             consumption_tax_method,
-            household_apportionment: HouseholdApportionment::default(),
+            household_apportionments: Vec::new(),
             closing_records: Vec::new(),
         })
     }
@@ -176,8 +182,8 @@ impl OpenFiscalYear {
         self.consumption_tax_method
     }
 
-    pub fn household_apportionment(&self) -> &HouseholdApportionment {
-        &self.household_apportionment
+    pub fn household_apportionments(&self) -> &[HouseholdApportionment] {
+        &self.household_apportionments
     }
 
     /// Every closing and reopening, oldest first.
@@ -194,7 +200,7 @@ impl OpenFiscalYear {
         ClosedFiscalYear {
             id: self.id,
             consumption_tax_method: self.consumption_tax_method,
-            household_apportionment: self.household_apportionment,
+            household_apportionments: self.household_apportionments,
             closing_records: self.closing_records,
         }
     }
@@ -203,8 +209,21 @@ impl OpenFiscalYear {
         self.consumption_tax_method = method;
     }
 
-    pub fn set_household_apportionment(&mut self, apportionment: HouseholdApportionment) {
-        self.household_apportionment = apportionment;
+    pub fn set_household_apportionment(
+        &mut self,
+        apportionment: HouseholdApportionment,
+    ) -> Result<(), TooManyHouseholdApportionmentsError> {
+        let mut apportionments = self.household_apportionments.clone();
+        apportionments.retain(|other| other.expense_id() != apportionment.expense_id());
+        apportionments.push(apportionment);
+        apportionments.sort_by(|a, b| a.expense_id().cmp(b.expense_id()));
+        let splitting = apportionments.iter().filter(|a| a.has_household_part());
+        let count = splitting.count();
+        if count > MAX_LINES {
+            return Err(TooManyHouseholdApportionmentsError { count });
+        }
+        self.household_apportionments = apportionments;
+        Ok(())
     }
 }
 
@@ -217,8 +236,8 @@ impl ClosedFiscalYear {
         self.consumption_tax_method
     }
 
-    pub fn household_apportionment(&self) -> &HouseholdApportionment {
-        &self.household_apportionment
+    pub fn household_apportionments(&self) -> &[HouseholdApportionment] {
+        &self.household_apportionments
     }
 
     /// Every closing and reopening, oldest first.
@@ -235,7 +254,7 @@ impl ClosedFiscalYear {
         OpenFiscalYear {
             id: self.id,
             consumption_tax_method: self.consumption_tax_method,
-            household_apportionment: self.household_apportionment,
+            household_apportionments: self.household_apportionments,
             closing_records: self.closing_records,
         }
     }
@@ -244,9 +263,9 @@ impl ClosedFiscalYear {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::account_title::AccountTitle;
     use crate::business_share::BusinessShare;
-    use crate::fixtures::{at, rent, user};
+    use crate::fixtures::{at, user};
+    use crate::ids::{AccountTitleIdSuffix, ExpenseAccountTitleId};
 
     fn year() -> OpenFiscalYear {
         OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt).unwrap()
@@ -354,26 +373,69 @@ mod tests {
         );
     }
 
+    fn apportionment(n: usize, percent: u64) -> HouseholdApportionment {
+        let id = AccountTitleIdSuffix::new(format!("own-{n:02}")).unwrap();
+        HouseholdApportionment::restored(
+            ExpenseAccountTitleId::new(id),
+            BusinessShare::new(percent).unwrap(),
+        )
+    }
+
     #[test]
     fn keeps_its_settings_through_a_closing_and_a_reopening() {
-        let AccountTitle::Expense(rent) = rent() else {
-            unreachable!("地代家賃 is an expense")
-        };
-        let apportionment = HouseholdApportionment::default()
-            .with(&rent, BusinessShare::new(60).unwrap())
-            .unwrap();
         let mut year = year();
         year.set_consumption_tax_method(ConsumptionTaxMethod::General);
-        year.set_household_apportionment(apportionment.clone());
+        year.set_household_apportionment(apportionment(1, 60))
+            .unwrap();
 
         let closed = year.close(user("alice"), at(1));
-        assert_eq!(closed.household_apportionment(), &apportionment);
+        assert_eq!(closed.household_apportionments(), [apportionment(1, 60)]);
         let reopened = closed.reopen(user("alice"), at(2));
 
-        assert_eq!(reopened.household_apportionment(), &apportionment);
+        assert_eq!(reopened.household_apportionments(), [apportionment(1, 60)]);
         assert_eq!(
             reopened.consumption_tax_method(),
             ConsumptionTaxMethod::General
+        );
+    }
+
+    #[test]
+    fn has_one_household_apportionment_of_each_expense() {
+        let mut year = year();
+        for (n, percent) in [(2, 50), (1, 60), (2, 30)] {
+            year.set_household_apportionment(apportionment(n, percent))
+                .unwrap();
+        }
+
+        assert_eq!(
+            year.household_apportionments(),
+            [apportionment(1, 60), apportionment(2, 30)]
+        );
+    }
+
+    #[test]
+    fn splits_no_more_expenses_than_a_transaction_has_lines() {
+        let mut year = year();
+        for n in 0..MAX_LINES {
+            year.set_household_apportionment(apportionment(n, 50))
+                .unwrap();
+        }
+        let full = year.clone();
+
+        assert_eq!(
+            year.set_household_apportionment(apportionment(MAX_LINES, 99)),
+            Err(TooManyHouseholdApportionmentsError {
+                count: MAX_LINES + 1
+            })
+        );
+        assert_eq!(year, full);
+        assert_eq!(
+            year.set_household_apportionment(apportionment(MAX_LINES, 100)),
+            Ok(())
+        );
+        assert_eq!(
+            year.set_household_apportionment(apportionment(0, 40)),
+            Ok(())
         );
     }
 }

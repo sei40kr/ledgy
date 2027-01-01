@@ -158,7 +158,7 @@ struct ListTransactionsParams {
 #[tool_router(router = transaction_router, vis = "pub(super)")]
 impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServer<L, D> {
     #[tool(
-        description = "Record a transaction: lines whose debit and credit totals are equal, dated in an open fiscal year, optionally naming partners, tags, and the supporting documents that evidence it. A side without a tax category takes its account title's default. Give the whole amount of an expense in the year's household apportionment (家事按分): its household part is booked automatically. Returns the transaction at revision 1."
+        description = "Record a transaction: lines whose debit and credit totals are equal, dated in an open fiscal year, optionally naming partners, tags, and the supporting documents that evidence it. A side without a tax category takes its account title's default. Give the whole amount of an expense that has a household apportionment (家事按分) in the year: its household part is booked automatically. Returns the transaction at revision 1."
     )]
     async fn record_transaction(
         &self,
