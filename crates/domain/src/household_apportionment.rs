@@ -59,8 +59,7 @@ impl HouseholdApportionment {
     }
 
     fn household_part_of(&self, balance: Balance) -> i64 {
-        let balance = balance.value().max(0);
-        balance - self.business_share.business_part_of(balance)
+        balance.value() - self.business_share.business_part_of(balance.value())
     }
 }
 
@@ -93,23 +92,28 @@ pub fn household_apportionment_entry<'a>(
             .ok_or_else(|| E::UnknownExpense { id: id.clone() })?;
         let balance = balances.get(&AccountTitleId::Expense(id.clone()));
         let household_part = apportionment.household_part_of(balance.copied().unwrap_or_default());
-        let household_part = MonetaryAmount::new(household_part).map_err(E::AmountOutOfRange)?;
-        let Ok(amount) = PositiveMonetaryAmount::new(household_part) else {
+        let amount = household_part.saturating_abs();
+        let amount = MonetaryAmount::new(amount).map_err(E::AmountOutOfRange)?;
+        let Ok(amount) = PositiveMonetaryAmount::new(amount) else {
             continue;
         };
+        let drawings = Side::Asset {
+            account_title_id: owner_drawings_id(),
+            tax_category: PurchaseTaxCategory::OutOfScope,
+            amount,
+        };
+        let expense = Side::Expense {
+            account_title_id: id.clone(),
+            tax_category: expense.default_tax_category(),
+            amount,
+        };
+        let (debit, credit) = if household_part > 0 {
+            (drawings, expense)
+        } else {
+            (expense, drawings)
+        };
         lines.push(Line {
-            sides: LineSides::Both {
-                debit: Side::Asset {
-                    account_title_id: owner_drawings_id(),
-                    tax_category: PurchaseTaxCategory::OutOfScope,
-                    amount,
-                },
-                credit: Side::Expense {
-                    account_title_id: id.clone(),
-                    tax_category: expense.default_tax_category(),
-                    amount,
-                },
-            },
+            sides: LineSides::Both { debit, credit },
             memo: String::new(),
         });
     }
@@ -226,14 +230,16 @@ mod tests {
     }
 
     #[test]
-    fn moves_nothing_of_a_credit_balance() {
+    fn moves_the_household_part_back_when_refunds_exceed_the_payments() {
         let refunded = SideTotals {
             debit: 500,
             credit: 1_000,
         };
         let totals = AccountTitleTotals::from([(rent().id(), refunded)]);
 
-        assert_eq!(moved_to_drawings(60, &totals), 0);
+        let entry = entry(&[(rent(), 60)], &totals).unwrap().unwrap();
+
+        assert_eq!(entry.lines(), [journal(&rent(), &drawings(), 200)]);
     }
 
     #[test]

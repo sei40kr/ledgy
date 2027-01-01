@@ -21,7 +21,8 @@ impl BusinessShare {
 
     pub fn business_part_of(self, amount: i64) -> i64 {
         let hundredths = i128::from(amount) * i128::from(self.0);
-        i64::try_from((hundredths + 99) / 100).expect("a share of an amount is at most the amount")
+        let rounded_up = (hundredths + 99 * hundredths.signum()) / 100;
+        i64::try_from(rounded_up).expect("a share of an amount is at most the amount")
     }
 }
 
@@ -59,6 +60,18 @@ mod tests {
             assert_eq!(
                 share.business_part_of(amount),
                 part,
+                "{percent}% of {amount}"
+            );
+        }
+    }
+
+    #[test]
+    fn takes_the_same_part_of_a_refund_as_of_a_payment() {
+        for (amount, percent) in [(101, 50), (100, 50), (1, 1), (99, 0), (i64::MAX, 100)] {
+            let share = BusinessShare::new(percent).unwrap();
+            assert_eq!(
+                share.business_part_of(-amount),
+                -share.business_part_of(amount),
                 "{percent}% of {amount}"
             );
         }

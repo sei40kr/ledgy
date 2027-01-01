@@ -131,7 +131,7 @@ pub(crate) mod tests {
     use chrono::NaiveDate;
     use domain::fiscal_year::{ConsumptionTaxMethod, OpenFiscalYear};
     use domain::ids::{AccountTitleIdSuffix, RevisionNumber};
-    use domain::monthly_summary::Month;
+    use domain::monthly_summary::{AccountTitleTotals, Month, SideTotals};
     use domain::transaction::{SystemTransactionSource, TransactionContent};
 
     use super::*;
@@ -373,6 +373,32 @@ pub(crate) mod tests {
         update(&ledger, 1, rent(3, 20_000)).await;
 
         assert_eq!(household(&ledger, 2026).await, rent_only(8_000));
+    }
+
+    #[tokio::test]
+    async fn follows_refunds_that_exceed_the_payments() {
+        let ledger = ledger_apportioning_rent().await;
+        pay_rent(&ledger, 1, 1, 10_000).await;
+        let refund = journal(id_of("現金"), id_of("地代家賃"), 15_000);
+
+        record_as(
+            &ledger,
+            transaction_id(2),
+            input(day(2026, 2, 1), vec![refund]),
+        )
+        .await
+        .unwrap();
+
+        let december = Month::of(day(2026, 12, 1));
+        let totals = ledger.monthly_summary(&tenant(TENANT_A), december);
+        let side = |debit, credit| SideTotals { debit, credit };
+        assert_eq!(
+            totals,
+            AccountTitleTotals::from([
+                (id_of("地代家賃"), side(2_000, 0)),
+                (id_of("事業主貸"), side(0, 2_000)),
+            ])
+        );
     }
 
     #[tokio::test]
