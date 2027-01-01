@@ -124,9 +124,9 @@ pub fn household_apportionment_entry<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::account_title::AccountTitle;
+    use crate::account_title::{AccountTitle, TaxCategory};
     use crate::fiscal_year::ConsumptionTaxMethod;
-    use crate::fixtures::{account_title_id, cash, content, date, journal, rent, supplies};
+    use crate::fixtures::{cash, content, date, drawings, journal, rent, supplies};
     use crate::ids::{AccountTitleIdSuffix, FiscalYearId};
     use crate::money::MAX_SAFE_YEN;
     use crate::monthly_summary::{SideTotals, summary_deltas};
@@ -155,19 +155,52 @@ mod tests {
         expense
     }
 
-    fn rent_totals(debit: i64, credit: i64) -> AccountTitleTotals {
-        AccountTitleTotals::from([(rent().id(), SideTotals { debit, credit })])
+    fn own_expense(line: ExpenseLine, default_tax_category: PurchaseTaxCategory) -> Expense {
+        Expense::new(
+            ExpenseAccountTitleId::new(AccountTitleIdSuffix::new("own-1").unwrap()),
+            Name::new("独自の科目").unwrap(),
+            true,
+            line,
+            default_tax_category,
+        )
+    }
+
+    fn spent(balances: &[(AccountTitle, i64)]) -> AccountTitleTotals {
+        let totals = balances.iter().map(|(title, debit)| {
+            let (debit, credit) = (*debit, 0);
+            (title.id(), SideTotals { debit, credit })
+        });
+        totals.collect()
+    }
+
+    fn entry(
+        apportionments: &[(AccountTitle, u64)],
+        totals: &AccountTitleTotals,
+    ) -> Result<Option<TransactionContent>, HouseholdApportionmentEntryError> {
+        let titles = apportionments.iter().map(|(title, _)| title.clone());
+        let expenses: Vec<Expense> = titles.map(expense).collect();
+        let january = Month::of(date(2026, 1, 1));
+        household_apportionment_entry(&year(apportionments), &expenses, [(january, totals)])
+    }
+
+    fn rent_entry() -> TransactionContent {
+        let entry = entry(&[(rent(), 60)], &spent(&[(rent(), 10_000)]));
+        entry.unwrap().unwrap()
+    }
+
+    fn credited(entry: &TransactionContent) -> Vec<(AccountTitleId, i64)> {
+        let credits = entry
+            .lines()
+            .iter()
+            .map(|line| line.sides.credit().unwrap());
+        credits
+            .map(|credit| (credit.account_title_id(), credit.amount().value()))
+            .collect()
     }
 
     fn moved_to_drawings(rent_percent: u64, totals: &AccountTitleTotals) -> i64 {
-        let january = Month::of(date(2026, 1, 1));
-        let year = year(&[(rent(), rent_percent)]);
-        let content =
-            household_apportionment_entry(&year, &[expense(rent())], [(january, totals)]).unwrap();
-        content.map_or(0, |content| {
-            let credit = content.lines()[0].sides.credit().unwrap();
-            credit.amount().value()
-        })
+        let entry = entry(&[(rent(), rent_percent)], totals).unwrap();
+        entry.map_or(0, |entry| credited(&entry)[0].1)
     }
 
     #[test]
@@ -183,7 +216,7 @@ mod tests {
         ];
         for (balance, percent, household) in cases {
             assert_eq!(
-                moved_to_drawings(percent, &rent_totals(balance, 0)),
+                moved_to_drawings(percent, &spent(&[(rent(), balance)])),
                 household,
                 "{balance} at {percent}%"
             );
@@ -192,17 +225,18 @@ mod tests {
 
     #[test]
     fn moves_nothing_of_a_credit_balance() {
-        assert_eq!(moved_to_drawings(60, &rent_totals(500, 1_000)), 0);
+        let refunded = SideTotals {
+            debit: 500,
+            credit: 1_000,
+        };
+        let totals = AccountTitleTotals::from([(rent().id(), refunded)]);
+
+        assert_eq!(moved_to_drawings(60, &totals), 0);
     }
 
     #[test]
     fn refuses_a_household_part_too_large_for_a_line() {
-        let january = Month::of(date(2026, 1, 1));
-        let totals = rent_totals(MAX_SAFE_YEN + 1, 0);
-
-        let year = year(&[(rent(), 0)]);
-        let refused =
-            household_apportionment_entry(&year, &[expense(rent())], [(january, &totals)]);
+        let refused = entry(&[(rent(), 0)], &spent(&[(rent(), MAX_SAFE_YEN + 1)]));
 
         assert_eq!(
             refused,
@@ -237,35 +271,80 @@ mod tests {
                 .unwrap()
                 .unwrap();
 
-        let credit = content.lines()[0].sides.credit().unwrap();
-        assert_eq!(credit.amount().value(), 1_250);
+        assert_eq!(credited(&content), [(rent().id(), 1_250)]);
     }
 
     #[test]
-    fn debits_owner_drawings_for_each_expense_split_on_the_last_day() {
-        let year = year(&[(rent(), 60), (supplies(), 100)]);
-        let mut totals = rent_totals(10_000, 0);
-        let bought = SideTotals {
-            debit: 800,
-            credit: 0,
-        };
-        totals.insert(supplies().id(), bought);
-        let january = Month::of(date(2026, 1, 1));
+    fn dates_the_entry_on_the_last_day_of_the_year() {
+        assert_eq!(rent_entry().date(), date(2026, 12, 31));
+    }
 
-        let expenses = [expense(rent()), expense(supplies())];
-        let content = household_apportionment_entry(&year, &expenses, [(january, &totals)])
+    #[test]
+    fn moves_the_household_part_from_the_expense_to_owner_drawings() {
+        let entry = rent_entry();
+
+        let debit = entry.lines()[0].sides.debit().unwrap();
+        assert_eq!(debit.account_title_id(), drawings().id());
+        assert_eq!(credited(&entry), [(rent().id(), 4_000)]);
+    }
+
+    #[test]
+    fn splits_each_expense_by_its_own_share() {
+        let totals = spent(&[(rent(), 10_000), (supplies(), 800)]);
+
+        let entry = entry(&[(rent(), 60), (supplies(), 25)], &totals)
             .unwrap()
             .unwrap();
 
-        assert_eq!(content.date(), date(2026, 12, 31));
-        let [line] = content.lines() else {
-            panic!("{content:?}");
-        };
-        let (debit, credit) = (line.sides.debit().unwrap(), line.sides.credit().unwrap());
-        assert_eq!(debit.account_title_id(), account_title_id("事業主貸"));
-        assert_eq!(credit.account_title_id(), rent().id());
-        assert_eq!(debit.amount().value(), 4_000);
-        assert_eq!(Some(credit.tax_category()), rent().default_tax_category());
+        assert_eq!(
+            credited(&entry),
+            [(rent().id(), 4_000), (supplies().id(), 600)]
+        );
+    }
+
+    #[test]
+    fn leaves_out_an_expense_that_is_wholly_business() {
+        let totals = spent(&[(rent(), 10_000), (supplies(), 800)]);
+
+        let entry = entry(&[(rent(), 60), (supplies(), 100)], &totals)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(credited(&entry), [(rent().id(), 4_000)]);
+    }
+
+    #[test]
+    fn credits_an_expense_at_its_default_tax_category() {
+        let own = own_expense(ExpenseLine::OtherExpenses, PurchaseTaxCategory::Taxable8);
+        let own = AccountTitle::Expense(own);
+
+        let entry = entry(&[(own.clone(), 60)], &spent(&[(own, 1_000)]))
+            .unwrap()
+            .unwrap();
+
+        let credit = entry.lines()[0].sides.credit().unwrap();
+        assert_eq!(credit.tax_category(), TaxCategory::Taxable8);
+    }
+
+    #[test]
+    fn debits_owner_drawings_out_of_scope_of_consumption_tax() {
+        let entry = rent_entry();
+
+        let debit = entry.lines()[0].sides.debit().unwrap();
+        assert_eq!(debit.tax_category(), TaxCategory::OutOfScope);
+    }
+
+    #[test]
+    fn refuses_a_year_that_splits_an_expense_missing_from_the_account_titles() {
+        let year = year(&[(rent(), 60)]);
+
+        let refused = household_apportionment_entry(&year, &[expense(supplies())], []);
+
+        let id = expense(rent()).id().clone();
+        assert_eq!(
+            refused,
+            Err(HouseholdApportionmentEntryError::UnknownExpense { id })
+        );
     }
 
     #[test]
@@ -273,10 +352,7 @@ mod tests {
         let standard = standard_account_titles()
             .into_iter()
             .find(|title| title.name() == "減価償却費");
-        let own = Expense::new(
-            ExpenseAccountTitleId::new(AccountTitleIdSuffix::new("own-1").unwrap()),
-            Name::new("建物の償却").unwrap(),
-            true,
+        let own = own_expense(
             ExpenseLine::DepreciationExpense,
             PurchaseTaxCategory::OutOfScope,
         );
