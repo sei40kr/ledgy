@@ -33,15 +33,23 @@ mod tests {
         (made.get(), result)
     }
 
-    #[tokio::test]
-    async fn retries_conflicts_alone_and_gives_up_in_the_end() {
-        let conflict = Err("conflict");
+    const CONFLICT: Result<(), &str> = Err("conflict");
 
-        assert_eq!(attempts(&[conflict, conflict, Ok(())]).await, (3, Ok(())));
+    #[tokio::test]
+    async fn tries_again_until_nothing_conflicts() {
+        assert_eq!(attempts(&[CONFLICT, CONFLICT, Ok(())]).await, (3, Ok(())));
+    }
+
+    #[tokio::test]
+    async fn returns_any_other_refusal_at_once() {
         assert_eq!(
-            attempts(&[conflict, Err("closed")]).await,
+            attempts(&[CONFLICT, Err("closed"), Ok(())]).await,
             (2, Err("closed"))
         );
-        assert_eq!(attempts(&[conflict]).await, (MAX_ATTEMPTS, conflict));
+    }
+
+    #[tokio::test]
+    async fn gives_up_when_conflicts_never_end() {
+        assert_eq!(attempts(&[CONFLICT]).await, (MAX_ATTEMPTS, CONFLICT));
     }
 }

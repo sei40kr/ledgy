@@ -32,42 +32,61 @@ pub async fn list_household_apportionments<L: Ledger>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fakes::InMemoryLedger;
     use crate::fixtures::{TENANT_A, TENANT_B, tenant};
     use crate::record_transaction::tests::{alice, ledger};
     use crate::set_household_apportionment::tests::{close_2026, expense_id, set_share};
 
-    #[tokio::test]
-    async fn lists_what_was_set_even_of_a_closed_year() {
-        let (ledger, year) = (ledger(), FiscalYearId::new(2026));
-        let tenant_id = tenant(TENANT_A);
-
-        let never_set = list_household_apportionments(&ledger, &alice(), &tenant_id, year).await;
-        let set = set_share(&ledger, &expense_id("地代家賃"), 60).await;
-        close_2026(&ledger).await;
-        let closed = list_household_apportionments(&ledger, &alice(), &tenant_id, year).await;
-
-        assert_eq!(never_set, Ok(Vec::new()));
-        assert_eq!(closed, Ok(vec![set.unwrap()]));
+    async fn list(
+        ledger: &InMemoryLedger,
+        tenant_id: &str,
+        year: i32,
+    ) -> Result<Vec<HouseholdApportionment>, ListHouseholdApportionmentsError> {
+        let year = FiscalYearId::new(year);
+        list_household_apportionments(ledger, &alice(), &tenant(tenant_id), year).await
     }
 
     #[tokio::test]
-    async fn refuses_a_missing_year_and_a_non_member() {
-        use ListHouseholdApportionmentsError as E;
-        let (ledger, year) = (ledger(), FiscalYearId::new(2030));
+    async fn lists_none_of_a_year_that_never_set_any() {
+        assert_eq!(list(&ledger(), TENANT_A, 2026).await, Ok(Vec::new()));
+    }
 
-        let missing =
-            list_household_apportionments(&ledger, &alice(), &tenant(TENANT_A), year).await;
-        let other = list_household_apportionments(&ledger, &alice(), &tenant(TENANT_B), year).await;
+    #[tokio::test]
+    async fn lists_those_of_a_closed_year() {
+        let ledger = ledger();
+        let set = set_share(&ledger, &expense_id("地代家賃"), 60)
+            .await
+            .unwrap();
+        close_2026(&ledger).await;
+
+        assert_eq!(list(&ledger, TENANT_A, 2026).await, Ok(vec![set]));
+    }
+
+    #[tokio::test]
+    async fn refuses_a_year_the_tenant_does_not_have() {
+        let id = FiscalYearId::new(2030);
 
         assert_eq!(
-            missing,
-            Err(E::FiscalYearNotFound(FiscalYearNotFoundError { id: year }))
+            list(&ledger(), TENANT_A, 2030).await,
+            Err(ListHouseholdApportionmentsError::FiscalYearNotFound(
+                FiscalYearNotFoundError { id }
+            ))
         );
+    }
+
+    #[tokio::test]
+    async fn refuses_a_non_member_without_opening_the_ledger() {
+        let ledger = ledger();
+
+        let refused = list(&ledger, TENANT_B, 2026).await;
+
+        let tenant_id = tenant(TENANT_B);
         assert_eq!(
-            other,
-            Err(E::NotAMember(NotAMemberError {
-                tenant_id: tenant(TENANT_B)
-            }))
+            refused,
+            Err(ListHouseholdApportionmentsError::NotAMember(
+                NotAMemberError { tenant_id }
+            ))
         );
+        assert!(ledger.opened().is_empty());
     }
 }

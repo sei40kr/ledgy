@@ -1782,32 +1782,47 @@ mod tests {
         assert_eq!(december["version"], n(1));
     }
 
-    #[tokio::test]
-    async fn refuses_as_a_conflict_an_entry_computed_from_what_changed_since() {
-        let sent = Transactions::default();
-        let mut system_transaction_changed = vec!["None"; 19];
-        system_transaction_changed[2] = "ConditionalCheckFailed";
-        let mut summary_changed = vec!["None"; 19];
-        summary_changed[18] = "ConditionalCheckFailed";
-        let books = books(&[
-            &finding(None),
-            &transact(&sent).then_error(canceled(system_transaction_changed.leak())),
-            &finding(None),
-            &transact(&sent).then_error(canceled(summary_changed.leak())),
-            &finding(Some(system_item(date(1, 15), true).await)),
-        ])
-        .await;
+    async fn write_split_expense(rules: &[&Rule]) -> Result<(), WriteError> {
         let mut write = creation();
         write.household_apportionment_entries = vec![entry_read_when_only_january_had_a_version()];
+        books(rules).await.write_transaction(&write).await
+    }
 
-        for _ in 0..3 {
-            assert_eq!(
-                books.write_transaction(&write).await,
-                Err(WriteError::Conflict)
-            );
-        }
-        let sent = sent.lock().unwrap();
-        assert_eq!(sent.iter().map(Vec::len).collect::<Vec<_>>(), [19, 19]);
+    fn failing_at(action: usize) -> &'static [&'static str] {
+        let mut reasons = vec!["None"; 19];
+        reasons[action] = "ConditionalCheckFailed";
+        reasons.leak()
+    }
+
+    #[tokio::test]
+    async fn sends_nothing_when_the_system_transaction_is_not_the_one_the_entry_read() {
+        let changed = finding(Some(system_item(date(1, 15), true).await));
+
+        let refused = write_split_expense(&[&changed]).await;
+
+        assert_eq!(refused, Err(WriteError::Conflict));
+    }
+
+    #[tokio::test]
+    async fn refuses_as_a_conflict_when_the_system_transaction_changes_before_the_write() {
+        let sent = Transactions::default();
+        let refusing = transact(&sent).then_error(canceled(failing_at(2)));
+
+        let refused = write_split_expense(&[&finding(None), &refusing]).await;
+
+        assert_eq!(refused, Err(WriteError::Conflict));
+        assert_eq!(keys(&sent.lock().unwrap()[0])[2], sk(&system_id()));
+    }
+
+    #[tokio::test]
+    async fn refuses_as_a_conflict_when_a_summary_changes_before_the_write() {
+        let sent = Transactions::default();
+        let refusing = transact(&sent).then_error(canceled(failing_at(18)));
+
+        let refused = write_split_expense(&[&finding(None), &refusing]).await;
+
+        assert_eq!(refused, Err(WriteError::Conflict));
+        assert_eq!(keys(&sent.lock().unwrap()[0])[18], "MS#2026-11");
     }
 
     #[tokio::test]

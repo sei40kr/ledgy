@@ -267,47 +267,60 @@ mod tests {
         assert_eq!(household["lines"][0]["credit"]["amount"], 40_000);
     }
 
+    async fn set(ledger: &InMemoryLedger, account_title_id: &str, percent: u64) -> Value {
+        let arguments = share(account_title_id, percent);
+        call(ledger, "set_household_apportionment", arguments).await
+    }
+
     #[tokio::test]
-    async fn explains_why_a_share_is_refused() {
-        let ledger = with_2026();
-        let set = async |arguments| call(&ledger, "set_household_apportionment", arguments).await;
-
-        let over = set(share("expense_rent", 101)).await;
-        let asset = set(share("asset_cash", 50)).await;
-        let depreciation = set(share("expense_depreciation", 50)).await;
-        call(&ledger, "close_fiscal_year", year()).await;
-        let closed = set(share("expense_rent", 50)).await;
-        let missing = call(
-            &ledger,
-            "list_household_apportionments",
-            json!({ "tenantId": TENANT_A, "year": 2030 }),
-        )
-        .await;
-
+    async fn refuses_a_share_over_100_as_invalid_params() {
         assert_eq!(
-            error(&over),
+            error(&set(&with_2026(), "expense_rent", 101).await),
             (
                 INVALID_PARAMS,
                 "事業専用割合「101」は0以上100以下の整数（%）で指定してください。"
             )
         );
+    }
+
+    #[tokio::test]
+    async fn refuses_an_account_title_that_is_no_expense_as_invalid_params() {
         assert_eq!(
-            error(&asset),
+            error(&set(&with_2026(), "asset_cash", 50).await),
             (
                 INVALID_PARAMS,
                 "勘定科目「asset_cash」は経費ではありません。家事按分できるのは経費の勘定科目だけです。"
             )
         );
+    }
+
+    #[tokio::test]
+    async fn points_to_the_fixed_asset_when_it_refuses_depreciation() {
         assert_eq!(
-            refusal(&depreciation),
+            refusal(&set(&with_2026(), "expense_depreciation", 50).await),
             "勘定科目「expense_depreciation」は減価償却費のため、家事按分できません。固定資産ごとの事業専用割合を correct_fixed_asset で指定してください。"
         );
+    }
+
+    #[tokio::test]
+    async fn refuses_to_set_one_in_a_closed_year_as_a_tool_error() {
+        let ledger = with_2026();
+        call(&ledger, "close_fiscal_year", year()).await;
+
         assert_eq!(
-            refusal(&closed),
+            refusal(&set(&ledger, "expense_rent", 50).await),
             "2026年の会計年度は締められているため、家事按分を変更できません。"
         );
+    }
+
+    #[tokio::test]
+    async fn refuses_to_list_those_of_a_year_the_tenant_lacks_as_a_tool_error() {
+        let missing = json!({ "tenantId": TENANT_A, "year": 2030 });
+
+        let response = call(&with_2026(), "list_household_apportionments", missing).await;
+
         assert_eq!(
-            refusal(&missing),
+            refusal(&response),
             "2030年の会計年度はありません。先に会計年度を作成してください。"
         );
     }
