@@ -57,11 +57,7 @@ async fn set<B: Books>(
         .await
         .map_err(E::Storage)?
         .ok_or(E::FiscalYearNotFound(FiscalYearNotFoundError { id: year }))?;
-    let mut updated = read
-        .value
-        .clone()
-        .into_open()
-        .map_err(E::FiscalYearClosed)?;
+    let mut updated = read.into_open().map_err(E::FiscalYearClosed)?;
     let own = books.account_titles().await.map_err(E::Storage)?;
     let expense = standard_account_titles()
         .into_iter()
@@ -86,7 +82,7 @@ async fn set<B: Books>(
             EntryError::Storage(error) => E::Storage(error),
         })?;
     books
-        .update_household_apportionment(&read, &FiscalYear::from(updated), &entry)
+        .update_household_apportionment(&FiscalYear::from(updated), &entry)
         .await
         .map_err(|error| match error {
             UpdateError::Conflict => E::Conflict(ConflictError),
@@ -176,7 +172,7 @@ pub(crate) mod tests {
             .system_transaction(FiscalYearId::new(year), &source)
             .await
             .unwrap()
-            .value
+            .map(|booked| booked.content)
     }
 
     async fn household(ledger: &InMemoryLedger, year: i32) -> Vec<(AccountTitleId, i64)> {

@@ -7,11 +7,11 @@ use domain::household_apportionment::{
 };
 use domain::ids::{AccountTitleId, FiscalYearId};
 use domain::money::MonetaryAmountOutOfRangeError;
-use domain::monthly_summary::{AccountTitleTotals, Month, summary_deltas};
+use domain::monthly_summary::{AccountTitleTotals, Month, MonthlySummary, summary_deltas};
 use domain::standard_account_titles::standard_account_titles;
 use domain::transaction::SystemTransactionSource;
 
-use crate::ports::{Books, ConcurrencyVersion, HouseholdApportionmentEntry, StorageError};
+use crate::ports::{Books, HouseholdApportionmentEntry, StorageError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HouseholdApportionmentNotBookableError {
@@ -51,10 +51,18 @@ pub(crate) async fn entry<B: Books>(
         .system_transaction(id, &source)
         .await
         .map_err(EntryError::Storage)?;
-    let summaries = books
+    let stored = books
         .monthly_summaries()
         .await
         .map_err(EntryError::Storage)?;
+    let summaries: Vec<MonthlySummary> = Month::all_of(id)
+        .map(|month| {
+            let summary = stored.iter().find(|summary| summary.month == month);
+            summary
+                .cloned()
+                .unwrap_or_else(|| MonthlySummary::empty(month))
+        })
+        .collect();
     let own = books
         .account_titles_including_deleted()
         .await
@@ -67,10 +75,10 @@ pub(crate) async fn entry<B: Books>(
             _ => None,
         })
         .collect();
-    let without_read = summary_deltas(read.value.as_ref(), None);
+    let without_read = summary_deltas(read.as_ref().map(|read| &read.content), None);
     let totals = summaries
         .iter()
-        .map(|summary| (summary.value.month, &summary.value.totals))
+        .map(|summary| (summary.month, &summary.totals))
         .chain(deltas.iter().map(|(month, totals)| (*month, totals)))
         .chain(without_read.iter().map(|(month, totals)| (*month, totals)));
     let content =
@@ -83,18 +91,10 @@ pub(crate) async fn entry<B: Books>(
                 EntryError::Storage(StorageError { message })
             }
         })?;
-    let mut summary_versions: BTreeMap<_, _> = Month::all_of(id)
-        .map(|month| (month, ConcurrencyVersion::UNVERSIONED))
-        .collect();
-    for summary in &summaries {
-        if let Some(version) = summary_versions.get_mut(&summary.value.month) {
-            *version = summary.version;
-        }
-    }
     Ok(HouseholdApportionmentEntry {
         year: id,
+        summaries,
         read,
         content,
-        summary_versions,
     })
 }

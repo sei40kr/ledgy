@@ -65,8 +65,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::num::NonZeroU64;
 
 use application::ports::{
-    ConcurrencyVersion, HouseholdApportionmentEntry, Position, StorageError, TransactionPage,
-    TransactionQuery, TransactionWrite, Versioned, WriteError,
+    HouseholdApportionmentEntry, Position, StorageError, TransactionPage, TransactionQuery,
+    TransactionWrite, WriteError,
 };
 use application::record_transaction::side;
 use aws_sdk_dynamodb::error::{BuildError, SdkError};
@@ -75,6 +75,7 @@ use aws_sdk_dynamodb::types::builders::PutBuilder;
 use aws_sdk_dynamodb::types::{AttributeValue, ConditionCheck, Put, TransactWriteItem, Update};
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use domain::account_title::TaxCategory;
+use domain::concurrency::{ConcurrencyVersion, Versioned};
 use domain::fiscal_year::OpenFiscalYear;
 use domain::ids::{
     EmptyIdError, FiscalYearId, PartnerId, RevisionNumber, SupportingDocumentId, TagId, TenantId,
@@ -91,9 +92,7 @@ use domain::transaction::{
 };
 use uuid::Uuid;
 
-use crate::item::{
-    Item, list, malformed, number, s, set_version, string, unchanged_since, version,
-};
+use crate::item::{Item, list, malformed, number, s, set_next_version, string, unchanged, version};
 use crate::own::{ACCOUNT_TITLES, PARTNERS, TAGS};
 use crate::{DynamoDbBooks, documents, storage_error};
 
@@ -130,9 +129,37 @@ fn system_transaction_id(
 /// One action of a write, with what a failure of its condition refuses.
 pub(crate) type Action = (TransactWriteItem, Option<WriteError>);
 
+pub(crate) struct StoredSystemTransaction {
+    version: ConcurrencyVersion,
+    pub(crate) live: Option<SystemTransaction>,
+}
+
+impl StoredSystemTransaction {
+    fn absent() -> Self {
+        Self {
+            version: ConcurrencyVersion::UNVERSIONED,
+            live: None,
+        }
+    }
+
+    fn content(&self) -> Option<&TransactionContent> {
+        self.live.as_ref().map(|live| &live.content)
+    }
+}
+
+impl Versioned for StoredSystemTransaction {
+    fn version(&self) -> ConcurrencyVersion {
+        self.version
+    }
+
+    fn at_version(self, version: ConcurrencyVersion) -> Self {
+        Self { version, ..self }
+    }
+}
+
 pub(crate) struct SystemChange<'a> {
     id: TransactionId,
-    read: Versioned<Option<TransactionContent>>,
+    read: StoredSystemTransaction,
     content: Option<&'a TransactionContent>,
 }
 
@@ -304,14 +331,14 @@ fn standing_attributes(id: &TransactionId, content: &TransactionContent, live: b
 const ABSENT_OR_UNVERSIONED_SYSTEM_TRANSACTION: &str =
     "attribute_not_exists(sk) OR (#system = :true AND attribute_not_exists(version))";
 
-fn if_system_transaction_unchanged(put: PutBuilder, read: ConcurrencyVersion) -> PutBuilder {
-    if read == ConcurrencyVersion::UNVERSIONED {
+fn if_system_transaction_unchanged(put: PutBuilder, read: &StoredSystemTransaction) -> PutBuilder {
+    if read.version == ConcurrencyVersion::UNVERSIONED {
         return put
             .condition_expression(ABSENT_OR_UNVERSIONED_SYSTEM_TRANSACTION)
             .expression_attribute_names("#system", "system")
             .expression_attribute_values(":true", AttributeValue::Bool(true));
     }
-    let (condition, values) = unchanged_since(read);
+    let (condition, values) = unchanged(read);
     put.condition_expression(condition)
         .set_expression_attribute_values(values)
 }
@@ -337,19 +364,23 @@ impl DynamoDbBooks {
         id: &TransactionId,
         content: &TransactionContent,
         live: bool,
-        version: ConcurrencyVersion,
+        read: &StoredSystemTransaction,
     ) -> Item {
         let mut item = self.key(sk(id));
         item.extend(content_attributes(content));
         item.extend(standing_attributes(id, content, live));
         item.insert("system".to_owned(), AttributeValue::Bool(true));
-        set_version(&mut item, version);
+        set_next_version(&mut item, read);
         item
     }
 
     /// Applies `write` in one `TransactWriteItems`.
     pub(crate) async fn write(&self, write: &TransactionWrite) -> Result<(), WriteError> {
-        self.apply(self.actions(write)).await
+        let mut changes = Vec::new();
+        for entry in &write.household_apportionment_entries {
+            changes.extend(self.household_apportionment_change(entry).await?);
+        }
+        self.apply(self.actions(write, &changes)).await
     }
 
     /// Makes `content` the content of the system transaction made from
@@ -357,21 +388,20 @@ impl DynamoDbBooks {
     /// starts over from another read when a concurrent write wins.
     pub(crate) async fn set_system(
         &self,
-        year: &Versioned<OpenFiscalYear>,
+        year: &OpenFiscalYear,
         source: &SystemTransactionSource,
         content: Option<&TransactionContent>,
     ) -> Result<(), WriteError> {
         let mut attempt = 1;
         loop {
             let change = self
-                .system_change(year.value.id(), source, content)
+                .system_change(year.id(), source, content)
                 .await
                 .map_err(WriteError::Storage)?;
             let Some(change) = change else {
                 return Ok(());
             };
-            let actions =
-                self.system_actions(std::slice::from_ref(year), &[change], &BTreeMap::new());
+            let actions = self.system_actions(std::slice::from_ref(year), &[change], &[]);
             match self.apply(actions).await {
                 Err(WriteError::Conflict) if attempt < MAX_ATTEMPTS => attempt += 1,
                 result => return result,
@@ -387,9 +417,9 @@ impl DynamoDbBooks {
         source: &SystemTransactionSource,
         content: Option<&'a TransactionContent>,
     ) -> Result<Option<SystemChange<'a>>, StorageError> {
+        let read = self.stored_system_transaction(year, source).await?;
         let id = system_transaction_id(&self.tenant_id, year, source);
-        let read = self.system_content(&id).await?;
-        let changes = read.value.as_ref() != content;
+        let changes = read.content() != content;
         Ok(changes.then_some(SystemChange { id, read, content }))
     }
 
@@ -403,7 +433,7 @@ impl DynamoDbBooks {
     ) -> SystemChange<'a> {
         SystemChange {
             id: system_transaction_id(&self.tenant_id, year, source),
-            read: Versioned::unversioned(None),
+            read: StoredSystemTransaction::absent(),
             content: Some(content),
         }
     }
@@ -426,84 +456,93 @@ impl DynamoDbBooks {
     /// year, if `years` are unchanged.
     pub(crate) fn system_actions(
         &self,
-        years: &[Versioned<OpenFiscalYear>],
+        years: &[OpenFiscalYear],
         changes: &[SystemChange],
-        summary_versions: &BTreeMap<Month, ConcurrencyVersion>,
+        summaries: &[MonthlySummary],
     ) -> Result<Vec<Action>, BuildError> {
         self.actions_with_system_changes(
             years,
             ReferenceChanges::default(),
             BTreeMap::new(),
             changes,
-            summary_versions,
+            summaries,
         )
     }
 
     fn actions_with_system_changes(
         &self,
-        years: &[Versioned<OpenFiscalYear>],
+        years: &[OpenFiscalYear],
         references: ReferenceChanges,
         deltas: BTreeMap<Month, AccountTitleTotals>,
         changes: &[SystemChange],
-        summary_versions: &BTreeMap<Month, ConcurrencyVersion>,
+        summaries: &[MonthlySummary],
     ) -> Result<Vec<Action>, BuildError> {
         let mut actions = Vec::new();
         let mut all_references = vec![references];
         let mut all_deltas = vec![deltas];
         for change in changes {
-            let previous = change.read.value.as_ref();
+            let previous = change.read.content();
             actions.push(self.system_put(change)?);
             all_references.push(reference_changes(previous, change.content));
             all_deltas.push(summary_deltas(previous, change.content));
         }
         let merged = merged_deltas(all_deltas);
-        actions.extend(self.effects(years, &all_references, &merged, summary_versions)?);
+        actions.extend(self.effects(years, &all_references, &merged, summaries)?);
         Ok(actions)
     }
 
-    pub(crate) fn household_apportionment_change<'a>(
+    pub(crate) async fn household_apportionment_change<'a>(
         &self,
         entry: &'a HouseholdApportionmentEntry,
-    ) -> Option<SystemChange<'a>> {
+    ) -> Result<Option<SystemChange<'a>>, WriteError> {
         let source = SystemTransactionSource::HouseholdApportionment;
-        (entry.read.value != entry.content).then(|| SystemChange {
+        let read = self
+            .stored_system_transaction(entry.year, &source)
+            .await
+            .map_err(WriteError::Storage)?;
+        if read.live != entry.read {
+            return Err(WriteError::Conflict);
+        }
+        let content = entry.content.as_ref();
+        let changes = read.content() != content;
+        Ok(changes.then(|| SystemChange {
             id: system_transaction_id(&self.tenant_id, entry.year, &source),
-            read: entry.read.clone(),
-            content: entry.content.as_ref(),
-        })
+            read,
+            content,
+        }))
     }
 
     fn system_put(
         &self,
         SystemChange { id, read, content }: &SystemChange,
     ) -> Result<Action, BuildError> {
-        let item = content.or(read.value.as_ref()).map(|stored| {
-            self.system_transaction_item(id, stored, content.is_some(), read.version.next())
-        });
+        let item = content
+            .or(read.content())
+            .map(|stored| self.system_transaction_item(id, stored, content.is_some(), read));
         let put = Put::builder().table_name(&self.table_name).set_item(item);
-        let put = if_system_transaction_unchanged(put, read.version);
+        let put = if_system_transaction_unchanged(put, read);
         let put = TransactWriteItem::builder().put(put.build()?).build();
         Ok((put, Some(WriteError::Conflict)))
     }
 
-    fn actions(&self, write: &TransactionWrite) -> Result<Vec<Action>, BuildError> {
+    fn actions(
+        &self,
+        write: &TransactionWrite,
+        changes: &[SystemChange],
+    ) -> Result<Vec<Action>, BuildError> {
         let transaction = &write.transaction;
         let mut actions = self.user_puts(write.based_on, transaction)?;
-        let entries = &write.household_apportionment_entries;
-        let changes: Vec<_> = entries
+        let summaries: Vec<_> = write
+            .household_apportionment_entries
             .iter()
-            .filter_map(|entry| self.household_apportionment_change(entry))
-            .collect();
-        let summary_versions = entries
-            .iter()
-            .flat_map(|entry| entry.summary_versions.clone())
+            .flat_map(|entry| entry.summaries.clone())
             .collect();
         actions.extend(self.actions_with_system_changes(
             &write.years,
             write.references.clone(),
             write.summary_deltas.clone(),
-            &changes,
-            &summary_versions,
+            changes,
+            &summaries,
         )?);
         Ok(actions)
     }
@@ -546,29 +585,29 @@ impl DynamoDbBooks {
     /// What a write to a transaction does to the rest of the books.
     fn effects(
         &self,
-        years: &[Versioned<OpenFiscalYear>],
+        years: &[OpenFiscalYear],
         references: &[ReferenceChanges],
         summary_deltas: &BTreeMap<Month, AccountTitleTotals>,
-        summary_versions: &BTreeMap<Month, ConcurrencyVersion>,
+        summaries: &[MonthlySummary],
     ) -> Result<Vec<Action>, BuildError> {
         let mut actions = Vec::new();
         for year in years {
             actions.push((
                 self.year_unchanged(year)?,
-                Some(WriteError::FiscalYearChanged(year.value.id())),
+                Some(WriteError::FiscalYearChanged(year.id())),
             ));
         }
         for ReferenceCount { sk, delta, refusal } in reference_counts(references) {
             actions.push((self.count(sk, delta)?, refusal));
         }
         for (month, totals) in summary_deltas {
-            let read = summary_versions.get(month).copied();
+            let read = summaries.iter().find(|read| read.month == *month);
             let refusal = read.map(|_| WriteError::Conflict);
             actions.push((self.add_to_summary(*month, totals, read)?, refusal));
         }
-        for (month, read) in summary_versions {
-            if !summary_deltas.contains_key(month) {
-                let check = self.summary_unchanged(*month, *read)?;
+        for read in summaries {
+            if !summary_deltas.contains_key(&read.month) {
+                let check = self.summary_unchanged(read)?;
                 actions.push((check, Some(WriteError::Conflict)));
             }
         }
@@ -592,9 +631,9 @@ impl DynamoDbBooks {
         &self,
         month: Month,
         totals: &AccountTitleTotals,
-        read: Option<ConcurrencyVersion>,
+        read: Option<&MonthlySummary>,
     ) -> Result<TransactWriteItem, BuildError> {
-        let (condition, read) = read.map(unchanged_since).unzip();
+        let (condition, read) = read.map(unchanged).unzip();
         let mut names = HashMap::new();
         let mut values = read.flatten().unwrap_or_default();
         values.insert(":one".to_owned(), n(1));
@@ -621,15 +660,11 @@ impl DynamoDbBooks {
         Ok(TransactWriteItem::builder().update(update).build())
     }
 
-    fn summary_unchanged(
-        &self,
-        month: Month,
-        read: ConcurrencyVersion,
-    ) -> Result<TransactWriteItem, BuildError> {
-        let (condition, values) = unchanged_since(read);
+    fn summary_unchanged(&self, read: &MonthlySummary) -> Result<TransactWriteItem, BuildError> {
+        let (condition, values) = unchanged(read);
         let check = ConditionCheck::builder()
             .table_name(&self.table_name)
-            .set_key(Some(self.key(summary_sk(month))))
+            .set_key(Some(self.key(summary_sk(read.month))))
             .condition_expression(condition)
             .set_expression_attribute_values(values)
             .build()?;
@@ -640,22 +675,13 @@ impl DynamoDbBooks {
         &self,
         year: FiscalYearId,
         source: &SystemTransactionSource,
-    ) -> Result<Versioned<Option<TransactionContent>>, StorageError> {
+    ) -> Result<StoredSystemTransaction, StorageError> {
         let id = system_transaction_id(&self.tenant_id, year, source);
-        self.system_content(&id).await
-    }
-
-    /// The content of system transaction `id`, `None` when it is not stored or
-    /// is deleted.
-    async fn system_content(
-        &self,
-        id: &TransactionId,
-    ) -> Result<Versioned<Option<TransactionContent>>, StorageError> {
-        let Some(item) = self.get(sk(id)).await? else {
-            return Ok(Versioned::unversioned(None));
+        let Some(item) = self.get(sk(&id)).await? else {
+            return Ok(StoredSystemTransaction::absent());
         };
-        let value = match transaction(&item)? {
-            Some(Transaction::System(system)) => Some(system.content),
+        let live = match transaction(&item)? {
+            Some(Transaction::System(system)) => Some(system),
             Some(Transaction::User(_)) => {
                 return Err(malformed(
                     &item,
@@ -664,9 +690,9 @@ impl DynamoDbBooks {
             }
             None => None,
         };
-        Ok(Versioned {
-            value,
+        Ok(StoredSystemTransaction {
             version: version(&item)?,
+            live,
         })
     }
 
@@ -812,7 +838,12 @@ pub(crate) fn transaction(item: &Item) -> Result<Option<Transaction>, StorageErr
     let deleted = boolean(item, "deleted")?;
     if item.contains_key("system") && boolean(item, "system")? {
         let content = content(item)?;
-        let system = Transaction::System(SystemTransaction { id, content });
+        let version = version(item)?;
+        let system = Transaction::System(SystemTransaction {
+            id,
+            version,
+            content,
+        });
         return Ok((!deleted).then_some(system));
     }
     let current = revision(item)?;
@@ -907,7 +938,7 @@ fn line(item: &Item, line: &Item) -> Result<Line, StorageError> {
 
 /// A month's summary. An account title whose totals are all 0, as undoing
 /// every booking to it leaves them, is absent.
-pub(crate) fn summary(item: &Item) -> Result<Versioned<MonthlySummary>, StorageError> {
+pub(crate) fn summary(item: &Item) -> Result<MonthlySummary, StorageError> {
     let month = string(item, "sk")?
         .strip_prefix(SUMMARIES_PREFIX)
         .and_then(|month| NaiveDate::parse_from_str(&format!("{month}-01"), "%Y-%m-%d").ok())
@@ -930,9 +961,10 @@ pub(crate) fn summary(item: &Item) -> Result<Versioned<MonthlySummary>, StorageE
         }
     }
     totals.retain(|_, side_totals| *side_totals != SideTotals::default());
-    Ok(Versioned {
-        value: MonthlySummary { month, totals },
+    Ok(MonthlySummary {
+        month,
         version: version(item)?,
+        totals,
     })
 }
 
@@ -1013,11 +1045,9 @@ mod tests {
         )
     }
 
-    fn year() -> Versioned<OpenFiscalYear> {
-        Versioned {
-            value: crate::tests::year(2026, ConsumptionTaxMethod::General),
-            version: ConcurrencyVersion::new(3),
-        }
+    fn year() -> OpenFiscalYear {
+        crate::tests::year(2026, ConsumptionTaxMethod::General)
+            .at_version(ConcurrencyVersion::new(3))
     }
 
     /// The write that records transaction 1 on 2026-01-15.
@@ -1467,8 +1497,8 @@ mod tests {
 
     async fn system_item(date: NaiveDate, live: bool) -> Item {
         let books = books(&[]).await;
-        let version = ConcurrencyVersion::new(3);
-        books.system_transaction_item(&system_id(), &content(date), live, version)
+        let read = StoredSystemTransaction::absent().at_version(ConcurrencyVersion::new(2));
+        books.system_transaction_item(&system_id(), &content(date), live, &read)
     }
 
     /// The read of the source's transaction, which finds `item`.
@@ -1499,11 +1529,12 @@ mod tests {
 
     #[tokio::test]
     async fn creates_a_system_transaction_without_a_revision_over_none_or_a_deleted_one() {
-        for (stored, condition) in [
-            (None, ABSENT_OR_UNVERSIONED_SYSTEM_TRANSACTION),
+        for (stored, condition, next_version) in [
+            (None, ABSENT_OR_UNVERSIONED_SYSTEM_TRANSACTION, 1),
             (
                 Some(system_item(date(1, 15), false).await),
                 "version = :version",
+                4,
             ),
         ] {
             let actions = setting(stored, Some(date(2, 1))).await;
@@ -1515,6 +1546,7 @@ mod tests {
                 transaction(put.item()),
                 Ok(Some(Transaction::System(SystemTransaction {
                     id: system_id(),
+                    version: ConcurrencyVersion::new(next_version),
                     content: content(date(2, 1)),
                 })))
             );
@@ -1647,15 +1679,15 @@ mod tests {
 
     fn entry_read_when_only_january_had_a_version() -> HouseholdApportionmentEntry {
         let year = FiscalYearId::new(2026);
-        let mut summary_versions: BTreeMap<_, _> = Month::all_of(year)
-            .map(|month| (month, ConcurrencyVersion::UNVERSIONED))
-            .collect();
-        summary_versions.insert(Month::of(date(1, 1)), ConcurrencyVersion::new(5));
+        let summaries = Month::all_of(year).map(|month| {
+            let version = if month == Month::of(date(1, 1)) { 5 } else { 0 };
+            MonthlySummary::empty(month).at_version(ConcurrencyVersion::new(version))
+        });
         HouseholdApportionmentEntry {
             year,
-            read: Versioned::unversioned(None),
+            summaries: summaries.collect(),
+            read: None,
             content: Some(moving_400_yen_to_drawings()),
-            summary_versions,
         }
     }
 
@@ -1686,7 +1718,7 @@ mod tests {
     #[tokio::test]
     async fn records_a_split_expense_with_its_entry_while_every_summary_is_as_read() {
         let sent = Transactions::default();
-        let books = books(&[&transact(&sent).then_output(committed)]).await;
+        let books = books(&[&finding(None), &transact(&sent).then_output(committed)]).await;
         let mut write = creation();
         write.household_apportionment_entries = vec![entry_read_when_only_january_had_a_version()];
 
@@ -1701,6 +1733,7 @@ mod tests {
             transaction(actions[2].put().unwrap().item()),
             Ok(Some(Transaction::System(SystemTransaction {
                 id: system_id(),
+                version: ConcurrencyVersion::new(1),
                 content: moving_400_yen_to_drawings(),
             })))
         );
@@ -1720,7 +1753,7 @@ mod tests {
     #[tokio::test]
     async fn books_both_in_one_action_when_they_fall_in_the_same_month() {
         let sent = Transactions::default();
-        let books = books(&[&transact(&sent).then_output(committed)]).await;
+        let books = books(&[&finding(None), &transact(&sent).then_output(committed)]).await;
         let recorded = recorded(1, date(12, 1));
         let next = Some(&recorded.current.content);
         let write = TransactionWrite {
@@ -1757,41 +1790,41 @@ mod tests {
         let mut summary_changed = vec!["None"; 19];
         summary_changed[18] = "ConditionalCheckFailed";
         let books = books(&[
+            &finding(None),
             &transact(&sent).then_error(canceled(system_transaction_changed.leak())),
+            &finding(None),
             &transact(&sent).then_error(canceled(summary_changed.leak())),
+            &finding(Some(system_item(date(1, 15), true).await)),
         ])
         .await;
         let mut write = creation();
         write.household_apportionment_entries = vec![entry_read_when_only_january_had_a_version()];
 
-        for _ in 0..2 {
+        for _ in 0..3 {
             assert_eq!(
                 books.write_transaction(&write).await,
                 Err(WriteError::Conflict)
             );
         }
-        assert_eq!(sent.lock().unwrap()[0].len(), 19);
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.iter().map(Vec::len).collect::<Vec<_>>(), [19, 19]);
     }
 
     #[tokio::test]
     async fn sets_a_household_apportionment_with_its_entry_while_all_is_as_read() {
         let sent = Transactions::default();
         let books = books(&[
+            &finding(None),
             &transact(&sent).then_output(committed),
+            &finding(None),
             &transact(&sent).then_error(canceled(&["ConditionalCheckFailed"])),
         ])
         .await;
-        let Versioned { value, version } = year();
-        let read = Versioned {
-            value: value.into(),
-            version,
-        };
+        let updated = year().into();
         let entry = entry_read_when_only_january_had_a_version();
 
         for expected in [Ok(()), Err(UpdateError::Conflict)] {
-            let written = books
-                .update_household_apportionment(&read, &read.value, &entry)
-                .await;
+            let written = books.update_household_apportionment(&updated, &entry).await;
             assert_eq!(written, expected);
         }
 
@@ -1975,19 +2008,18 @@ mod tests {
         assert_eq!(
             books.monthly_summaries().await,
             Ok(vec![
-                Versioned::unversioned(MonthlySummary {
+                MonthlySummary {
                     month: Month::of(NaiveDate::from_ymd_opt(2025, 12, 1).unwrap()),
+                    version: ConcurrencyVersion::UNVERSIONED,
                     totals: AccountTitleTotals::from([
                         totals(cash(), 1_000, 0),
                         totals(own(), 0, 1_000),
                     ]),
-                }),
-                Versioned {
-                    value: MonthlySummary {
-                        month: Month::of(date(1, 1)),
-                        totals: AccountTitleTotals::from([totals(cash(), 0, 300)]),
-                    },
+                },
+                MonthlySummary {
+                    month: Month::of(date(1, 1)),
                     version: ConcurrencyVersion::new(7),
+                    totals: AccountTitleTotals::from([totals(cash(), 0, 300)]),
                 },
             ])
         );

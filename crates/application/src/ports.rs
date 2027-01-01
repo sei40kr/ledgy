@@ -4,7 +4,7 @@ use std::future::Future;
 use chrono::{DateTime, NaiveDate, Utc};
 use domain::account_title::AccountTitle;
 use domain::fiscal_year::{FiscalYear, OpenFiscalYear};
-use domain::fixed_asset::FixedAsset;
+use domain::fixed_asset::{FixedAsset, FixedAssetRegister};
 use domain::ids::{
     AccountTitleId, FiscalYearId, PartnerId, RevisionNumber, SupportingDocumentId, TagId, TenantId,
     TransactionId,
@@ -14,8 +14,8 @@ use domain::partner::Partner;
 use domain::supporting_document::{LiveSupportingDocument, SupportingDocument};
 use domain::tag::Tag;
 use domain::transaction::{
-    LiveTransaction, ReferenceChanges, Revision, SystemTransactionSource, Transaction,
-    TransactionContent, UserTransaction,
+    LiveTransaction, ReferenceChanges, Revision, SystemTransaction, SystemTransactionSource,
+    Transaction, TransactionContent, UserTransaction,
 };
 
 use crate::principal::TenantAccess;
@@ -52,31 +52,27 @@ pub trait Books: Send + Sync {
     fn create_fiscal_year(
         &self,
         creation: &FiscalYearCreation,
-    ) -> impl Future<Output = Result<(), WriteError>> + Send;
+    ) -> impl Future<Output = Result<OpenFiscalYear, WriteError>> + Send;
 
     /// Every fiscal year of the tenant, in no particular order.
-    fn fiscal_years(
-        &self,
-    ) -> impl Future<Output = Result<Vec<Versioned<FiscalYear>>, StorageError>> + Send;
+    fn fiscal_years(&self) -> impl Future<Output = Result<Vec<FiscalYear>, StorageError>> + Send;
 
     fn fiscal_year(
         &self,
         id: FiscalYearId,
-    ) -> impl Future<Output = Result<Option<Versioned<FiscalYear>>, StorageError>> + Send;
+    ) -> impl Future<Output = Result<Option<FiscalYear>, StorageError>> + Send;
 
-    /// Replaces the stored year `read` with `updated`, the same year after one
-    /// change.
+    /// Stores `updated`, the year as read after one change, and returns it at
+    /// its next version.
     fn update_fiscal_year(
         &self,
-        read: &Versioned<FiscalYear>,
         updated: &FiscalYear,
-    ) -> impl Future<Output = Result<(), UpdateError>> + Send;
+    ) -> impl Future<Output = Result<FiscalYear, UpdateError>> + Send;
 
-    /// Replaces the stored year `read` with `updated`, the same year after one
-    /// household apportionment changed, and applies `entry` with it.
+    /// Stores `updated`, the year as read after one household apportionment
+    /// changed, and applies `entry` with it.
     fn update_household_apportionment(
         &self,
-        read: &Versioned<FiscalYear>,
         updated: &FiscalYear,
         entry: &HouseholdApportionmentEntry,
     ) -> impl Future<Output = Result<(), UpdateError>> + Send;
@@ -213,7 +209,7 @@ pub trait Books: Send + Sync {
     /// Every monthly summary of the tenant, in no particular order.
     fn monthly_summaries(
         &self,
-    ) -> impl Future<Output = Result<Vec<Versioned<MonthlySummary>>, StorageError>> + Send;
+    ) -> impl Future<Output = Result<Vec<MonthlySummary>, StorageError>> + Send;
 
     /// Applies `write` all at once, or nothing of it.
     fn write_transaction(
@@ -225,7 +221,7 @@ pub trait Books: Send + Sync {
         &self,
         year: FiscalYearId,
         source: &SystemTransactionSource,
-    ) -> impl Future<Output = Result<Versioned<Option<TransactionContent>>, StorageError>> + Send;
+    ) -> impl Future<Output = Result<Option<SystemTransaction>, StorageError>> + Send;
 
     /// Makes `content`, dated in `year`, the content of the system transaction
     /// made from `source` in `year`, or leaves the source without one when
@@ -233,15 +229,14 @@ pub trait Books: Send + Sync {
     /// and the references follow.
     fn set_system_transaction(
         &self,
-        year: &Versioned<OpenFiscalYear>,
+        year: &OpenFiscalYear,
         source: &SystemTransactionSource,
         content: Option<&TransactionContent>,
     ) -> impl Future<Output = Result<(), WriteError>> + Send;
 
     /// The tenant's fixed assets that are not deleted, in no particular order.
-    fn fixed_assets(
-        &self,
-    ) -> impl Future<Output = Result<Versioned<Vec<FixedAsset>>, StorageError>> + Send;
+    fn fixed_assets(&self)
+    -> impl Future<Output = Result<FixedAssetRegister, StorageError>> + Send;
 
     /// Applies `write` all at once, or nothing of it. The register moves to the
     /// next version even when no asset changes. The entries replace whatever is
@@ -314,57 +309,9 @@ pub trait Books: Send + Sync {
     ) -> impl Future<Output = Result<SignedRequest, StorageError>> + Send;
 }
 
-/// Every write moves what it writes on to the next version, and is refused
-/// unless what it is based on is still at the version read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ConcurrencyVersion(u64);
-
-impl ConcurrencyVersion {
-    /// Of what is not stored, or was stored before versions were.
-    pub const UNVERSIONED: Self = Self(0);
-
-    pub fn new(value: u64) -> Self {
-        Self(value)
-    }
-
-    pub fn get(self) -> u64 {
-        self.0
-    }
-
-    pub fn next(self) -> Self {
-        Self(
-            self.0
-                .checked_add(1)
-                .expect("nothing is ever written 2^64 times"),
-        )
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Versioned<T> {
-    pub value: T,
-    pub version: ConcurrencyVersion,
-}
-
-impl<T> Versioned<T> {
-    pub fn unversioned(value: T) -> Self {
-        Self {
-            value,
-            version: ConcurrencyVersion::UNVERSIONED,
-        }
-    }
-
-    pub fn try_map<U, E>(self, convert: impl FnOnce(T) -> Result<U, E>) -> Result<Versioned<U>, E> {
-        Ok(Versioned {
-            value: convert(self.value)?,
-            version: self.version,
-        })
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FixedAssetRegisterWrite {
-    pub register_version: ConcurrencyVersion,
+    pub register: FixedAssetRegister,
     pub changed_asset: Option<FixedAssetWrite>,
     pub depreciation_entries: Vec<DepreciationEntry>,
 }
@@ -377,21 +324,21 @@ pub struct FixedAssetWrite {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DepreciationEntry {
-    pub year: Versioned<OpenFiscalYear>,
+    pub year: OpenFiscalYear,
     pub content: Option<TransactionContent>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HouseholdApportionmentEntry {
     pub year: FiscalYearId,
-    pub read: Versioned<Option<TransactionContent>>,
+    pub summaries: Vec<MonthlySummary>,
+    pub read: Option<SystemTransaction>,
     pub content: Option<TransactionContent>,
-    pub summary_versions: BTreeMap<Month, ConcurrencyVersion>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FiscalYearCreation {
-    pub register_version: ConcurrencyVersion,
+    pub register: FixedAssetRegister,
     pub depreciation_entry: DepreciationEntry,
 }
 
@@ -485,7 +432,7 @@ pub struct TransactionWrite {
     pub transaction: UserTransaction,
     /// The fiscal years the transaction's dates fall in before and after the
     /// write.
-    pub years: Vec<Versioned<OpenFiscalYear>>,
+    pub years: Vec<OpenFiscalYear>,
     pub summary_deltas: BTreeMap<Month, AccountTitleTotals>,
     pub references: ReferenceChanges,
     pub household_apportionment_entries: Vec<HouseholdApportionmentEntry>,

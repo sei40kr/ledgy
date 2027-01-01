@@ -8,7 +8,7 @@ use domain::fiscal_year::OpenFiscalYear;
 use domain::ids::{FiscalYearId, RevisionNumber, TenantId, TransactionId};
 use domain::transaction::UserTransaction;
 
-use crate::ports::{Books, Ledger, Versioned};
+use crate::ports::{Books, Ledger};
 use crate::principal::Principal;
 use crate::record_transaction::{
     ContentInput, WriteTransactionError, commit, content, current, is_conflict, open, open_year,
@@ -66,7 +66,7 @@ pub async fn delete_transaction<L: Ledger>(
 async fn years<B: Books>(
     books: &B,
     dates: impl IntoIterator<Item = NaiveDate>,
-) -> Result<Vec<Versioned<OpenFiscalYear>>, WriteTransactionError> {
+) -> Result<Vec<OpenFiscalYear>, WriteTransactionError> {
     let ids: BTreeSet<FiscalYearId> = dates.into_iter().map(FiscalYearId::of).collect();
     let mut years = Vec::new();
     for id in ids {

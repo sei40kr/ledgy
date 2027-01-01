@@ -1,7 +1,7 @@
 use domain::account_title::{AccountTitle, AssetLine};
-use domain::fiscal_year::{FiscalYear, FiscalYearClosedError, OpenFiscalYear};
+use domain::fiscal_year::{FiscalYearClosedError, OpenFiscalYear};
 use domain::fixed_asset::{
-    DepreciationMethod, FixedAsset, FixedAssetContent, FixedAssetError,
+    DepreciationMethod, FixedAsset, FixedAssetContent, FixedAssetError, FixedAssetRegister,
     SmallAmountCapExceededError, check_full_year_small_amount_cap, depreciation,
 };
 use domain::ids::{AccountTitleId, FiscalYearId, FixedAssetId, TenantId};
@@ -11,7 +11,7 @@ use crate::book_depreciation::{DepreciationNotBookableError, entries_for};
 use crate::change_account_title::AccountTitleNotFoundError;
 use crate::ports::{
     Books, ConflictError, FixedAssetRegisterWrite, FixedAssetWrite, Ledger, StorageError,
-    Versioned, WriteError,
+    WriteError,
 };
 use crate::principal::{NotAMemberError, Principal};
 use crate::record_transaction::TooManyChangesError;
@@ -52,12 +52,12 @@ pub async fn register_fixed_asset<L: Ledger>(
 ) -> Result<FixedAsset, WriteFixedAssetError> {
     let books = open(ledger, principal, tenant_id).await?;
     let register = books.fixed_assets().await.map_err(E::Storage)?;
-    if find(&register.value, &id).is_ok() {
+    if find(&register.assets, &id).is_ok() {
         return Err(E::Conflict(ConflictError));
     }
     let asset = FixedAsset::new(id, content).map_err(E::Invalid)?;
     check_account_title_depreciates(&books, &asset).await?;
-    check_small_amount_cap_with(&register.value, &asset)?;
+    check_small_amount_cap_with(&register.assets, &asset)?;
     write(&books, &register, asset, false).await
 }
 
@@ -118,34 +118,30 @@ async fn open_changed_years<B: Books>(
     books: &B,
     before: Option<&FixedAsset>,
     after: Option<&FixedAsset>,
-) -> Result<Vec<Versioned<OpenFiscalYear>>, E> {
+) -> Result<Vec<OpenFiscalYear>, E> {
     let years = books.fiscal_years().await.map_err(E::Storage)?;
     years
         .into_iter()
         .filter(|year| {
-            let row =
-                |asset: Option<&FixedAsset>| asset.and_then(|a| depreciation(a, year.value.id()));
+            let row = |asset: Option<&FixedAsset>| asset.and_then(|a| depreciation(a, year.id()));
             row(before) != row(after)
         })
-        .map(|year| {
-            year.try_map(FiscalYear::into_open)
-                .map_err(E::FiscalYearClosed)
-        })
+        .map(|year| year.into_open().map_err(E::FiscalYearClosed))
         .collect()
 }
 
 pub(crate) async fn write<B: Books>(
     books: &B,
-    register: &Versioned<Vec<FixedAsset>>,
+    register: &FixedAssetRegister,
     asset: FixedAsset,
     deleted: bool,
 ) -> Result<FixedAsset, E> {
-    let before = find(&register.value, asset.id()).ok();
+    let before = find(&register.assets, asset.id()).ok();
     let after = (!deleted).then_some(&asset);
     let years = open_changed_years(books, before, after).await?;
-    let assets = assets_after(&register.value, &asset, deleted);
+    let assets = assets_after(&register.assets, &asset, deleted);
     let write = FixedAssetRegisterWrite {
-        register_version: register.version,
+        register: register.clone(),
         changed_asset: Some(FixedAssetWrite {
             asset: asset.clone(),
             deleted,

@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use chrono::{DateTime, NaiveDate, Utc};
 
 use crate::account_title::{PurchaseTaxCategory, SalesTaxCategory, TaxCategory};
+use crate::concurrency::{ConcurrencyVersion, Versioned};
 use crate::ids::{
     AccountTitleId, AssetAccountTitleId, EquityAccountTitleId, ExpenseAccountTitleId,
     LiabilityAccountTitleId, PartnerId, RevenueAccountTitleId, RevisionNumber,
@@ -458,7 +459,18 @@ pub enum SystemTransactionSource {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemTransaction {
     pub id: TransactionId,
+    pub version: ConcurrencyVersion,
     pub content: TransactionContent,
+}
+
+impl Versioned for SystemTransaction {
+    fn version(&self) -> ConcurrencyVersion {
+        self.version
+    }
+
+    fn at_version(self, version: ConcurrencyVersion) -> Self {
+        Self { version, ..self }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

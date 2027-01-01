@@ -19,10 +19,10 @@ pub async fn correct_fixed_asset<L: Ledger>(
 ) -> Result<FixedAsset, WriteFixedAssetError> {
     let books = open(ledger, principal, tenant_id).await?;
     let register = books.fixed_assets().await.map_err(E::Storage)?;
-    find(&register.value, &id)?;
+    find(&register.assets, &id)?;
     let after = FixedAsset::new(id, content).map_err(E::Invalid)?;
     check_account_title_depreciates(&books, &after).await?;
-    check_small_amount_cap_with(&register.value, &after)?;
+    check_small_amount_cap_with(&register.assets, &after)?;
     write(&books, &register, after, false).await
 }
 
@@ -34,7 +34,7 @@ pub async fn delete_fixed_asset<L: Ledger>(
 ) -> Result<(), WriteFixedAssetError> {
     let books = open(ledger, principal, tenant_id).await?;
     let register = books.fixed_assets().await.map_err(E::Storage)?;
-    let asset = find(&register.value, id)?.clone();
+    let asset = find(&register.assets, id)?.clone();
     write(&books, &register, asset, true).await.map(|_| ())
 }
 

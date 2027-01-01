@@ -5,6 +5,7 @@ use chrono::{Datelike, Months, NaiveDate};
 
 use crate::account_title::PurchaseTaxCategory;
 use crate::business_share::BusinessShare;
+use crate::concurrency::{ConcurrencyVersion, Versioned};
 use crate::depreciation_rates::{DecliningBalanceRates, DepreciationRate, rates};
 use crate::ids::{AssetAccountTitleId, FiscalYearId, FixedAssetId};
 use crate::money::{MonetaryAmount, MonetaryAmountOutOfRangeError, PositiveMonetaryAmount};
@@ -158,6 +159,22 @@ pub struct FixedAssetContent {
 pub struct FixedAsset {
     id: FixedAssetId,
     content: FixedAssetContent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FixedAssetRegister {
+    pub version: ConcurrencyVersion,
+    pub assets: Vec<FixedAsset>,
+}
+
+impl Versioned for FixedAssetRegister {
+    fn version(&self) -> ConcurrencyVersion {
+        self.version
+    }
+
+    fn at_version(self, version: ConcurrencyVersion) -> Self {
+        Self { version, ..self }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

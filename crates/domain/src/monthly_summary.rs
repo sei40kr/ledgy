@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 use chrono::{Datelike, NaiveDate};
 
+use crate::concurrency::{ConcurrencyVersion, Versioned};
 use crate::ids::{AccountTitleId, FiscalYearId};
 use crate::transaction::TransactionContent;
 
@@ -55,7 +56,28 @@ pub type AccountTitleTotals = BTreeMap<AccountTitleId, SideTotals>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MonthlySummary {
     pub month: Month,
+    pub version: ConcurrencyVersion,
     pub totals: AccountTitleTotals,
+}
+
+impl MonthlySummary {
+    pub fn empty(month: Month) -> Self {
+        Self {
+            month,
+            version: ConcurrencyVersion::UNVERSIONED,
+            totals: AccountTitleTotals::new(),
+        }
+    }
+}
+
+impl Versioned for MonthlySummary {
+    fn version(&self) -> ConcurrencyVersion {
+        self.version
+    }
+
+    fn at_version(self, version: ConcurrencyVersion) -> Self {
+        Self { version, ..self }
+    }
 }
 
 /// What one write to a transaction adds to each month's summary, given its

@@ -26,7 +26,7 @@ pub async fn list_household_apportionments<L: Ledger>(
         .await
         .map_err(E::Storage)?
         .ok_or(E::FiscalYearNotFound(FiscalYearNotFoundError { id: year }))?;
-    Ok(stored.value.household_apportionments().to_vec())
+    Ok(stored.household_apportionments().to_vec())
 }
 
 #[cfg(test)]

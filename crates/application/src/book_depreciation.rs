@@ -5,7 +5,7 @@ use domain::fixed_asset::{
 use domain::ids::{FiscalYearId, TenantId};
 use domain::transaction::TransactionContent;
 
-use crate::ports::{Books, DepreciationEntry, FixedAssetRegisterWrite, Ledger, Versioned};
+use crate::ports::{Books, DepreciationEntry, FixedAssetRegisterWrite, Ledger};
 use crate::principal::Principal;
 use crate::record_transaction::{WriteTransactionError, open, open_year, shared_refusal};
 
@@ -40,11 +40,11 @@ pub async fn book_depreciation<L: Ledger>(
         .fixed_assets()
         .await
         .map_err(|error| E::Write(WriteTransactionError::Storage(error)))?;
-    let rows = depreciation_rows(&register.value, year.value.id());
+    let rows = depreciation_rows(&register.assets, year.id());
     let entry = entry_for(year, &rows).map_err(E::NotBookable)?;
     let content = entry.content.clone();
     let write = FixedAssetRegisterWrite {
-        register_version: register.version,
+        register,
         changed_asset: None,
         depreciation_entries: vec![entry],
     };
@@ -58,26 +58,26 @@ pub async fn book_depreciation<L: Ledger>(
 }
 
 pub(crate) fn entries_for(
-    years: Vec<Versioned<OpenFiscalYear>>,
+    years: Vec<OpenFiscalYear>,
     assets: &[FixedAsset],
 ) -> Result<Vec<DepreciationEntry>, DepreciationNotBookableError> {
     years
         .into_iter()
         .map(|year| {
-            let rows = depreciation_rows(assets, year.value.id());
+            let rows = depreciation_rows(assets, year.id());
             entry_for(year, &rows)
         })
         .collect()
 }
 
 pub(crate) fn entry_for(
-    year: Versioned<OpenFiscalYear>,
+    year: OpenFiscalYear,
     rows: &[Depreciation],
 ) -> Result<DepreciationEntry, DepreciationNotBookableError> {
-    match depreciation_entry(year.value.id(), rows) {
+    match depreciation_entry(year.id(), rows) {
         Ok(content) => Ok(DepreciationEntry { year, content }),
         Err(error) => Err(DepreciationNotBookableError {
-            year: year.value.id(),
+            year: year.id(),
             error,
         }),
     }

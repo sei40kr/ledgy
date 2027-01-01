@@ -96,19 +96,19 @@ async fn change<L: Ledger, E>(
         .ok_or(ChangeFiscalYearError::NotFound(FiscalYearNotFoundError {
             id,
         }))?;
-    let updated = change(read.value.clone(), &access).map_err(ChangeFiscalYearError::Refused)?;
+    let updated = change(read, &access).map_err(ChangeFiscalYearError::Refused)?;
     books
-        .update_fiscal_year(&read, &updated)
+        .update_fiscal_year(&updated)
         .await
         .map_err(|error| match error {
             UpdateError::Conflict => ChangeFiscalYearError::Conflict(ConflictError),
             UpdateError::Storage(error) => ChangeFiscalYearError::Storage(error),
-        })?;
-    Ok(updated)
+        })
 }
 
 #[cfg(test)]
 mod tests {
+    use domain::concurrency::{ConcurrencyVersion, Versioned};
     use domain::fiscal_year::{ClosingAction, ClosingRecord, OpenFiscalYear};
     use domain::ids::UserId;
 
@@ -297,7 +297,7 @@ mod tests {
         assert_eq!(result, Err(ChangeFiscalYearError::Conflict(ConflictError)));
         assert_eq!(
             ledger.fiscal_year(&tenant(TENANT_A), id()),
-            Some(concurrent)
+            Some(concurrent.at_version(ConcurrencyVersion::new(1)))
         );
     }
 }

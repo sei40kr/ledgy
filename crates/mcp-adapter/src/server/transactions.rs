@@ -748,6 +748,7 @@ mod tests {
     use application::fakes::InMemoryLedger;
     use application::ports::StorageError;
     use domain::account_title::TaxCategory;
+    use domain::concurrency::ConcurrencyVersion;
     use domain::fiscal_year::{ConsumptionTaxMethod, OpenFiscalYear};
     use domain::ids::FiscalYearId;
 
@@ -1098,6 +1099,7 @@ mod tests {
         .unwrap();
         SystemTransaction {
             id: transaction_id(ID.to_owned()).unwrap(),
+            version: ConcurrencyVersion::UNVERSIONED,
             content,
         }
     }

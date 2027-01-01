@@ -1,5 +1,6 @@
 use chrono::{DateTime, Utc};
 
+use crate::concurrency::{ConcurrencyVersion, Versioned};
 use crate::household_apportionment::HouseholdApportionment;
 use crate::ids::{FiscalYearId, UserId};
 use crate::spelling::spellings;
@@ -50,6 +51,7 @@ pub struct ClosingRecord {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenFiscalYear {
     id: FiscalYearId,
+    version: ConcurrencyVersion,
     consumption_tax_method: ConsumptionTaxMethod,
     household_apportionments: Vec<HouseholdApportionment>,
     closing_records: Vec<ClosingRecord>,
@@ -60,6 +62,7 @@ pub struct OpenFiscalYear {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClosedFiscalYear {
     id: FiscalYearId,
+    version: ConcurrencyVersion,
     consumption_tax_method: ConsumptionTaxMethod,
     household_apportionments: Vec<HouseholdApportionment>,
     closing_records: Vec<ClosingRecord>,
@@ -142,6 +145,42 @@ impl FiscalYear {
     }
 }
 
+impl Versioned for OpenFiscalYear {
+    fn version(&self) -> ConcurrencyVersion {
+        self.version
+    }
+
+    fn at_version(self, version: ConcurrencyVersion) -> Self {
+        Self { version, ..self }
+    }
+}
+
+impl Versioned for ClosedFiscalYear {
+    fn version(&self) -> ConcurrencyVersion {
+        self.version
+    }
+
+    fn at_version(self, version: ConcurrencyVersion) -> Self {
+        Self { version, ..self }
+    }
+}
+
+impl Versioned for FiscalYear {
+    fn version(&self) -> ConcurrencyVersion {
+        match self {
+            Self::Open(year) => year.version(),
+            Self::Closed(year) => year.version(),
+        }
+    }
+
+    fn at_version(self, version: ConcurrencyVersion) -> Self {
+        match self {
+            Self::Open(year) => Self::Open(year.at_version(version)),
+            Self::Closed(year) => Self::Closed(year.at_version(version)),
+        }
+    }
+}
+
 impl From<OpenFiscalYear> for FiscalYear {
     fn from(year: OpenFiscalYear) -> Self {
         Self::Open(year)
@@ -168,6 +207,7 @@ impl OpenFiscalYear {
         }
         Ok(Self {
             id,
+            version: ConcurrencyVersion::UNVERSIONED,
             consumption_tax_method,
             household_apportionments: Vec::new(),
             closing_records: Vec::new(),
@@ -199,6 +239,7 @@ impl OpenFiscalYear {
         });
         ClosedFiscalYear {
             id: self.id,
+            version: self.version,
             consumption_tax_method: self.consumption_tax_method,
             household_apportionments: self.household_apportionments,
             closing_records: self.closing_records,
@@ -253,6 +294,7 @@ impl ClosedFiscalYear {
         });
         OpenFiscalYear {
             id: self.id,
+            version: self.version,
             consumption_tax_method: self.consumption_tax_method,
             household_apportionments: self.household_apportionments,
             closing_records: self.closing_records,
@@ -382,8 +424,8 @@ mod tests {
     }
 
     #[test]
-    fn keeps_its_settings_through_a_closing_and_a_reopening() {
-        let mut year = year();
+    fn keeps_its_settings_and_its_version_through_a_closing_and_a_reopening() {
+        let mut year = year().at_version(ConcurrencyVersion::new(3));
         year.set_consumption_tax_method(ConsumptionTaxMethod::General);
         year.set_household_apportionment(apportionment(1, 60))
             .unwrap();
@@ -393,6 +435,7 @@ mod tests {
         let reopened = closed.reopen(user("alice"), at(2));
 
         assert_eq!(reopened.household_apportionments(), [apportionment(1, 60)]);
+        assert_eq!(reopened.version(), ConcurrencyVersion::new(3));
         assert_eq!(
             reopened.consumption_tax_method(),
             ConsumptionTaxMethod::General

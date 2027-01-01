@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use domain::account_title::{AccountTitle, PurchaseTaxCategory, SalesTaxCategory, TaxCategory};
-use domain::fiscal_year::{FiscalYear, FiscalYearClosedError, OpenFiscalYear};
+use domain::fiscal_year::{FiscalYearClosedError, OpenFiscalYear};
 use domain::ids::{
     AccountTitleId, FiscalYearId, PartnerId, RevisionNumber, SupportingDocumentId, TagId, TenantId,
     TransactionId,
@@ -29,7 +29,7 @@ use crate::household_apportionment::{
     EntryError, HouseholdApportionmentNotBookableError, entry, splits_any,
 };
 use crate::ports::{
-    Books, ConflictError, Ledger, OwnItems, StorageError, TransactionWrite, Versioned, WriteError,
+    Books, ConflictError, Ledger, OwnItems, StorageError, TransactionWrite, WriteError,
 };
 use crate::principal::{NotAMemberError, Principal};
 use crate::retry::retry_conflicts;
@@ -256,16 +256,13 @@ pub(crate) fn content(input: ContentInput, own: &OwnItems) -> Result<Transaction
 }
 
 /// Fiscal year `id`, if the tenant has it and it is open.
-pub(crate) async fn open_year<B: Books>(
-    books: &B,
-    id: FiscalYearId,
-) -> Result<Versioned<OpenFiscalYear>, E> {
+pub(crate) async fn open_year<B: Books>(books: &B, id: FiscalYearId) -> Result<OpenFiscalYear, E> {
     books
         .fiscal_year(id)
         .await
         .map_err(E::Storage)?
         .ok_or(E::FiscalYearNotFound(FiscalYearNotFoundError { id }))?
-        .try_map(FiscalYear::into_open)
+        .into_open()
         .map_err(E::FiscalYearClosed)
 }
 
@@ -302,7 +299,7 @@ async fn change<B: Books>(
     books: &B,
     read: Option<&LiveUserTransaction>,
     transaction: UserTransaction,
-    years: Vec<Versioned<OpenFiscalYear>>,
+    years: Vec<OpenFiscalYear>,
 ) -> Result<TransactionWrite, E> {
     let previous = read.map(|read| &read.current.content);
     let next = match &transaction {
@@ -313,8 +310,8 @@ async fn change<B: Books>(
     let references = reference_changes(previous, next);
     let mut household_apportionment_entries = Vec::new();
     for year in &years {
-        if splits_any(&year.value, &summary_deltas) {
-            let entry = entry(books, &year.value, &summary_deltas)
+        if splits_any(year, &summary_deltas) {
+            let entry = entry(books, year, &summary_deltas)
                 .await
                 .map_err(|error| match error {
                     EntryError::NotBookable(error) => E::HouseholdApportionmentNotBookable(error),
@@ -337,7 +334,7 @@ pub(crate) async fn commit<B: Books>(
     books: &B,
     read: Option<&LiveUserTransaction>,
     transaction: UserTransaction,
-    years: Vec<Versioned<OpenFiscalYear>>,
+    years: Vec<OpenFiscalYear>,
 ) -> Result<UserTransaction, E> {
     let write = change(books, read, transaction, years).await?;
     match books.write_transaction(&write).await {
@@ -1081,7 +1078,7 @@ pub(crate) mod tests {
                 at(2),
             )
             .into(),
-            vec![Versioned::unversioned(year)],
+            vec![year],
         )
         .await
         .unwrap();
@@ -1114,7 +1111,7 @@ pub(crate) mod tests {
             record(&ledger, supplies(day(2026, 1, 15), 1))
                 .await
                 .unwrap(),
-            vec![Versioned::unversioned(open.clone())],
+            vec![open.clone()],
         )
         .await
         .unwrap();

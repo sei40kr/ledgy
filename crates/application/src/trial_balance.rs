@@ -70,7 +70,6 @@ pub(crate) async fn chart_rows<B: Books>(
         .ok_or(E::FiscalYearNotFound(FiscalYearNotFoundError { id: year }))?;
     let own = books.own_items().await.map_err(E::Storage)?;
     let summaries = books.monthly_summaries().await.map_err(E::Storage)?;
-    let summaries: Vec<_> = summaries.into_iter().map(|summary| summary.value).collect();
     let mut own_titles: Vec<_> = own
         .account_titles
         .into_iter()
@@ -136,6 +135,7 @@ pub fn trial_balance(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use domain::concurrency::ConcurrencyVersion;
     use domain::fiscal_year::{ConsumptionTaxMethod, OpenFiscalYear};
     use domain::monthly_summary::Month;
 
@@ -273,6 +273,7 @@ pub(crate) mod tests {
     fn summary(month: &str, entries: &[(&str, i64, i64)]) -> MonthlySummary {
         MonthlySummary {
             month: Month::of(format!("{month}-01").parse().unwrap()),
+            version: ConcurrencyVersion::UNVERSIONED,
             totals: entries
                 .iter()
                 .map(|&(name, debit, credit)| (id(name), SideTotals { debit, credit }))

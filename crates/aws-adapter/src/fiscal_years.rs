@@ -4,17 +4,18 @@
 //! empty, `closing_records`, a list of maps of `action`, `by`, and `at`
 //! (RFC 3339), oldest first, and `version` (number).
 
-use application::ports::{ConcurrencyVersion, StorageError, Versioned};
+use application::ports::StorageError;
 use aws_sdk_dynamodb::types::AttributeValue;
 use chrono::{DateTime, SecondsFormat, Utc};
 use domain::business_share::BusinessShare;
+use domain::concurrency::Versioned;
 use domain::fiscal_year::{
     ClosingAction, ClosingRecord, ConsumptionTaxMethod, FiscalYear, OpenFiscalYear,
 };
 use domain::household_apportionment::HouseholdApportionment;
 use domain::ids::{AccountTitleId, FiscalYearId, TenantId, UserId};
 
-use crate::item::{Item, list, malformed, number, s, set_version, string, version};
+use crate::item::{Item, list, malformed, number, s, set_next_version, string, version};
 
 pub(crate) const PREFIX: &str = "FY#";
 
@@ -22,7 +23,7 @@ pub(crate) fn sk(id: FiscalYearId) -> String {
     format!("{PREFIX}{}", id.year())
 }
 
-pub(crate) fn item(tenant_id: &TenantId, year: &FiscalYear, version: ConcurrencyVersion) -> Item {
+pub(crate) fn item(tenant_id: &TenantId, year: &FiscalYear) -> Item {
     let records = year
         .closing_records()
         .iter()
@@ -67,12 +68,12 @@ pub(crate) fn item(tenant_id: &TenantId, year: &FiscalYear, version: Concurrency
             AttributeValue::L(apportionments),
         );
     }
-    set_version(&mut item, version);
+    set_next_version(&mut item, year);
     item
 }
 
 /// Rebuilds a year by replaying its closing records from an open year.
-pub(crate) fn parse(item: &Item) -> Result<Versioned<FiscalYear>, StorageError> {
+pub(crate) fn parse(item: &Item) -> Result<FiscalYear, StorageError> {
     let id = string(item, "sk")?
         .strip_prefix(PREFIX)
         .and_then(|year| year.parse().ok())
@@ -106,10 +107,7 @@ pub(crate) fn parse(item: &Item) -> Result<Versioned<FiscalYear>, StorageError> 
             }
         };
     }
-    Ok(Versioned {
-        value: year,
-        version: version(item)?,
-    })
+    Ok(year.at_version(version(item)?))
 }
 
 fn household_apportionment(
@@ -145,6 +143,7 @@ fn closing_record(item: &Item, record: &Item) -> Result<ClosingRecord, StorageEr
 #[cfg(test)]
 mod tests {
     use domain::account_title::AccountTitle;
+    use domain::concurrency::ConcurrencyVersion;
 
     use super::*;
     use crate::tests::{TENANT_A, expense_u};
@@ -183,14 +182,11 @@ mod tests {
         year.set_household_apportionment(books_at(60)).unwrap();
         let year = year
             .close(user("u-1"), at(1_798_761_600, 0))
-            .reopen(user("u-2"), at(1_798_761_601, 250_000_000));
+            .reopen(user("u-2"), at(1_798_761_601, 250_000_000))
+            .at_version(ConcurrencyVersion::new(2));
 
         assert_eq!(
-            item(
-                &TenantId::new(TENANT_A).unwrap(),
-                &year.into(),
-                ConcurrencyVersion::new(3)
-            ),
+            item(&TenantId::new(TENANT_A).unwrap(), &year.into()),
             Item::from([
                 ("tenant_id".to_owned(), s(TENANT_A)),
                 ("sk".to_owned(), s("FY#2026")),
@@ -226,13 +222,10 @@ mod tests {
         let reopened = closed.clone().reopen(user("u-1"), at(2, 0));
 
         for year in [open.into(), closed.into(), FiscalYear::from(reopened)] {
-            let version = ConcurrencyVersion::new(3);
+            let year = year.at_version(ConcurrencyVersion::new(2));
             assert_eq!(
-                parse(&item(&tenant_id, &year, version)),
-                Ok(Versioned {
-                    value: year,
-                    version
-                })
+                parse(&item(&tenant_id, &year)),
+                Ok(year.at_version(ConcurrencyVersion::new(3)))
             );
         }
     }
@@ -240,14 +233,10 @@ mod tests {
     #[test]
     fn reads_a_year_stored_before_versions_were() {
         let year = FiscalYear::from(open(ConsumptionTaxMethod::Exempt));
-        let mut item = item(
-            &TenantId::new(TENANT_A).unwrap(),
-            &year,
-            ConcurrencyVersion::new(1),
-        );
+        let mut item = item(&TenantId::new(TENANT_A).unwrap(), &year);
         item.remove("version");
 
-        assert_eq!(parse(&item), Ok(Versioned::unversioned(year)));
+        assert_eq!(parse(&item), Ok(year));
     }
 
     #[test]
@@ -255,7 +244,6 @@ mod tests {
         let mut item = item(
             &TenantId::new(TENANT_A).unwrap(),
             &open(ConsumptionTaxMethod::Exempt).into(),
-            ConcurrencyVersion::new(1),
         );
         item.insert("sk".to_owned(), s("FY#2101"));
 
@@ -272,7 +260,6 @@ mod tests {
         let mut item = item(
             &TenantId::new(TENANT_A).unwrap(),
             &open(ConsumptionTaxMethod::Exempt).into(),
-            ConcurrencyVersion::new(1),
         );
         item.insert(
             "closing_records".to_owned(),

@@ -4,8 +4,9 @@
 
 use std::collections::HashMap;
 
-use application::ports::{ConcurrencyVersion, StorageError};
+use application::ports::StorageError;
 use aws_sdk_dynamodb::types::AttributeValue;
+use domain::concurrency::{ConcurrencyVersion, Versioned};
 
 pub(crate) type Item = HashMap<String, AttributeValue>;
 
@@ -52,16 +53,17 @@ pub(crate) fn version(item: &Item) -> Result<ConcurrencyVersion, StorageError> {
     }
 }
 
-pub(crate) fn set_version(item: &mut Item, version: ConcurrencyVersion) {
-    let version = AttributeValue::N(version.get().to_string());
-    item.insert("version".to_owned(), version);
+pub(crate) fn set_next_version(item: &mut Item, read: &impl Versioned) {
+    let next = AttributeValue::N(read.version().next().get().to_string());
+    item.insert("version".to_owned(), next);
 }
 
-pub(crate) fn unchanged_since(read: ConcurrencyVersion) -> (&'static str, Option<Item>) {
-    if read == ConcurrencyVersion::UNVERSIONED {
+pub(crate) fn unchanged(read: &impl Versioned) -> (&'static str, Option<Item>) {
+    let version = read.version();
+    if version == ConcurrencyVersion::UNVERSIONED {
         return ("attribute_not_exists(version)", None);
     }
-    let read = AttributeValue::N(read.get().to_string());
-    let values = Item::from([(":version".to_owned(), read)]);
+    let version = AttributeValue::N(version.get().to_string());
+    let values = Item::from([(":version".to_owned(), version)]);
     ("version = :version", Some(values))
 }

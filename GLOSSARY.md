@@ -76,6 +76,10 @@ _Avoid_: Allocation, proration, private use adjustment
 The part of a **Fixed Asset**'s cost a **Fiscal Year** expenses (減価償却費), computed from the register alone. It is booked as one **System Transaction** dated the Fiscal Year's last day, made when the Fiscal Year is created and following every change to the register while it is open.
 _Avoid_: Amortization, write-down
 
+**Concurrency Version**:
+A number that every write to a **Fiscal Year**, a **System Transaction**, a monthly summary, or the register of **Fixed Assets** moves on, so that a write computed from an older one is refused. It is no history: nothing keeps what an earlier one held.
+_Avoid_: Revision, version number
+
 **Revision**:
 The full content of a **User Transaction** at one point in its history. A Revision never changes once recorded, and editing or deleting a Transaction adds a new one.
 _Avoid_: Version, history entry, audit log
