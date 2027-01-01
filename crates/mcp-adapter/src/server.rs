@@ -218,11 +218,11 @@ mod tests {
                 "delete_tag",
                 "delete_transaction",
                 "get_general_ledger",
+                "get_household_apportionment",
                 "get_supporting_document_download_url",
                 "get_transaction",
                 "get_trial_balance",
                 "list_account_titles",
-                "list_business_shares",
                 "list_fiscal_years",
                 "list_fixed_assets",
                 "list_partners",
@@ -238,8 +238,8 @@ mod tests {
                 "rename_tag",
                 "reopen_fiscal_year",
                 "request_supporting_document_upload",
-                "set_business_share",
                 "set_consumption_tax_method",
+                "set_household_apportionment",
                 "update_transaction",
             ]
         );

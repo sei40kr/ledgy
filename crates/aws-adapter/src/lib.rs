@@ -11,10 +11,10 @@ mod transactions;
 pub use tenants::CognitoTenantDirectory;
 
 use application::ports::{
-    AddError, Books, BusinessSharesWrite, CreateError, DepreciationEntry, FiscalYearCreation,
-    FixedAssetRegister, FixedAssetRegisterWrite, HouseholdApportionment, Ledger, OwnItem, OwnItems,
-    RenameError, SignedRequest, StorageError, Stored, StoredFile, TransactionPage,
-    TransactionQuery, TransactionWrite, UpdateError, WriteError,
+    AddError, Books, CreateError, DepreciationEntry, FiscalYearCreation, FixedAssetRegister,
+    FixedAssetRegisterWrite, HouseholdApportionmentWrite, Ledger, OwnItem, OwnItems, RenameError,
+    SignedRequest, StorageError, Stored, StoredFile, TransactionPage, TransactionQuery,
+    TransactionWrite, UpdateError, VersionedHouseholdApportionment, WriteError,
 };
 use application::principal::TenantAccess;
 use aws_sdk_dynamodb::config::Credentials;
@@ -314,12 +314,15 @@ impl Books for DynamoDbBooks {
     async fn household_apportionment(
         &self,
         year: FiscalYearId,
-    ) -> Result<HouseholdApportionment, StorageError> {
-        self.apportionment(year).await
+    ) -> Result<VersionedHouseholdApportionment, StorageError> {
+        self.stored_household_apportionment(year).await
     }
 
-    async fn write_business_shares(&self, write: &BusinessSharesWrite) -> Result<(), WriteError> {
-        self.write_shares(write).await
+    async fn write_household_apportionment(
+        &self,
+        write: &HouseholdApportionmentWrite,
+    ) -> Result<(), WriteError> {
+        self.apply_household_apportionment(write).await
     }
 
     async fn fixed_assets(&self) -> Result<FixedAssetRegister, StorageError> {

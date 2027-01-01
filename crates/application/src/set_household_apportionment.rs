@@ -4,9 +4,7 @@ use chrono::NaiveDate;
 use domain::account_title::AccountTitle;
 use domain::business_share::BusinessShare;
 use domain::fiscal_year::FiscalYearClosedError;
-use domain::household_apportionment::{
-    Apportionment, BusinessSharesError, DepreciationExpenseError, TooManyApportionedExpensesError,
-};
+use domain::household_apportionment::{HouseholdApportionment, HouseholdApportionmentError};
 use domain::ids::{AccountTitleId, ExpenseAccountTitleId, FiscalYearId, TenantId};
 use domain::monthly_summary::{Month, MonthlySummary, SideTotals};
 use domain::standard_account_titles::standard_account_titles;
@@ -14,39 +12,38 @@ use domain::standard_account_titles::standard_account_titles;
 use crate::change_account_title::AccountTitleNotFoundError;
 use crate::change_fiscal_year::FiscalYearNotFoundError;
 use crate::household_apportionment::{
-    HouseholdShareNotBookableError, apportioned, entry, retry_conflicts,
+    BookingError, HouseholdApportionmentNotBookableError, retry_conflicts, transaction_content,
 };
 use crate::ports::{
-    Books, BusinessSharesWrite, ConflictError, Ledger, MonthlyTotalsRead, StorageError, WriteError,
+    Books, ConflictError, HouseholdApportionmentWrite, Ledger, MonthlyTotalsRead, StorageError,
+    WriteError,
 };
 use crate::principal::{NotAMemberError, Principal};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SetBusinessShareError {
+pub enum SetHouseholdApportionmentError {
     NotAMember(NotAMemberError),
     FiscalYearNotFound(FiscalYearNotFoundError),
     FiscalYearClosed(FiscalYearClosedError),
     AccountTitleNotFound(AccountTitleNotFoundError),
-    DepreciationExpense(DepreciationExpenseError),
-    TooManyApportionedExpenses(TooManyApportionedExpensesError),
-    HouseholdShareNotBookable(HouseholdShareNotBookableError),
+    Invalid(HouseholdApportionmentError),
+    NotBookable(HouseholdApportionmentNotBookableError),
     Conflict(ConflictError),
     Storage(StorageError),
 }
 
-use SetBusinessShareError as E;
+use SetHouseholdApportionmentError as E;
 
-/// Sets the business share of expense `id` in open fiscal year `year`, rebooks
-/// the year's household share with it, and returns how every expense that has
-/// a share splits.
-pub async fn set_business_share<L: Ledger>(
+/// Sets the business share of expense `id` in the household apportionment of
+/// open fiscal year `year`, and keeps the year's system transaction to it.
+pub async fn set_household_apportionment<L: Ledger>(
     ledger: &L,
     principal: &Principal,
     tenant_id: &TenantId,
     year: FiscalYearId,
     id: &ExpenseAccountTitleId,
     share: BusinessShare,
-) -> Result<Vec<Apportionment>, SetBusinessShareError> {
+) -> Result<HouseholdApportionment, SetHouseholdApportionmentError> {
     let access = principal.require_member(tenant_id).map_err(E::NotAMember)?;
     let books = ledger.open(&access).await.map_err(E::Storage)?;
     retry_conflicts(
@@ -61,7 +58,7 @@ async fn set<B: Books>(
     year: FiscalYearId,
     id: &ExpenseAccountTitleId,
     share: BusinessShare,
-) -> Result<Vec<Apportionment>, E> {
+) -> Result<HouseholdApportionment, E> {
     let year = books
         .fiscal_year(year)
         .await
@@ -85,34 +82,33 @@ async fn set<B: Books>(
         .household_apportionment(year.id())
         .await
         .map_err(E::Storage)?;
-    let shares = read
-        .shares
+    let apportionment = read
+        .household_apportionment
         .with(&expense, share)
-        .map_err(|error| match error {
-            BusinessSharesError::DepreciationExpense(error) => E::DepreciationExpense(error),
-            BusinessSharesError::TooMany(error) => E::TooManyApportionedExpenses(error),
-        })?;
+        .map_err(E::Invalid)?;
     let summaries = books.monthly_summaries().await.map_err(E::Storage)?;
     let nothing = BTreeMap::new();
-    let apportionments = apportioned(books, year.id(), &shares, &summaries, &nothing)
+    let content = transaction_content(books, &apportionment, &summaries, &nothing)
         .await
-        .map_err(E::Storage)?;
-    let entry = entry(year.id(), &apportionments).map_err(E::HouseholdShareNotBookable)?;
-    let write = BusinessSharesWrite {
+        .map_err(|error| match error {
+            BookingError::NotBookable(error) => E::NotBookable(error),
+            BookingError::Storage(error) => E::Storage(error),
+        })?;
+    let write = HouseholdApportionmentWrite {
         based_on_version: read.version,
-        shares,
+        household_apportionment: apportionment.clone(),
         expense_totals: expense_totals(year.id(), id, &summaries),
-        entry,
+        content,
         year,
     };
     books
-        .write_business_shares(&write)
+        .write_household_apportionment(&write)
         .await
         .map_err(|error| match error {
             WriteError::Storage(error) => E::Storage(error),
             _ => E::Conflict(ConflictError),
         })?;
-    Ok(apportionments)
+    Ok(apportionment)
 }
 
 fn expense_totals(
@@ -171,10 +167,10 @@ pub(crate) mod tests {
         ledger: &InMemoryLedger,
         id: &ExpenseAccountTitleId,
         percent: u64,
-    ) -> Result<Vec<Apportionment>, SetBusinessShareError> {
+    ) -> Result<HouseholdApportionment, SetHouseholdApportionmentError> {
         let year = FiscalYearId::new(2026);
         let share = BusinessShare::new(percent).unwrap();
-        set_business_share(ledger, &alice(), &tenant(TENANT_A), year, id, share).await
+        set_household_apportionment(ledger, &alice(), &tenant(TENANT_A), year, id, share).await
     }
 
     fn rent(month: u32, amount: i64) -> ContentInput {
@@ -218,12 +214,12 @@ pub(crate) mod tests {
             .unwrap()
     }
 
-    /// What the entry of `year` moves to 事業主貸 from each account title.
+    /// What the system transaction of `year` moves to 事業主貸 from each account title.
     async fn household(ledger: &InMemoryLedger, year: i32) -> Vec<(AccountTitleId, i64)> {
-        let Some(entry) = booked(ledger, year).await else {
+        let Some(content) = booked(ledger, year).await else {
             return Vec::new();
         };
-        let lines = entry.lines().iter().map(|line| {
+        let lines = content.lines().iter().map(|line| {
             let credit = line.sides.credit().unwrap();
             (credit.account_title_id(), credit.amount().value())
         });
@@ -248,15 +244,15 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn rebooks_the_household_share_as_the_share_changes() {
+    async fn rebooks_the_transaction_as_the_share_changes() {
         let ledger = ledger();
         pay_rent(&ledger, 1, 1, 10_000).await;
 
         let split = set_share(&ledger, &expense_id("地代家賃"), 60)
             .await
             .unwrap();
-        assert_eq!(split[0].balance.value(), 10_000);
-        assert_eq!(split[0].household_amount(), 4_000);
+        let id = expense_id("地代家賃");
+        assert_eq!(split.business_shares()[&id].percent(), 60);
         assert_eq!(household(&ledger, 2026).await, rent_only(4_000));
 
         set_share(&ledger, &expense_id("地代家賃"), 30)
@@ -275,7 +271,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn follows_every_recording_correction_and_deletion_of_an_apportioned_expense() {
+    async fn follows_every_recording_correction_and_deletion_of_an_expense_split() {
         let ledger = ledger();
         set_share(&ledger, &expense_id("地代家賃"), 60)
             .await
@@ -305,7 +301,7 @@ pub(crate) mod tests {
         let id = expense_id("地代家賃");
         set_share(&ledger, &id, 60).await.unwrap();
         let (year, share) = (FiscalYearId::new(2025), BusinessShare::new(10).unwrap());
-        set_business_share(&ledger, &alice(), &tenant(TENANT_A), year, &id, share)
+        set_household_apportionment(&ledger, &alice(), &tenant(TENANT_A), year, &id, share)
             .await
             .unwrap();
         pay_rent(&ledger, 1, 1, 10_000).await;
@@ -329,8 +325,8 @@ pub(crate) mod tests {
         );
         record_as(&ledger, transaction_id(1), paid).await.unwrap();
 
-        let entry = booked(&ledger, 2026).await.unwrap();
-        let credit = entry.lines()[0].sides.credit().unwrap();
+        let content = booked(&ledger, 2026).await.unwrap();
+        let credit = content.lines()[0].sides.credit().unwrap();
         assert_eq!(credit.amount().value(), 450);
         assert_eq!(credit.tax_category(), PurchaseTaxCategory::Taxable10.into());
         delete(&ledger, 1).await;
@@ -411,7 +407,8 @@ pub(crate) mod tests {
         let rent = expense_id("地代家賃");
 
         let no_year =
-            set_business_share(&ledger, &alice(), &tenant(TENANT_A), year, &rent, share).await;
+            set_household_apportionment(&ledger, &alice(), &tenant(TENANT_A), year, &rent, share)
+                .await;
         let no_title = set_share(&ledger, &unknown, 50).await;
         let depreciation = set_share(&ledger, &expense_id("減価償却費"), 50).await;
 
@@ -426,7 +423,12 @@ pub(crate) mod tests {
             }))
         );
         assert!(
-            matches!(depreciation, Err(E::DepreciationExpense(_))),
+            matches!(
+                depreciation,
+                Err(E::Invalid(
+                    HouseholdApportionmentError::DepreciationExpense { .. }
+                ))
+            ),
             "{depreciation:?}"
         );
     }
@@ -437,7 +439,7 @@ pub(crate) mod tests {
         let (tenant_id, year) = (tenant(TENANT_B), FiscalYearId::new(2026));
         let share = BusinessShare::new(50).unwrap();
 
-        let refused = set_business_share(
+        let refused = set_household_apportionment(
             &ledger,
             &alice(),
             &tenant_id,

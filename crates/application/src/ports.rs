@@ -5,7 +5,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use domain::account_title::AccountTitle;
 use domain::fiscal_year::{FiscalYear, OpenFiscalYear};
 use domain::fixed_asset::FixedAsset;
-use domain::household_apportionment::BusinessShares;
+use domain::household_apportionment::HouseholdApportionment;
 use domain::ids::{
     AccountTitleId, FiscalYearId, PartnerId, RevisionNumber, SupportingDocumentId, TagId, TenantId,
     TransactionId,
@@ -207,8 +207,8 @@ pub trait Books: Send + Sync {
     ) -> impl Future<Output = Result<Vec<MonthlySummary>, StorageError>> + Send;
 
     /// Applies `write` all at once, or nothing of it. Refused as
-    /// [`WriteError::Conflict`] if an apportionment changed since it was read
-    /// in a way that matters to its effect.
+    /// [`WriteError::Conflict`] if a household apportionment changed
+    /// since it was read in a way that matters to its effect.
     fn write_transaction(
         &self,
         write: &TransactionWrite,
@@ -236,15 +236,15 @@ pub trait Books: Send + Sync {
     fn household_apportionment(
         &self,
         year: FiscalYearId,
-    ) -> impl Future<Output = Result<HouseholdApportionment, StorageError>> + Send;
+    ) -> impl Future<Output = Result<VersionedHouseholdApportionment, StorageError>> + Send;
 
     /// Applies `write` all at once, or nothing of it. Refused as
     /// [`WriteError::Conflict`] unless the apportionment is still at the version
     /// the write is based on and the expense's totals are those it read. The
     /// apportionment moves to the next version.
-    fn write_business_shares(
+    fn write_household_apportionment(
         &self,
-        write: &BusinessSharesWrite,
+        write: &HouseholdApportionmentWrite,
     ) -> impl Future<Output = Result<(), WriteError>> + Send;
 
     fn fixed_assets(&self)
@@ -355,42 +355,41 @@ pub struct FiscalYearCreation {
     pub depreciation_entry: DepreciationEntry,
 }
 
-/// A fiscal year's business shares. The version moves on with every write that
-/// changes the shares or the totals of an expense they apportion.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct HouseholdApportionment {
-    pub version: u64,
-    pub shares: BusinessShares,
-}
-
-/// What a transaction write does to the apportionment of a fiscal year whose
-/// expenses it touches.
+/// The version moves on with every write that changes the apportionment or the
+/// totals of an expense it splits.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HouseholdApportionmentWrite {
-    pub year: FiscalYearId,
-    pub read: HouseholdApportionment,
-    pub effect: HouseholdApportionmentEffect,
+pub struct VersionedHouseholdApportionment {
+    pub version: u64,
+    pub household_apportionment: HouseholdApportionment,
 }
 
+/// What a transaction write that touches an expense does to the system
+/// transaction of its fiscal year's household apportionment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HouseholdApportionmentEffect {
-    /// None of the expenses is apportioned. Holds while the shares are those
-    /// read, whatever the version.
-    Unaffected,
-    /// The year's entry gets this content. Holds while the version is the one
-    /// read, and moves it on.
-    Rebooked(Option<TransactionContent>),
+    /// Nothing, as none of the expenses is split. Holds while the apportionment
+    /// is the one read, whatever the version.
+    Unaffected {
+        read: VersionedHouseholdApportionment,
+    },
+    /// The system transaction gets `content`. Holds while the version is the
+    /// one read, and moves it on.
+    Rebooked {
+        read: VersionedHouseholdApportionment,
+        content: Option<TransactionContent>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BusinessSharesWrite {
+pub struct HouseholdApportionmentWrite {
     pub year: OpenFiscalYear,
     pub based_on_version: u64,
-    pub shares: BusinessShares,
-    /// The totals of the expense whose share changes. Until now a transaction
-    /// could change them without moving the version on.
+    pub household_apportionment: HouseholdApportionment,
+    /// The totals of the expense whose business share changes. Until now a
+    /// transaction could change them without moving the version on.
     pub expense_totals: MonthlyTotalsRead,
-    pub entry: Option<TransactionContent>,
+    /// The content the system transaction gets.
+    pub content: Option<TransactionContent>,
 }
 
 /// An account title's totals in each month of a fiscal year, zeros included.
@@ -493,7 +492,7 @@ pub struct TransactionWrite {
     pub years: Vec<OpenFiscalYear>,
     pub summary_deltas: BTreeMap<Month, AccountTitleTotals>,
     pub references: ReferenceChanges,
-    pub household_apportionments: Vec<HouseholdApportionmentWrite>,
+    pub household_apportionment_effects: Vec<HouseholdApportionmentEffect>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

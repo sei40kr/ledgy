@@ -11,6 +11,7 @@ use chrono::{DateTime, Utc};
 use domain::account_title::AccountTitle;
 use domain::fiscal_year::{FiscalYear, OpenFiscalYear};
 use domain::fixed_asset::FixedAsset;
+use domain::household_apportionment::HouseholdApportionment;
 use domain::ids::{
     AccountTitleId, FiscalYearId, FixedAssetId, PartnerId, SupportingDocumentId, TagId, TenantId,
     TransactionId,
@@ -28,11 +29,11 @@ use domain::transaction::{
 };
 
 use crate::ports::{
-    AddError, Books, BusinessSharesWrite, CreateError, DepreciationEntry, FiscalYearCreation,
-    FixedAssetRegister, FixedAssetRegisterWrite, FixedAssetWrite, HouseholdApportionment,
-    HouseholdApportionmentEffect, Ledger, OwnItem, OwnItems, Position, RenameError, SignedRequest,
+    AddError, Books, CreateError, DepreciationEntry, FiscalYearCreation, FixedAssetRegister,
+    FixedAssetRegisterWrite, FixedAssetWrite, HouseholdApportionmentEffect,
+    HouseholdApportionmentWrite, Ledger, OwnItem, OwnItems, Position, RenameError, SignedRequest,
     StorageError, Stored, StoredFile, TenantDirectory, TransactionPage, TransactionQuery,
-    TransactionWrite, UpdateError, WriteError,
+    TransactionWrite, UpdateError, VersionedHouseholdApportionment, WriteError,
 };
 use crate::principal::TenantAccess;
 
@@ -58,7 +59,7 @@ struct State {
     summaries: BTreeMap<(TenantId, Month), AccountTitleTotals>,
     fixed_assets: BTreeMap<(TenantId, FixedAssetId), StoredFixedAsset>,
     register_versions: BTreeMap<TenantId, u64>,
-    household_apportionments: BTreeMap<(TenantId, FiscalYearId), HouseholdApportionment>,
+    household_apportionments: BTreeMap<(TenantId, FiscalYearId), VersionedHouseholdApportionment>,
     before_next_write: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
     uploads: BTreeMap<(TenantId, SupportingDocumentId), LiveSupportingDocument>,
     supporting_documents: Own<SupportingDocumentId, LiveSupportingDocument>,
@@ -340,13 +341,14 @@ impl State {
             }
             (Some(_), _) => Some(WriteError::Stale),
         };
-        let mut puts = 2 + write.household_apportionments.len();
+        let mut puts = 2 + write.household_apportionment_effects.len();
         let mut references = vec![write.references.clone()];
         let mut deltas = vec![write.summary_deltas.clone()];
-        for apportionment in &write.household_apportionments {
-            if let HouseholdApportionmentEffect::Rebooked(content) = &apportionment.effect {
+        for effect in &write.household_apportionment_effects {
+            if let HouseholdApportionmentEffect::Rebooked { read, content } = effect {
+                let year = read.household_apportionment.year();
                 let source = SystemTransactionSource::HouseholdApportionment;
-                let read = self.system_transaction(tenant_id, apportionment.year, &source);
+                let read = self.system_transaction(tenant_id, year, &source);
                 let previous = read.as_ref().map(|read| &read.content);
                 if previous != content.as_ref() {
                     puts += 1;
@@ -358,14 +360,16 @@ impl State {
         if puts + actions(&write.years, &references, &merged_deltas(deltas)) > MAX_ACTIONS {
             return Some(WriteError::TooLarge);
         }
-        let apportionment_changed = write.household_apportionments.iter().any(|apportionment| {
-            let stored = self.household_apportionment(tenant_id, apportionment.year);
-            match apportionment.effect {
-                HouseholdApportionmentEffect::Unaffected => {
-                    stored.shares != apportionment.read.shares
+        let apportionment_changed = write.household_apportionment_effects.iter().any(|effect| {
+            let stored = |read: &VersionedHouseholdApportionment| {
+                self.household_apportionment(tenant_id, read.household_apportionment.year())
+            };
+            match effect {
+                HouseholdApportionmentEffect::Unaffected { read } => {
+                    stored(read).household_apportionment != read.household_apportionment
                 }
-                HouseholdApportionmentEffect::Rebooked(_) => {
-                    stored.version != apportionment.read.version
+                HouseholdApportionmentEffect::Rebooked { read, .. } => {
+                    stored(read).version != read.version
                 }
             }
         });
@@ -382,21 +386,24 @@ impl State {
         &self,
         tenant_id: &TenantId,
         year: FiscalYearId,
-    ) -> HouseholdApportionment {
+    ) -> VersionedHouseholdApportionment {
         let key = (tenant_id.clone(), year);
         let stored = self.household_apportionments.get(&key).cloned();
-        stored.unwrap_or_default()
+        stored.unwrap_or_else(|| VersionedHouseholdApportionment {
+            version: 0,
+            household_apportionment: HouseholdApportionment::empty(year),
+        })
     }
 
-    fn rebook_household_share(
+    fn apply_household_apportionment(
         &mut self,
         tenant_id: &TenantId,
-        year: FiscalYearId,
-        next: HouseholdApportionment,
-        entry: Option<&TransactionContent>,
+        next: VersionedHouseholdApportionment,
+        content: Option<&TransactionContent>,
     ) {
+        let year = next.household_apportionment.year();
         let source = SystemTransactionSource::HouseholdApportionment;
-        self.apply_system_transaction(tenant_id, year, &source, entry);
+        self.apply_system_transaction(tenant_id, year, &source, content);
         self.household_apportionments
             .insert((tenant_id.clone(), year), next);
     }
@@ -584,7 +591,7 @@ impl InMemoryLedger {
     }
 
     /// Completes `other`, as another request would, between what the next write
-    /// to a transaction or a business share read and the write itself.
+    /// to a transaction or a household apportionment read and the write itself.
     pub fn before_next_write(&self, other: impl Future<Output = ()> + Send + 'static) {
         self.state.lock().unwrap().before_next_write = Some(Box::pin(other));
     }
@@ -931,14 +938,13 @@ impl Books for InMemoryBooks {
             .entry(key)
             .or_default()
             .push(write.transaction.current().clone());
-        for apportionment in &write.household_apportionments {
-            if let HouseholdApportionmentEffect::Rebooked(entry) = &apportionment.effect {
-                let next = HouseholdApportionment {
-                    version: apportionment.read.version + 1,
-                    shares: apportionment.read.shares.clone(),
+        for effect in &write.household_apportionment_effects {
+            if let HouseholdApportionmentEffect::Rebooked { read, content } = effect {
+                let next = VersionedHouseholdApportionment {
+                    version: read.version + 1,
+                    household_apportionment: read.household_apportionment.clone(),
                 };
-                let year = apportionment.year;
-                state.rebook_household_share(tenant_id, year, next, entry.as_ref());
+                state.apply_household_apportionment(tenant_id, next, content.as_ref());
             }
         }
         Ok(())
@@ -957,12 +963,15 @@ impl Books for InMemoryBooks {
     async fn household_apportionment(
         &self,
         year: FiscalYearId,
-    ) -> Result<HouseholdApportionment, StorageError> {
+    ) -> Result<VersionedHouseholdApportionment, StorageError> {
         let state = self.state.lock().unwrap();
         Ok(state.household_apportionment(&self.tenant_id, year))
     }
 
-    async fn write_business_shares(&self, write: &BusinessSharesWrite) -> Result<(), WriteError> {
+    async fn write_household_apportionment(
+        &self,
+        write: &HouseholdApportionmentWrite,
+    ) -> Result<(), WriteError> {
         self.interleaved_write().await;
         let mut state = self.state.lock().unwrap();
         let (tenant_id, year) = (&self.tenant_id, write.year.id());
@@ -977,12 +986,12 @@ impl Books for InMemoryBooks {
             return Err(WriteError::Conflict);
         }
         let source = SystemTransactionSource::HouseholdApportionment;
-        state.check_system_transaction(tenant_id, &write.year, &source, write.entry.as_ref())?;
-        let next = HouseholdApportionment {
+        state.check_system_transaction(tenant_id, &write.year, &source, write.content.as_ref())?;
+        let next = VersionedHouseholdApportionment {
             version: version + 1,
-            shares: write.shares.clone(),
+            household_apportionment: write.household_apportionment.clone(),
         };
-        state.rebook_household_share(tenant_id, year, next, write.entry.as_ref());
+        state.apply_household_apportionment(tenant_id, next, write.content.as_ref());
         Ok(())
     }
 

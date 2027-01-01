@@ -56,9 +56,9 @@
 //!    supporting document's item, so it fails the condition too.
 //! 5. `ADD` of the deltas to the summary of each month the write changes.
 //!
-//! A write that touches an expense also acts on the business shares of each
-//! fiscal year it does so in, right after action 2, and may carry the write of
-//! that year's household apportionment ([`crate::household_apportionment`]).
+//! A write that touches an expense also acts on the household apportionment of
+//! each fiscal year it does so in, right after action 2, and may carry the
+//! write of that year's system transaction for it ([`crate::household_apportionment`]).
 //! Their counts and deltas on one item are added up, since one
 //! `TransactWriteItems` takes no two actions on it.
 //!
@@ -388,7 +388,7 @@ impl DynamoDbBooks {
     /// Applies `write` in one `TransactWriteItems`.
     pub(crate) async fn write(&self, write: &TransactionWrite) -> Result<(), WriteError> {
         let rebookings = self
-            .rebookings(&write.household_apportionments)
+            .rebookings(&write.household_apportionment_effects)
             .await
             .map_err(WriteError::Storage)?;
         self.apply(self.actions(write, &rebookings)).await
@@ -518,8 +518,8 @@ impl DynamoDbBooks {
     ) -> Result<Vec<Action>, BuildError> {
         let transaction = &write.transaction;
         let mut actions = self.user_puts(write.based_on, transaction)?;
-        for apportionment in &write.household_apportionments {
-            actions.push(self.apportionment_action(apportionment)?);
+        for effect in &write.household_apportionment_effects {
+            actions.push(self.effect_action(effect)?);
         }
         let mut references = vec![write.references.clone()];
         let mut deltas = vec![write.summary_deltas.clone()];
@@ -1036,7 +1036,7 @@ mod tests {
             summary_deltas: summary_deltas(None, next),
             references: reference_changes(None, next),
             years: vec![year()],
-            household_apportionments: Vec::new(),
+            household_apportionment_effects: Vec::new(),
             based_on: None,
             transaction: recorded.into(),
         }
@@ -1054,7 +1054,7 @@ mod tests {
             summary_deltas: summary_deltas(previous, None),
             references: reference_changes(previous, None),
             years: vec![year()],
-            household_apportionments: Vec::new(),
+            household_apportionment_effects: Vec::new(),
             based_on: Some(RevisionNumber::FIRST),
             transaction: deleted.into(),
         }
@@ -1348,7 +1348,7 @@ mod tests {
             summary_deltas: summary_deltas(None, next),
             references: reference_changes(None, next),
             years: vec![year()],
-            household_apportionments: Vec::new(),
+            household_apportionment_effects: Vec::new(),
             based_on: None,
             transaction: recorded.into(),
         }

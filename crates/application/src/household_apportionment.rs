@@ -2,27 +2,30 @@ use std::collections::BTreeMap;
 
 use domain::account_title::{AccountTitle, Expense};
 use domain::fiscal_year::OpenFiscalYear;
-use domain::household_apportionment::{
-    Apportionment, ApportionmentEntryError, BusinessShares, apportion, apportionment_entry,
-};
+use domain::household_apportionment::HouseholdApportionment;
 use domain::ids::{AccountTitleId, ExpenseAccountTitleId, FiscalYearId};
+use domain::money::MonetaryAmountOutOfRangeError;
 use domain::monthly_summary::{AccountTitleTotals, Month, MonthlySummary, summary_deltas};
 use domain::standard_account_titles::standard_account_titles;
 use domain::transaction::{SystemTransactionSource, TransactionContent};
 
-use crate::ports::{
-    Books, HouseholdApportionmentEffect, HouseholdApportionmentWrite, StorageError,
-};
+use crate::ports::{Books, HouseholdApportionmentEffect, StorageError};
 use crate::record_transaction::WriteTransactionError;
 
+/// The household part of an expense is more yen than a line holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HouseholdShareNotBookableError {
+pub struct HouseholdApportionmentNotBookableError {
     pub year: FiscalYearId,
-    pub error: ApportionmentEntryError,
+    pub error: MonetaryAmountOutOfRangeError,
 }
 
-/// Concurrent writes to apportioned expenses of one fiscal year all race for
-/// its one entry, so several may lose in a row.
+pub(crate) enum BookingError {
+    NotBookable(HouseholdApportionmentNotBookableError),
+    Storage(StorageError),
+}
+
+/// Concurrent writes to the expenses a fiscal year splits all race for its one
+/// system transaction, so several may lose in a row.
 const MAX_ATTEMPTS: usize = 5;
 
 pub(crate) async fn retry_conflicts<T, E, F: Future<Output = Result<T, E>>>(
@@ -38,19 +41,25 @@ pub(crate) async fn retry_conflicts<T, E, F: Future<Output = Result<T, E>>>(
     attempt().await
 }
 
-/// How `year` splits under `shares`, as `summaries` stand once `deltas` are
-/// added. What the year's entry itself takes out of an expense is put back.
-pub(crate) async fn apportioned<B: Books>(
+/// The content the system transaction of `apportionment` gets, as `summaries`
+/// stand once `deltas` are added. What it booked itself is left out.
+pub(crate) async fn transaction_content<B: Books>(
     books: &B,
-    year: FiscalYearId,
-    shares: &BusinessShares,
+    apportionment: &HouseholdApportionment,
     summaries: &[MonthlySummary],
     deltas: &BTreeMap<Month, AccountTitleTotals>,
-) -> Result<Vec<Apportionment>, StorageError> {
+) -> Result<Option<TransactionContent>, BookingError> {
+    let year = apportionment.year();
     let source = SystemTransactionSource::HouseholdApportionment;
-    let booked = books.system_transaction(year, &source).await?;
-    let own = books.account_titles_including_deleted().await?;
-    let titles: Vec<Expense> = standard_account_titles()
+    let booked = books
+        .system_transaction(year, &source)
+        .await
+        .map_err(BookingError::Storage)?;
+    let own = books
+        .account_titles_including_deleted()
+        .await
+        .map_err(BookingError::Storage)?;
+    let expenses: Vec<Expense> = standard_account_titles()
         .into_iter()
         .chain(own.into_iter().map(|own| own.value))
         .filter_map(|title| match title {
@@ -58,67 +67,61 @@ pub(crate) async fn apportioned<B: Books>(
             _ => None,
         })
         .collect();
-    let expenses = shares
-        .iter()
-        .map(|(id, share)| {
-            let expense = titles.iter().find(|title| title.id() == id);
-            let expense = expense.cloned().ok_or_else(|| StorageError {
-                message: format!("a business share names no account title {id}"),
-            })?;
-            Ok((expense, share))
-        })
-        .collect::<Result<Vec<_>, StorageError>>()?;
+    for id in apportionment.business_shares().keys() {
+        if !expenses.iter().any(|expense| expense.id() == id) {
+            let message = format!("the household apportionment names no account title {id}");
+            return Err(BookingError::Storage(StorageError { message }));
+        }
+    }
     let unbooked = summary_deltas(booked.as_ref(), None);
     let totals = summaries
         .iter()
         .map(|summary| (summary.month, &summary.totals))
         .chain(deltas.iter().map(|(month, totals)| (*month, totals)))
         .chain(unbooked.iter().map(|(month, totals)| (*month, totals)));
-    Ok(apportion(year, expenses, totals))
+    apportionment
+        .transaction_content(&expenses, totals)
+        .map_err(|error| {
+            BookingError::NotBookable(HouseholdApportionmentNotBookableError { year, error })
+        })
 }
 
-pub(crate) fn entry(
-    year: FiscalYearId,
-    apportionments: &[Apportionment],
-) -> Result<Option<TransactionContent>, HouseholdShareNotBookableError> {
-    apportionment_entry(year, apportionments)
-        .map_err(|error| HouseholdShareNotBookableError { year, error })
-}
-
-/// What a transaction write that adds `deltas` does to the apportionment of
-/// each of `years`. A year none of whose expenses it touches is absent.
-pub(crate) async fn apportionment_writes<B: Books>(
+/// What a transaction write that adds `deltas` does to the household
+/// apportionment of each of `years`. A year none of whose expenses it touches
+/// is absent.
+pub(crate) async fn effects<B: Books>(
     books: &B,
     years: &[OpenFiscalYear],
     deltas: &BTreeMap<Month, AccountTitleTotals>,
-) -> Result<Vec<HouseholdApportionmentWrite>, WriteTransactionError> {
+) -> Result<Vec<HouseholdApportionmentEffect>, WriteTransactionError> {
     use WriteTransactionError as E;
-    let mut writes = Vec::new();
+    let mut effects = Vec::new();
     for year in years {
-        let year = year.id();
-        let expenses = touched_expenses(year, deltas);
+        let expenses = touched_expenses(year.id(), deltas);
         if expenses.is_empty() {
             continue;
         }
         // The version first: a write landing before the rest is read then
         // makes this one a conflict instead of going unseen.
         let read = books
-            .household_apportionment(year)
+            .household_apportionment(year.id())
             .await
             .map_err(E::Storage)?;
-        let effect = if expenses.iter().any(|id| read.shares.apportions(id)) {
-            let summaries = books.monthly_summaries().await.map_err(E::Storage)?;
-            let apportionments = apportioned(books, year, &read.shares, &summaries, deltas)
-                .await
-                .map_err(E::Storage)?;
-            let entry = entry(year, &apportionments).map_err(E::HouseholdShareNotBookable)?;
-            HouseholdApportionmentEffect::Rebooked(entry)
-        } else {
-            HouseholdApportionmentEffect::Unaffected
-        };
-        writes.push(HouseholdApportionmentWrite { year, read, effect });
+        let apportionment = &read.household_apportionment;
+        if !expenses.iter().any(|id| apportionment.splits(id)) {
+            effects.push(HouseholdApportionmentEffect::Unaffected { read });
+            continue;
+        }
+        let summaries = books.monthly_summaries().await.map_err(E::Storage)?;
+        let content = transaction_content(books, apportionment, &summaries, deltas)
+            .await
+            .map_err(|error| match error {
+                BookingError::NotBookable(error) => E::HouseholdApportionmentNotBookable(error),
+                BookingError::Storage(error) => E::Storage(error),
+            })?;
+        effects.push(HouseholdApportionmentEffect::Rebooked { read, content });
     }
-    Ok(writes)
+    Ok(effects)
 }
 
 /// Moving an amount between months leaves the year's balance as it is, but it

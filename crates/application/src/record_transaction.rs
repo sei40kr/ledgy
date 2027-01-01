@@ -26,7 +26,7 @@ use crate::change_partner::PartnerNotFoundError;
 use crate::change_tag::TagNotFoundError;
 use crate::download_supporting_document::SupportingDocumentNotFoundError;
 use crate::household_apportionment::{
-    HouseholdShareNotBookableError, apportionment_writes, retry_conflicts,
+    HouseholdApportionmentNotBookableError, effects, retry_conflicts,
 };
 use crate::ports::{
     Books, ConflictError, Ledger, OwnItems, StorageError, TransactionWrite, WriteError,
@@ -116,7 +116,7 @@ pub enum WriteTransactionError {
     Invalid(TransactionContentError),
     FiscalYearNotFound(FiscalYearNotFoundError),
     FiscalYearClosed(FiscalYearClosedError),
-    HouseholdShareNotBookable(HouseholdShareNotBookableError),
+    HouseholdApportionmentNotBookable(HouseholdApportionmentNotBookableError),
     TooManyChanges(TooManyChangesError),
     Conflict(ConflictError),
     Storage(StorageError),
@@ -310,7 +310,7 @@ async fn change<B: Books>(
     Ok(TransactionWrite {
         based_on: read.map(|read| read.current.number),
         transaction,
-        household_apportionments: apportionment_writes(books, &years, &summary_deltas).await?,
+        household_apportionment_effects: effects(books, &years, &summary_deltas).await?,
         years,
         summary_deltas,
         references,
