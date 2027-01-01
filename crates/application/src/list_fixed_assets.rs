@@ -18,7 +18,7 @@ pub async fn list_fixed_assets<L: Ledger>(
     use ListFixedAssetsError as E;
     let access = principal.require_member(tenant_id).map_err(E::NotAMember)?;
     let books = ledger.open(&access).await.map_err(E::Storage)?;
-    let mut assets = books.fixed_assets().await.map_err(E::Storage)?.assets;
+    let mut assets = books.fixed_assets().await.map_err(E::Storage)?.value;
     assets.sort_by(register_order);
     Ok(assets)
 }

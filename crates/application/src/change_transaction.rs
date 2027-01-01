@@ -8,11 +8,10 @@ use domain::fiscal_year::OpenFiscalYear;
 use domain::ids::{FiscalYearId, RevisionNumber, TenantId, TransactionId};
 use domain::transaction::UserTransaction;
 
-use crate::household_apportionment::retry_conflicts;
-use crate::ports::{Books, Ledger};
+use crate::ports::{Books, Ledger, Versioned};
 use crate::principal::Principal;
 use crate::record_transaction::{
-    ContentInput, WriteTransactionError, commit, content, current, is_conflict, open, open_year,
+    ContentInput, WriteTransactionError, change, commit, content, current, open, open_year,
 };
 
 /// Replaces the content of transaction `id`, whose current revision must be
@@ -28,18 +27,15 @@ pub async fn update_transaction<L: Ledger>(
     at: DateTime<Utc>,
 ) -> Result<UserTransaction, WriteTransactionError> {
     let books = open(ledger, principal, tenant_id).await?;
-    retry_conflicts(is_conflict, || async {
-        let read = current(&books, &id, base).await?;
-        let own = books
-            .own_items()
-            .await
-            .map_err(WriteTransactionError::Storage)?;
-        let content = content(input.clone(), &own)?;
-        let years = years(&books, [read.current.content.date(), content.date()]).await?;
-        let updated = read.update(content, principal.user_id().clone(), at);
-        commit(&books, Some(&read), updated.into(), years).await
-    })
-    .await
+    let read = current(&books, &id, base).await?;
+    let own = books
+        .own_items()
+        .await
+        .map_err(WriteTransactionError::Storage)?;
+    let content = content(input, &own)?;
+    let years = years(&books, [read.current.content.date(), content.date()]).await?;
+    let updated = read.update(content, principal.user_id().clone(), at);
+    commit(&books, change(Some(&read), updated.into(), years)).await
 }
 
 /// Soft-deletes transaction `id`, whose current revision must be `base` and
@@ -53,20 +49,17 @@ pub async fn delete_transaction<L: Ledger>(
     at: DateTime<Utc>,
 ) -> Result<UserTransaction, WriteTransactionError> {
     let books = open(ledger, principal, tenant_id).await?;
-    retry_conflicts(is_conflict, || async {
-        let read = current(&books, &id, base).await?;
-        let years = years(&books, [read.current.content.date()]).await?;
-        let deleted = read.delete(principal.user_id().clone(), at);
-        commit(&books, Some(&read), deleted.into(), years).await
-    })
-    .await
+    let read = current(&books, &id, base).await?;
+    let years = years(&books, [read.current.content.date()]).await?;
+    let deleted = read.delete(principal.user_id().clone(), at);
+    commit(&books, change(Some(&read), deleted.into(), years)).await
 }
 
 /// The open fiscal years `dates` fall in, each once.
 async fn years<B: Books>(
     books: &B,
     dates: impl IntoIterator<Item = NaiveDate>,
-) -> Result<Vec<OpenFiscalYear>, WriteTransactionError> {
+) -> Result<Vec<Versioned<OpenFiscalYear>>, WriteTransactionError> {
     let ids: BTreeSet<FiscalYearId> = dates.into_iter().map(FiscalYearId::of).collect();
     let mut years = Vec::new();
     for id in ids {

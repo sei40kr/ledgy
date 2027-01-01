@@ -5,7 +5,7 @@ use domain::fixed_asset::{
 use domain::ids::{FiscalYearId, TenantId};
 use domain::transaction::TransactionContent;
 
-use crate::ports::{Books, DepreciationEntry, FixedAssetRegisterWrite, Ledger};
+use crate::ports::{Books, DepreciationEntry, FixedAssetRegisterWrite, Ledger, Versioned};
 use crate::principal::Principal;
 use crate::record_transaction::{WriteTransactionError, open, open_year, shared_refusal};
 
@@ -40,11 +40,11 @@ pub async fn book_depreciation<L: Ledger>(
         .fixed_assets()
         .await
         .map_err(|error| E::Write(WriteTransactionError::Storage(error)))?;
-    let rows = depreciation_rows(&register.assets, year.id());
+    let rows = depreciation_rows(&register.value, year.value.id());
     let entry = entry_for(year, &rows).map_err(E::NotBookable)?;
     let content = entry.content.clone();
     let write = FixedAssetRegisterWrite {
-        based_on_version: register.version,
+        register_version: register.version,
         changed_asset: None,
         depreciation_entries: vec![entry],
     };
@@ -58,26 +58,26 @@ pub async fn book_depreciation<L: Ledger>(
 }
 
 pub(crate) fn entries_for(
-    years: Vec<OpenFiscalYear>,
+    years: Vec<Versioned<OpenFiscalYear>>,
     assets: &[FixedAsset],
 ) -> Result<Vec<DepreciationEntry>, DepreciationNotBookableError> {
     years
         .into_iter()
         .map(|year| {
-            let rows = depreciation_rows(assets, year.id());
+            let rows = depreciation_rows(assets, year.value.id());
             entry_for(year, &rows)
         })
         .collect()
 }
 
 pub(crate) fn entry_for(
-    year: OpenFiscalYear,
+    year: Versioned<OpenFiscalYear>,
     rows: &[Depreciation],
 ) -> Result<DepreciationEntry, DepreciationNotBookableError> {
-    match depreciation_entry(year.id(), rows) {
+    match depreciation_entry(year.value.id(), rows) {
         Ok(content) => Ok(DepreciationEntry { year, content }),
         Err(error) => Err(DepreciationNotBookableError {
-            year: year.id(),
+            year: year.value.id(),
             error,
         }),
     }
@@ -85,9 +85,8 @@ pub(crate) fn entry_for(
 
 #[cfg(test)]
 mod tests {
-    use domain::business_share::BusinessShare;
     use domain::fiscal_year::{ConsumptionTaxMethod, FiscalYearClosedError, OpenFiscalYear};
-    use domain::fixed_asset::FixedAssetContent;
+    use domain::fixed_asset::{BusinessShare, FixedAssetContent};
     use domain::ids::UserId;
     use domain::monthly_summary::{AccountTitleTotals, Month, SideTotals};
 

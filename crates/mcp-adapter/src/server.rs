@@ -2,7 +2,6 @@ mod account_titles;
 mod balances;
 mod fiscal_years;
 mod fixed_assets;
-mod household_apportionment;
 mod partners;
 mod supporting_documents;
 mod tags;
@@ -51,8 +50,7 @@ struct TenantParams {
         + Self::transaction_router()
         + Self::balance_router()
         + Self::supporting_document_router()
-        + Self::fixed_asset_router()
-        + Self::household_apportionment_router())
+        + Self::fixed_asset_router())
 )]
 impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> ServerHandler
     for LedgyServer<L, D>
@@ -218,7 +216,6 @@ mod tests {
                 "delete_tag",
                 "delete_transaction",
                 "get_general_ledger",
-                "get_household_apportionment",
                 "get_supporting_document_download_url",
                 "get_transaction",
                 "get_trial_balance",
@@ -239,7 +236,6 @@ mod tests {
                 "reopen_fiscal_year",
                 "request_supporting_document_upload",
                 "set_consumption_tax_method",
-                "set_household_apportionment",
                 "update_transaction",
             ]
         );

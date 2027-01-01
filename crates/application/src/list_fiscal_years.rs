@@ -23,10 +23,11 @@ pub async fn list_fiscal_years<L: Ledger>(
         .open(&access)
         .await
         .map_err(ListFiscalYearsError::Storage)?;
-    let mut years = books
+    let years = books
         .fiscal_years()
         .await
         .map_err(ListFiscalYearsError::Storage)?;
+    let mut years: Vec<_> = years.into_iter().map(|year| year.value).collect();
     years.sort_by_key(FiscalYear::id);
     Ok(years)
 }

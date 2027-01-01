@@ -2,22 +2,20 @@
 //! They keep every tenant's items apart, as the table's partition key does,
 //! and refuse what the storage adapter's conditions refuse.
 
+use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet};
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 use domain::account_title::AccountTitle;
 use domain::fiscal_year::{FiscalYear, OpenFiscalYear};
 use domain::fixed_asset::FixedAsset;
-use domain::household_apportionment::HouseholdApportionment;
 use domain::ids::{
     AccountTitleId, FiscalYearId, FixedAssetId, PartnerId, SupportingDocumentId, TagId, TenantId,
     TransactionId,
 };
 use domain::monthly_summary::{
-    AccountTitleTotals, Month, MonthlySummary, SideTotals, merged_deltas, summary_deltas,
+    AccountTitleTotals, Month, MonthlySummary, SideTotals, summary_deltas,
 };
 use domain::partner::Partner;
 use domain::supporting_document::{LiveSupportingDocument, SupportingDocument};
@@ -29,11 +27,10 @@ use domain::transaction::{
 };
 
 use crate::ports::{
-    AddError, Books, CreateError, DepreciationEntry, FiscalYearCreation, FixedAssetRegister,
-    FixedAssetRegisterWrite, FixedAssetWrite, HouseholdApportionmentEffect,
-    HouseholdApportionmentWrite, Ledger, OwnItem, OwnItems, Position, RenameError, SignedRequest,
-    StorageError, Stored, StoredFile, TenantDirectory, TransactionPage, TransactionQuery,
-    TransactionWrite, UpdateError, VersionedHouseholdApportionment, WriteError,
+    AddError, Books, ConcurrencyVersion, CreateError, DepreciationEntry, FiscalYearCreation,
+    FixedAssetRegisterWrite, FixedAssetWrite, Ledger, OwnItem, OwnItems, Position, RenameError,
+    SignedRequest, StorageError, Stored, StoredFile, TenantDirectory, TransactionPage,
+    TransactionQuery, TransactionWrite, UpdateError, Versioned, WriteError,
 };
 use crate::principal::TenantAccess;
 
@@ -43,7 +40,7 @@ const MAX_ACTIONS: usize = 100;
 
 #[derive(Default)]
 struct State {
-    fiscal_years: BTreeMap<(TenantId, FiscalYearId), FiscalYear>,
+    fiscal_years: BTreeMap<(TenantId, FiscalYearId), Versioned<FiscalYear>>,
     account_titles: Own<AccountTitleId, AccountTitle>,
     partners: Own<PartnerId, Partner>,
     tags: Own<TagId, Tag>,
@@ -58,9 +55,7 @@ struct State {
     system_transactions: BTreeMap<(TenantId, TransactionId), Option<SystemTransaction>>,
     summaries: BTreeMap<(TenantId, Month), AccountTitleTotals>,
     fixed_assets: BTreeMap<(TenantId, FixedAssetId), StoredFixedAsset>,
-    register_versions: BTreeMap<TenantId, u64>,
-    household_apportionments: BTreeMap<(TenantId, FiscalYearId), VersionedHouseholdApportionment>,
-    before_next_write: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    register_versions: BTreeMap<TenantId, ConcurrencyVersion>,
     uploads: BTreeMap<(TenantId, SupportingDocumentId), LiveSupportingDocument>,
     supporting_documents: Own<SupportingDocumentId, LiveSupportingDocument>,
     /// The files clients uploaded, as the bucket holds them.
@@ -235,23 +230,11 @@ fn count<'a, K: Ord + Clone + 'a, T>(
 /// The actions the storage adapter takes to do what a write does to the rest
 /// of the books.
 fn actions(
-    years: &[OpenFiscalYear],
-    references: &[ReferenceChanges],
+    years: &[Versioned<OpenFiscalYear>],
+    references: &ReferenceChanges,
     summary_deltas: &BTreeMap<Month, AccountTitleTotals>,
 ) -> usize {
-    fn distinct<'a, T: Ord + 'a>(
-        references: &'a [ReferenceChanges],
-        ids: fn(&OwnReferences) -> &BTreeSet<T>,
-    ) -> usize {
-        let changes = references.iter().flat_map(|r| [&r.added, &r.removed]);
-        changes.flat_map(ids).collect::<BTreeSet<_>>().len()
-    }
-    years.len()
-        + distinct(references, |r| &r.account_titles)
-        + distinct(references, |r| &r.partners)
-        + distinct(references, |r| &r.tags)
-        + distinct(references, |r| &r.supporting_documents)
-        + summary_deltas.len()
+    years.len() + references.added.len() + references.removed.len() + summary_deltas.len()
 }
 
 impl State {
@@ -341,76 +324,16 @@ impl State {
             }
             (Some(_), _) => Some(WriteError::Stale),
         };
-        let mut puts = 2 + write.household_apportionment_effects.len();
-        let mut references = vec![write.references.clone()];
-        let mut deltas = vec![write.summary_deltas.clone()];
-        for effect in &write.household_apportionment_effects {
-            if let HouseholdApportionmentEffect::Rebooked { read, content } = effect {
-                let year = read.household_apportionment.year();
-                let source = SystemTransactionSource::HouseholdApportionment;
-                let read = self.system_transaction(tenant_id, year, &source);
-                let previous = read.as_ref().map(|read| &read.content);
-                if previous != content.as_ref() {
-                    puts += 1;
-                    references.push(reference_changes(previous, content.as_ref()));
-                    deltas.push(summary_deltas(previous, content.as_ref()));
-                }
-            }
-        }
-        if puts + actions(&write.years, &references, &merged_deltas(deltas)) > MAX_ACTIONS {
+        let actions = 2 + actions(&write.years, &write.references, &write.summary_deltas);
+        if actions > MAX_ACTIONS {
             return Some(WriteError::TooLarge);
         }
-        let apportionment_changed = write.household_apportionment_effects.iter().any(|effect| {
-            let stored = |read: &VersionedHouseholdApportionment| {
-                self.household_apportionment(tenant_id, read.household_apportionment.year())
-            };
-            match effect {
-                HouseholdApportionmentEffect::Unaffected { read } => {
-                    stored(read).household_apportionment != read.household_apportionment
-                }
-                HouseholdApportionmentEffect::Rebooked { read, .. } => {
-                    stored(read).version != read.version
-                }
-            }
-        });
-        id_refusal
-            .or(apportionment_changed.then_some(WriteError::Conflict))
-            .or_else(|| {
-                references.iter().find_map(|references| {
-                    self.effects_refusal(tenant_id, &write.years, references)
-                })
-            })
+        id_refusal.or_else(|| self.effects_refusal(tenant_id, &write.years, &write.references))
     }
 
-    fn household_apportionment(
-        &self,
-        tenant_id: &TenantId,
-        year: FiscalYearId,
-    ) -> VersionedHouseholdApportionment {
-        let key = (tenant_id.clone(), year);
-        let stored = self.household_apportionments.get(&key).cloned();
-        stored.unwrap_or_else(|| VersionedHouseholdApportionment {
-            version: 0,
-            household_apportionment: HouseholdApportionment::empty(year),
-        })
-    }
-
-    fn apply_household_apportionment(
-        &mut self,
-        tenant_id: &TenantId,
-        next: VersionedHouseholdApportionment,
-        content: Option<&TransactionContent>,
-    ) {
-        let year = next.household_apportionment.year();
-        let source = SystemTransactionSource::HouseholdApportionment;
-        self.apply_system_transaction(tenant_id, year, &source, content);
-        self.household_apportionments
-            .insert((tenant_id.clone(), year), next);
-    }
-
-    fn register_version(&self, tenant_id: &TenantId) -> u64 {
+    fn register_version(&self, tenant_id: &TenantId) -> ConcurrencyVersion {
         let version = self.register_versions.get(tenant_id).copied();
-        version.unwrap_or_default()
+        version.unwrap_or(ConcurrencyVersion::UNVERSIONED)
     }
 
     /// The actions the storage adapter takes to make `content` that of the
@@ -418,20 +341,17 @@ impl State {
     fn check_system_transaction(
         &self,
         tenant_id: &TenantId,
-        year: &OpenFiscalYear,
+        year: &Versioned<OpenFiscalYear>,
         source: &SystemTransactionSource,
         content: Option<&TransactionContent>,
     ) -> Result<usize, WriteError> {
-        let read = self.system_transaction(tenant_id, year.id(), source);
+        let read = self.system_transaction(tenant_id, year.value.id(), source);
         let previous = read.as_ref().map(|read| &read.content);
         let years = std::slice::from_ref(year);
         let references = reference_changes(previous, content);
         match self.effects_refusal(tenant_id, years, &references) {
             Some(refusal) => Err(refusal),
-            None => {
-                let deltas = summary_deltas(previous, content);
-                Ok(1 + actions(years, &[references], &deltas))
-            }
+            None => Ok(1 + actions(years, &references, &summary_deltas(previous, content))),
         }
     }
 
@@ -468,7 +388,7 @@ impl State {
     fn effects_refusal(
         &self,
         tenant_id: &TenantId,
-        years: &[OpenFiscalYear],
+        years: &[Versioned<OpenFiscalYear>],
         references: &ReferenceChanges,
     ) -> Option<WriteError> {
         let OwnReferences {
@@ -478,9 +398,10 @@ impl State {
             supporting_documents,
         } = &references.added;
         for year in years {
-            let stored = self.fiscal_years.get(&(tenant_id.clone(), year.id()));
-            if stored != Some(&year.clone().into()) {
-                return Some(WriteError::FiscalYearChanged(year.id()));
+            let id = year.value.id();
+            let stored = &self.fiscal_years[&(tenant_id.clone(), id)];
+            if stored.version != year.version {
+                return Some(WriteError::FiscalYearChanged(id));
             }
         }
         first_deleted(&self.account_titles, tenant_id, account_titles)
@@ -552,7 +473,8 @@ impl InMemoryLedger {
 
     pub fn fiscal_year(&self, tenant_id: &TenantId, id: FiscalYearId) -> Option<FiscalYear> {
         let state = self.state.lock().unwrap();
-        state.fiscal_years.get(&(tenant_id.clone(), id)).cloned()
+        let stored = state.fiscal_years.get(&(tenant_id.clone(), id))?;
+        Some(stored.value.clone())
     }
 
     /// Counts one more live transaction referencing the tenant's own account
@@ -590,12 +512,6 @@ impl InMemoryLedger {
         totals
     }
 
-    /// Completes `other`, as another request would, between what the next write
-    /// to a transaction or a household apportionment read and the write itself.
-    pub fn before_next_write(&self, other: impl Future<Output = ()> + Send + 'static) {
-        self.state.lock().unwrap().before_next_write = Some(Box::pin(other));
-    }
-
     /// Stores `file` for supporting document `id`, as a client's upload
     /// would.
     pub fn store_file(&self, tenant_id: &TenantId, id: &SupportingDocumentId, file: StoredFile) {
@@ -606,9 +522,16 @@ impl InMemoryLedger {
     /// Stores `year` as another request would, replacing any stored one.
     pub fn put_fiscal_year(&self, tenant_id: &TenantId, year: FiscalYear) {
         let mut state = self.state.lock().unwrap();
-        state
-            .fiscal_years
-            .insert((tenant_id.clone(), year.id()), year);
+        let key = (tenant_id.clone(), year.id());
+        let version = match state.fiscal_years.get(&key) {
+            Some(stored) => stored.version.next(),
+            None => ConcurrencyVersion::UNVERSIONED,
+        };
+        let year = Versioned {
+            value: year,
+            version,
+        };
+        state.fiscal_years.insert(key, year);
     }
 
     /// Stores `transaction` alone: it counts toward no summary and references
@@ -645,11 +568,11 @@ impl Books for InMemoryBooks {
     async fn create_fiscal_year(&self, creation: &FiscalYearCreation) -> Result<(), WriteError> {
         let mut state = self.state.lock().unwrap();
         let DepreciationEntry { year, content } = &creation.depreciation_entry;
-        let key = (self.tenant_id.clone(), year.id());
+        let key = (self.tenant_id.clone(), year.value.id());
         if state.fiscal_years.contains_key(&key) {
             return Err(WriteError::Exists);
         }
-        let version = creation.based_on_register_version;
+        let version = creation.register_version;
         if state.register_version(&self.tenant_id) != version {
             return Err(WriteError::Conflict);
         }
@@ -657,16 +580,20 @@ impl Books for InMemoryBooks {
         if let Some(refusal) = state.effects_refusal(&self.tenant_id, &[], &references) {
             return Err(refusal);
         }
-        state.fiscal_years.insert(key, year.clone().into());
+        let created = Versioned {
+            value: year.value.clone().into(),
+            version: year.version.next(),
+        };
+        state.fiscal_years.insert(key, created);
         state
             .register_versions
-            .insert(self.tenant_id.clone(), version + 1);
+            .insert(self.tenant_id.clone(), version.next());
         let source = SystemTransactionSource::Depreciation;
-        state.apply_system_transaction(&self.tenant_id, year.id(), &source, content.as_ref());
+        state.apply_system_transaction(&self.tenant_id, year.value.id(), &source, content.as_ref());
         Ok(())
     }
 
-    async fn fiscal_years(&self) -> Result<Vec<FiscalYear>, StorageError> {
+    async fn fiscal_years(&self) -> Result<Vec<Versioned<FiscalYear>>, StorageError> {
         let state = self.state.lock().unwrap();
         Ok(state
             .fiscal_years
@@ -676,7 +603,10 @@ impl Books for InMemoryBooks {
             .collect())
     }
 
-    async fn fiscal_year(&self, id: FiscalYearId) -> Result<Option<FiscalYear>, StorageError> {
+    async fn fiscal_year(
+        &self,
+        id: FiscalYearId,
+    ) -> Result<Option<Versioned<FiscalYear>>, StorageError> {
         let state = self.state.lock().unwrap();
         Ok(state
             .fiscal_years
@@ -686,16 +616,19 @@ impl Books for InMemoryBooks {
 
     async fn update_fiscal_year(
         &self,
-        read: &FiscalYear,
+        read: &Versioned<FiscalYear>,
         updated: &FiscalYear,
     ) -> Result<(), UpdateError> {
         let mut state = self.state.lock().unwrap();
         match state
             .fiscal_years
-            .get_mut(&(self.tenant_id.clone(), read.id()))
+            .get_mut(&(self.tenant_id.clone(), read.value.id()))
         {
-            Some(stored) if stored == read => {
-                *stored = updated.clone();
+            Some(stored) if stored.version == read.version => {
+                *stored = Versioned {
+                    value: updated.clone(),
+                    version: read.version.next(),
+                };
                 Ok(())
             }
             _ => Err(UpdateError::Conflict),
@@ -923,7 +856,6 @@ impl Books for InMemoryBooks {
     }
 
     async fn write_transaction(&self, write: &TransactionWrite) -> Result<(), WriteError> {
-        self.interleaved_write().await;
         let mut state = self.state.lock().unwrap();
         let tenant_id = &self.tenant_id;
         if let Some(refusal) = state.refusal(tenant_id, write) {
@@ -938,66 +870,12 @@ impl Books for InMemoryBooks {
             .entry(key)
             .or_default()
             .push(write.transaction.current().clone());
-        for effect in &write.household_apportionment_effects {
-            if let HouseholdApportionmentEffect::Rebooked { read, content } = effect {
-                let next = VersionedHouseholdApportionment {
-                    version: read.version + 1,
-                    household_apportionment: read.household_apportionment.clone(),
-                };
-                state.apply_household_apportionment(tenant_id, next, content.as_ref());
-            }
-        }
-        Ok(())
-    }
-
-    async fn system_transaction(
-        &self,
-        year: FiscalYearId,
-        source: &SystemTransactionSource,
-    ) -> Result<Option<TransactionContent>, StorageError> {
-        let state = self.state.lock().unwrap();
-        let stored = state.system_transaction(&self.tenant_id, year, source);
-        Ok(stored.map(|system| system.content))
-    }
-
-    async fn household_apportionment(
-        &self,
-        year: FiscalYearId,
-    ) -> Result<VersionedHouseholdApportionment, StorageError> {
-        let state = self.state.lock().unwrap();
-        Ok(state.household_apportionment(&self.tenant_id, year))
-    }
-
-    async fn write_household_apportionment(
-        &self,
-        write: &HouseholdApportionmentWrite,
-    ) -> Result<(), WriteError> {
-        self.interleaved_write().await;
-        let mut state = self.state.lock().unwrap();
-        let (tenant_id, year) = (&self.tenant_id, write.year.id());
-        let expense = &write.expense_totals;
-        let totals_changed = expense.totals.iter().any(|(month, read)| {
-            let stored = state.summaries.get(&(tenant_id.clone(), *month));
-            let stored = stored.and_then(|totals| totals.get(&expense.account_title_id));
-            stored.copied().unwrap_or_default() != *read
-        });
-        let version = state.household_apportionment(tenant_id, year).version;
-        if version != write.based_on_version || totals_changed {
-            return Err(WriteError::Conflict);
-        }
-        let source = SystemTransactionSource::HouseholdApportionment;
-        state.check_system_transaction(tenant_id, &write.year, &source, write.content.as_ref())?;
-        let next = VersionedHouseholdApportionment {
-            version: version + 1,
-            household_apportionment: write.household_apportionment.clone(),
-        };
-        state.apply_household_apportionment(tenant_id, next, write.content.as_ref());
         Ok(())
     }
 
     async fn set_system_transaction(
         &self,
-        year: &OpenFiscalYear,
+        year: &Versioned<OpenFiscalYear>,
         source: &SystemTransactionSource,
         content: Option<&TransactionContent>,
     ) -> Result<(), WriteError> {
@@ -1006,22 +884,21 @@ impl Books for InMemoryBooks {
         if actions > MAX_ACTIONS {
             return Err(WriteError::TooLarge);
         }
-        state.apply_system_transaction(&self.tenant_id, year.id(), source, content);
+        state.apply_system_transaction(&self.tenant_id, year.value.id(), source, content);
         Ok(())
     }
 
-    async fn fixed_assets(&self) -> Result<FixedAssetRegister, StorageError> {
+    async fn fixed_assets(&self) -> Result<Versioned<Vec<FixedAsset>>, StorageError> {
         let state = self.state.lock().unwrap();
-        let version = state.register_versions.get(&self.tenant_id).copied();
         let assets = state
             .fixed_assets
             .iter()
             .filter(|((tenant_id, _), stored)| *tenant_id == self.tenant_id && !stored.deleted)
             .map(|(_, stored)| stored.asset.clone())
             .collect();
-        Ok(FixedAssetRegister {
-            version: version.unwrap_or_default(),
-            assets,
+        Ok(Versioned {
+            value: assets,
+            version: state.register_version(&self.tenant_id),
         })
     }
 
@@ -1030,7 +907,7 @@ impl Books for InMemoryBooks {
         write: &FixedAssetRegisterWrite,
     ) -> Result<(), WriteError> {
         let mut state = self.state.lock().unwrap();
-        if state.register_version(&self.tenant_id) != write.based_on_version {
+        if state.register_version(&self.tenant_id) != write.register_version {
             return Err(WriteError::Conflict);
         }
         let source = SystemTransactionSource::Depreciation;
@@ -1045,11 +922,12 @@ impl Books for InMemoryBooks {
         }
         for entry in &write.depreciation_entries {
             let content = entry.content.as_ref();
-            state.apply_system_transaction(&self.tenant_id, entry.year.id(), &source, content);
+            let year = entry.year.value.id();
+            state.apply_system_transaction(&self.tenant_id, year, &source, content);
         }
         state
             .register_versions
-            .insert(self.tenant_id.clone(), write.based_on_version + 1);
+            .insert(self.tenant_id.clone(), write.register_version.next());
         if let Some(FixedAssetWrite { asset, deleted }) = &write.changed_asset {
             let key = (self.tenant_id.clone(), asset.id().clone());
             let stored = StoredFixedAsset {
@@ -1167,13 +1045,6 @@ impl Books for InMemoryBooks {
 }
 
 impl InMemoryBooks {
-    async fn interleaved_write(&self) {
-        let other = self.state.lock().unwrap().before_next_write.take();
-        if let Some(other) = other {
-            other.await;
-        }
-    }
-
     fn key(&self, id: &SupportingDocumentId) -> (TenantId, SupportingDocumentId) {
         (self.tenant_id.clone(), id.clone())
     }

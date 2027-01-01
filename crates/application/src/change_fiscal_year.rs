@@ -96,7 +96,7 @@ async fn change<L: Ledger, E>(
         .ok_or(ChangeFiscalYearError::NotFound(FiscalYearNotFoundError {
             id,
         }))?;
-    let updated = change(read.clone(), &access).map_err(ChangeFiscalYearError::Refused)?;
+    let updated = change(read.value.clone(), &access).map_err(ChangeFiscalYearError::Refused)?;
     books
         .update_fiscal_year(&read, &updated)
         .await

@@ -4,7 +4,9 @@ use domain::ids::{FiscalYearId, TenantId};
 
 use crate::book_depreciation::{DepreciationNotBookableError, entry_for};
 use crate::change_account_title::AccountTitleNotFoundError;
-use crate::ports::{Books, ConflictError, FiscalYearCreation, Ledger, StorageError, WriteError};
+use crate::ports::{
+    Books, ConflictError, FiscalYearCreation, Ledger, StorageError, Versioned, WriteError,
+};
 use crate::principal::{NotAMemberError, Principal};
 
 /// The tenant already has a fiscal year with this ID, and the two would cover
@@ -48,10 +50,10 @@ pub async fn create_fiscal_year<L: Ledger>(
         .fixed_assets()
         .await
         .map_err(CreateFiscalYearError::Storage)?;
-    let rows = depreciation_rows(&register.assets, year);
+    let rows = depreciation_rows(&register.value, year);
     let creation = FiscalYearCreation {
-        based_on_register_version: register.version,
-        depreciation_entry: entry_for(fiscal_year.clone(), &rows)
+        register_version: register.version,
+        depreciation_entry: entry_for(Versioned::unversioned(fiscal_year.clone()), &rows)
             .map_err(CreateFiscalYearError::DepreciationNotBookable)?,
     };
     match books.create_fiscal_year(&creation).await {
@@ -299,7 +301,7 @@ mod tests {
 
         let refused = books
             .write_fixed_asset_register(&FixedAssetRegisterWrite {
-                based_on_version: read.version,
+                register_version: read.version,
                 changed_asset: None,
                 depreciation_entries: Vec::new(),
             })

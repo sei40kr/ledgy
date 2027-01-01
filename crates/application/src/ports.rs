@@ -5,12 +5,11 @@ use chrono::{DateTime, NaiveDate, Utc};
 use domain::account_title::AccountTitle;
 use domain::fiscal_year::{FiscalYear, OpenFiscalYear};
 use domain::fixed_asset::FixedAsset;
-use domain::household_apportionment::HouseholdApportionment;
 use domain::ids::{
     AccountTitleId, FiscalYearId, PartnerId, RevisionNumber, SupportingDocumentId, TagId, TenantId,
     TransactionId,
 };
-use domain::monthly_summary::{AccountTitleTotals, Month, MonthlySummary, SideTotals};
+use domain::monthly_summary::{AccountTitleTotals, Month, MonthlySummary};
 use domain::partner::Partner;
 use domain::supporting_document::{LiveSupportingDocument, SupportingDocument};
 use domain::tag::Tag;
@@ -47,28 +46,29 @@ pub trait TenantDirectory: Sync {
 /// One tenant's books.
 pub trait Books: Send + Sync {
     /// Writes the year with its depreciation entry, or nothing. Refused as
-    /// [`WriteError::Exists`] if the tenant has a fiscal year with its ID, and
-    /// as [`WriteError::Conflict`] unless the register is still at the version
-    /// the creation is based on. The register moves to the next version, so a
-    /// register write that did not see the year is refused.
+    /// [`WriteError::Exists`] if the tenant has a fiscal year with its ID. The
+    /// register moves to the next version, so a register write that did not see
+    /// the year is refused.
     fn create_fiscal_year(
         &self,
         creation: &FiscalYearCreation,
     ) -> impl Future<Output = Result<(), WriteError>> + Send;
 
     /// Every fiscal year of the tenant, in no particular order.
-    fn fiscal_years(&self) -> impl Future<Output = Result<Vec<FiscalYear>, StorageError>> + Send;
+    fn fiscal_years(
+        &self,
+    ) -> impl Future<Output = Result<Vec<Versioned<FiscalYear>>, StorageError>> + Send;
 
     fn fiscal_year(
         &self,
         id: FiscalYearId,
-    ) -> impl Future<Output = Result<Option<FiscalYear>, StorageError>> + Send;
+    ) -> impl Future<Output = Result<Option<Versioned<FiscalYear>>, StorageError>> + Send;
 
     /// Replaces the stored year `read` with `updated`, the same year after one
-    /// change, only if no other write changed it since it was read.
+    /// change.
     fn update_fiscal_year(
         &self,
-        read: &FiscalYear,
+        read: &Versioned<FiscalYear>,
         updated: &FiscalYear,
     ) -> impl Future<Output = Result<(), UpdateError>> + Send;
 
@@ -206,9 +206,7 @@ pub trait Books: Send + Sync {
         &self,
     ) -> impl Future<Output = Result<Vec<MonthlySummary>, StorageError>> + Send;
 
-    /// Applies `write` all at once, or nothing of it. Refused as
-    /// [`WriteError::Conflict`] if a household apportionment changed
-    /// since it was read in a way that matters to its effect.
+    /// Applies `write` all at once, or nothing of it.
     fn write_transaction(
         &self,
         write: &TransactionWrite,
@@ -217,43 +215,21 @@ pub trait Books: Send + Sync {
     /// Makes `content`, dated in `year`, the content of the system transaction
     /// made from `source` in `year`, or leaves the source without one when
     /// `content` is `None`, whatever is stored before. The monthly summaries
-    /// and the references follow. Refused if `year`, as read open, changed
-    /// since.
+    /// and the references follow.
     fn set_system_transaction(
         &self,
-        year: &OpenFiscalYear,
+        year: &Versioned<OpenFiscalYear>,
         source: &SystemTransactionSource,
         content: Option<&TransactionContent>,
     ) -> impl Future<Output = Result<(), WriteError>> + Send;
 
-    /// The content of the system transaction made from `source` in `year`.
-    fn system_transaction(
+    /// The tenant's fixed assets that are not deleted, in no particular order.
+    fn fixed_assets(
         &self,
-        year: FiscalYearId,
-        source: &SystemTransactionSource,
-    ) -> impl Future<Output = Result<Option<TransactionContent>, StorageError>> + Send;
+    ) -> impl Future<Output = Result<Versioned<Vec<FixedAsset>>, StorageError>> + Send;
 
-    fn household_apportionment(
-        &self,
-        year: FiscalYearId,
-    ) -> impl Future<Output = Result<VersionedHouseholdApportionment, StorageError>> + Send;
-
-    /// Applies `write` all at once, or nothing of it. Refused as
-    /// [`WriteError::Conflict`] unless the apportionment is still at the version
-    /// the write is based on and the expense's totals are those it read. The
-    /// apportionment moves to the next version.
-    fn write_household_apportionment(
-        &self,
-        write: &HouseholdApportionmentWrite,
-    ) -> impl Future<Output = Result<(), WriteError>> + Send;
-
-    fn fixed_assets(&self)
-    -> impl Future<Output = Result<FixedAssetRegister, StorageError>> + Send;
-
-    /// Applies `write` all at once, or nothing of it, only if the register is
-    /// still at the version it is based on and each of its fiscal years is
-    /// unchanged since it was read open. The register moves to the next
-    /// version even when no asset changes. The entries replace whatever is
+    /// Applies `write` all at once, or nothing of it. The register moves to the
+    /// next version even when no asset changes. The entries replace whatever is
     /// booked before, and the monthly summaries and the references follow.
     fn write_fixed_asset_register(
         &self,
@@ -323,16 +299,57 @@ pub trait Books: Send + Sync {
     ) -> impl Future<Output = Result<SignedRequest, StorageError>> + Send;
 }
 
-/// The tenant's fixed assets that are not deleted, in no particular order.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct FixedAssetRegister {
-    pub version: u64,
-    pub assets: Vec<FixedAsset>,
+/// Every write moves what it writes on to the next version, and is refused
+/// unless what it is based on is still at the version read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConcurrencyVersion(u64);
+
+impl ConcurrencyVersion {
+    /// Of what is not stored, or was stored before versions were.
+    pub const UNVERSIONED: Self = Self(0);
+
+    pub fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    pub fn get(self) -> u64 {
+        self.0
+    }
+
+    pub fn next(self) -> Self {
+        Self(
+            self.0
+                .checked_add(1)
+                .expect("nothing is ever written 2^64 times"),
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Versioned<T> {
+    pub value: T,
+    pub version: ConcurrencyVersion,
+}
+
+impl<T> Versioned<T> {
+    pub fn unversioned(value: T) -> Self {
+        Self {
+            value,
+            version: ConcurrencyVersion::UNVERSIONED,
+        }
+    }
+
+    pub fn try_map<U, E>(self, convert: impl FnOnce(T) -> Result<U, E>) -> Result<Versioned<U>, E> {
+        Ok(Versioned {
+            value: convert(self.value)?,
+            version: self.version,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FixedAssetRegisterWrite {
-    pub based_on_version: u64,
+    pub register_version: ConcurrencyVersion,
     pub changed_asset: Option<FixedAssetWrite>,
     pub depreciation_entries: Vec<DepreciationEntry>,
 }
@@ -345,58 +362,14 @@ pub struct FixedAssetWrite {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DepreciationEntry {
-    pub year: OpenFiscalYear,
+    pub year: Versioned<OpenFiscalYear>,
     pub content: Option<TransactionContent>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FiscalYearCreation {
-    pub based_on_register_version: u64,
+    pub register_version: ConcurrencyVersion,
     pub depreciation_entry: DepreciationEntry,
-}
-
-/// The version moves on with every write that changes the apportionment or the
-/// totals of an expense it splits.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VersionedHouseholdApportionment {
-    pub version: u64,
-    pub household_apportionment: HouseholdApportionment,
-}
-
-/// What a transaction write that touches an expense does to the system
-/// transaction of its fiscal year's household apportionment.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HouseholdApportionmentEffect {
-    /// Nothing, as none of the expenses is split. Holds while the apportionment
-    /// is the one read, whatever the version.
-    Unaffected {
-        read: VersionedHouseholdApportionment,
-    },
-    /// The system transaction gets `content`. Holds while the version is the
-    /// one read, and moves it on.
-    Rebooked {
-        read: VersionedHouseholdApportionment,
-        content: Option<TransactionContent>,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HouseholdApportionmentWrite {
-    pub year: OpenFiscalYear,
-    pub based_on_version: u64,
-    pub household_apportionment: HouseholdApportionment,
-    /// The totals of the expense whose business share changes. Until now a
-    /// transaction could change them without moving the version on.
-    pub expense_totals: MonthlyTotalsRead,
-    /// The content the system transaction gets.
-    pub content: Option<TransactionContent>,
-}
-
-/// An account title's totals in each month of a fiscal year, zeros included.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MonthlyTotalsRead {
-    pub account_title_id: AccountTitleId,
-    pub totals: BTreeMap<Month, SideTotals>,
 }
 
 /// An HTTP request signed for the client to send as is.
@@ -488,11 +461,10 @@ pub struct TransactionWrite {
     /// The transaction after the write, its new revision current.
     pub transaction: UserTransaction,
     /// The fiscal years the transaction's dates fall in before and after the
-    /// write, each as read open. The write is refused if any changed since.
-    pub years: Vec<OpenFiscalYear>,
+    /// write.
+    pub years: Vec<Versioned<OpenFiscalYear>>,
     pub summary_deltas: BTreeMap<Month, AccountTitleTotals>,
     pub references: ReferenceChanges,
-    pub household_apportionment_effects: Vec<HouseholdApportionmentEffect>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

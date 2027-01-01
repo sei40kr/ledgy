@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use domain::account_title::{AccountTitle, PurchaseTaxCategory, SalesTaxCategory, TaxCategory};
-use domain::fiscal_year::{FiscalYearClosedError, OpenFiscalYear};
+use domain::fiscal_year::{FiscalYear, FiscalYearClosedError, OpenFiscalYear};
 use domain::ids::{
     AccountTitleId, FiscalYearId, PartnerId, RevisionNumber, SupportingDocumentId, TagId, TenantId,
     TransactionId,
@@ -25,11 +25,8 @@ use crate::change_fiscal_year::FiscalYearNotFoundError;
 use crate::change_partner::PartnerNotFoundError;
 use crate::change_tag::TagNotFoundError;
 use crate::download_supporting_document::SupportingDocumentNotFoundError;
-use crate::household_apportionment::{
-    HouseholdApportionmentNotBookableError, effects, retry_conflicts,
-};
 use crate::ports::{
-    Books, ConflictError, Ledger, OwnItems, StorageError, TransactionWrite, WriteError,
+    Books, ConflictError, Ledger, OwnItems, StorageError, TransactionWrite, Versioned, WriteError,
 };
 use crate::principal::{NotAMemberError, Principal};
 
@@ -116,7 +113,6 @@ pub enum WriteTransactionError {
     Invalid(TransactionContentError),
     FiscalYearNotFound(FiscalYearNotFoundError),
     FiscalYearClosed(FiscalYearClosedError),
-    HouseholdApportionmentNotBookable(HouseholdApportionmentNotBookableError),
     TooManyChanges(TooManyChangesError),
     Conflict(ConflictError),
     Storage(StorageError),
@@ -136,23 +132,15 @@ pub async fn record_transaction<L: Ledger>(
     at: DateTime<Utc>,
 ) -> Result<UserTransaction, WriteTransactionError> {
     let books = open(ledger, principal, tenant_id).await?;
-    retry_conflicts(is_conflict, || async {
-        let own = books.own_items().await.map_err(E::Storage)?;
-        let content = content(input.clone(), &own)?;
-        let year = open_year(&books, FiscalYearId::of(content.date())).await?;
-        let by = principal.user_id().clone();
-        let recorded: UserTransaction =
-            LiveUserTransaction::create(id.clone(), content, by, at).into();
-        match commit(&books, None, recorded.clone(), vec![year]).await {
-            Err(E::IdTaken(_)) => retried(&books, &recorded).await,
-            result => result,
-        }
-    })
-    .await
-}
-
-pub(crate) fn is_conflict(error: &E) -> bool {
-    matches!(error, E::Conflict(_))
+    let own = books.own_items().await.map_err(E::Storage)?;
+    let content = content(input, &own)?;
+    let year = open_year(&books, FiscalYearId::of(content.date())).await?;
+    let recorded: UserTransaction =
+        LiveUserTransaction::create(id, content, principal.user_id().clone(), at).into();
+    match commit(&books, change(None, recorded.clone(), vec![year])).await {
+        Err(E::IdTaken(_)) => retried(&books, &recorded).await,
+        result => result,
+    }
 }
 
 /// The stored transaction `recorded` retries: one whose first revision has
@@ -255,13 +243,16 @@ pub(crate) fn content(input: ContentInput, own: &OwnItems) -> Result<Transaction
 }
 
 /// Fiscal year `id`, if the tenant has it and it is open.
-pub(crate) async fn open_year<B: Books>(books: &B, id: FiscalYearId) -> Result<OpenFiscalYear, E> {
+pub(crate) async fn open_year<B: Books>(
+    books: &B,
+    id: FiscalYearId,
+) -> Result<Versioned<OpenFiscalYear>, E> {
     books
         .fiscal_year(id)
         .await
         .map_err(E::Storage)?
         .ok_or(E::FiscalYearNotFound(FiscalYearNotFoundError { id }))?
-        .into_open()
+        .try_map(FiscalYear::into_open)
         .map_err(E::FiscalYearClosed)
 }
 
@@ -294,12 +285,11 @@ pub(crate) async fn current<B: Books>(
 /// The write that makes `transaction` current over `read`, the transaction as
 /// read before (`None` when `transaction` is new), in the fiscal years
 /// `years` of its dates before and after.
-async fn change<B: Books>(
-    books: &B,
+pub(crate) fn change(
     read: Option<&LiveUserTransaction>,
     transaction: UserTransaction,
-    years: Vec<OpenFiscalYear>,
-) -> Result<TransactionWrite, E> {
+    years: Vec<Versioned<OpenFiscalYear>>,
+) -> TransactionWrite {
     let previous = read.map(|read| &read.current.content);
     let next = match &transaction {
         UserTransaction::Live(live) => Some(&live.current.content),
@@ -307,25 +297,20 @@ async fn change<B: Books>(
     };
     let summary_deltas = summary_deltas(previous, next);
     let references = reference_changes(previous, next);
-    Ok(TransactionWrite {
+    TransactionWrite {
         based_on: read.map(|read| read.current.number),
         transaction,
-        household_apportionment_effects: effects(books, &years, &summary_deltas).await?,
         years,
         summary_deltas,
         references,
-    })
+    }
 }
 
-/// Makes `transaction` current over `read`, as [`change`] describes, and
-/// returns it.
+/// Applies `write`, returning its transaction.
 pub(crate) async fn commit<B: Books>(
     books: &B,
-    read: Option<&LiveUserTransaction>,
-    transaction: UserTransaction,
-    years: Vec<OpenFiscalYear>,
+    write: TransactionWrite,
 ) -> Result<UserTransaction, E> {
-    let write = change(books, read, transaction, years).await?;
     match books.write_transaction(&write).await {
         Ok(()) => Ok(write.transaction),
         Err(error) => Err(refusal(books, &write, error).await),
@@ -1029,7 +1014,7 @@ pub(crate) mod tests {
     async fn refuses_a_write_that_changes_more_references_than_the_storage_holds() {
         let ledger = ledger();
         let mut tags = BTreeSet::new();
-        for n in 0..96 {
+        for n in 0..97 {
             tags.insert(add_tag(&ledger, &format!("g-{n:02}")).await);
         }
         let named = |tags: BTreeSet<TagId>| ContentInput {
@@ -1056,10 +1041,7 @@ pub(crate) mod tests {
         };
         let year =
             OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt).unwrap();
-        let access = alice().require_member(&tenant(TENANT_A)).unwrap();
-        let books = ledger.open(&access).await.unwrap();
         let write = change(
-            &books,
             Some(&read),
             read.update(
                 read.current.content.clone(),
@@ -1067,10 +1049,10 @@ pub(crate) mod tests {
                 at(2),
             )
             .into(),
-            vec![year],
-        )
-        .await
-        .unwrap();
+            vec![Versioned::unversioned(year)],
+        );
+        let access = alice().require_member(&tenant(TENANT_A)).unwrap();
+        let books = ledger.open(&access).await.unwrap();
 
         let unmoved = refusal(&books, &write, WriteError::Stale).await;
         books.write_transaction(&write).await.unwrap();
@@ -1095,15 +1077,12 @@ pub(crate) mod tests {
         let open =
             OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt).unwrap();
         let write = change(
-            &books,
             None,
             record(&ledger, supplies(day(2026, 1, 15), 1))
                 .await
                 .unwrap(),
-            vec![open.clone()],
-        )
-        .await
-        .unwrap();
+            vec![Versioned::unversioned(open.clone())],
+        );
         let changed = WriteError::FiscalYearChanged(FiscalYearId::new(2026));
 
         let still_open = refusal(&books, &write, changed.clone()).await;
