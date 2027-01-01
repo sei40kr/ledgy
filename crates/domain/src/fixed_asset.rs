@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{Datelike, Months, NaiveDate};
 
 use crate::account_title::PurchaseTaxCategory;
+use crate::business_share::BusinessShare;
 use crate::depreciation_rates::{DecliningBalanceRates, DepreciationRate, rates};
 use crate::ids::{AssetAccountTitleId, FiscalYearId, FixedAssetId};
 use crate::money::{MonetaryAmount, MonetaryAmountOutOfRangeError, PositiveMonetaryAmount};
@@ -137,28 +138,6 @@ impl DepreciationMethod {
             Self::StraightLine(life) | Self::DecliningBalance(life) => Some(life),
             Self::LumpSum | Self::SmallAmount => None,
         }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct BusinessShare(u8);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BusinessShareOutOfRangeError {
-    pub percent: u64,
-}
-
-impl BusinessShare {
-    pub fn new(percent: u64) -> Result<Self, BusinessShareOutOfRangeError> {
-        u8::try_from(percent)
-            .ok()
-            .filter(|percent| *percent <= 100)
-            .map(Self)
-            .ok_or(BusinessShareOutOfRangeError { percent })
-    }
-
-    pub fn percent(self) -> u8 {
-        self.0
     }
 }
 
@@ -596,10 +575,7 @@ pub fn depreciation(asset: &FixedAsset, year: FiscalYearId) -> Option<Depreciati
     if shown.amount == 0 && closing_book_value == 0 {
         return None;
     }
-    let business_amount = ceil_div(
-        i128::from(shown.amount) * i128::from(content.business_share.percent()),
-        100,
-    );
+    let business_amount = content.business_share.business_part(shown.amount);
     let mut asset_at_year_end = asset.clone();
     asset_at_year_end.content.disposed_on = content
         .disposed_on
@@ -823,22 +799,6 @@ mod tests {
             assert_eq!(
                 UsefulLife::new(years),
                 Err(UsefulLifeOutOfRangeError { years })
-            );
-        }
-    }
-
-    #[test]
-    fn takes_a_business_share_of_0_to_100_percent() {
-        for percent in [0, 100] {
-            assert_eq!(
-                BusinessShare::new(percent).map(|share| share.percent().into()),
-                Ok(percent)
-            );
-        }
-        for percent in [101, 256] {
-            assert_eq!(
-                BusinessShare::new(percent),
-                Err(BusinessShareOutOfRangeError { percent })
             );
         }
     }

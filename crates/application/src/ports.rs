@@ -5,11 +5,12 @@ use chrono::{DateTime, NaiveDate, Utc};
 use domain::account_title::AccountTitle;
 use domain::fiscal_year::{FiscalYear, OpenFiscalYear};
 use domain::fixed_asset::FixedAsset;
+use domain::household_apportionment::BusinessShares;
 use domain::ids::{
     AccountTitleId, FiscalYearId, PartnerId, RevisionNumber, SupportingDocumentId, TagId, TenantId,
     TransactionId,
 };
-use domain::monthly_summary::{AccountTitleTotals, Month, MonthlySummary};
+use domain::monthly_summary::{AccountTitleTotals, Month, MonthlySummary, SideTotals};
 use domain::partner::Partner;
 use domain::supporting_document::{LiveSupportingDocument, SupportingDocument};
 use domain::tag::Tag;
@@ -205,7 +206,9 @@ pub trait Books: Send + Sync {
         &self,
     ) -> impl Future<Output = Result<Vec<MonthlySummary>, StorageError>> + Send;
 
-    /// Applies `write` all at once, or nothing of it.
+    /// Applies `write` all at once, or nothing of it. Refused as
+    /// [`WriteError::Conflict`] if an apportionment changed since it was read
+    /// in a way that matters to its effect.
     fn write_transaction(
         &self,
         write: &TransactionWrite,
@@ -221,6 +224,27 @@ pub trait Books: Send + Sync {
         year: &OpenFiscalYear,
         source: &SystemTransactionSource,
         content: Option<&TransactionContent>,
+    ) -> impl Future<Output = Result<(), WriteError>> + Send;
+
+    /// The content of the system transaction made from `source` in `year`.
+    fn system_transaction(
+        &self,
+        year: FiscalYearId,
+        source: &SystemTransactionSource,
+    ) -> impl Future<Output = Result<Option<TransactionContent>, StorageError>> + Send;
+
+    fn household_apportionment(
+        &self,
+        year: FiscalYearId,
+    ) -> impl Future<Output = Result<HouseholdApportionment, StorageError>> + Send;
+
+    /// Applies `write` all at once, or nothing of it. Refused as
+    /// [`WriteError::Conflict`] unless the apportionment is still at the version
+    /// the write is based on and the expense's totals are those it read. The
+    /// apportionment moves to the next version.
+    fn write_business_shares(
+        &self,
+        write: &BusinessSharesWrite,
     ) -> impl Future<Output = Result<(), WriteError>> + Send;
 
     fn fixed_assets(&self)
@@ -331,6 +355,51 @@ pub struct FiscalYearCreation {
     pub depreciation_entry: DepreciationEntry,
 }
 
+/// A fiscal year's business shares. The version moves on with every write that
+/// changes the shares or the totals of an expense they apportion.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HouseholdApportionment {
+    pub version: u64,
+    pub shares: BusinessShares,
+}
+
+/// What a transaction write does to the apportionment of a fiscal year whose
+/// expenses it touches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HouseholdApportionmentWrite {
+    pub year: FiscalYearId,
+    pub read: HouseholdApportionment,
+    pub effect: HouseholdApportionmentEffect,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HouseholdApportionmentEffect {
+    /// None of the expenses is apportioned. Holds while the shares are those
+    /// read, whatever the version.
+    Unaffected,
+    /// The year's entry gets this content. Holds while the version is the one
+    /// read, and moves it on.
+    Rebooked(Option<TransactionContent>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BusinessSharesWrite {
+    pub year: OpenFiscalYear,
+    pub based_on_version: u64,
+    pub shares: BusinessShares,
+    /// The totals of the expense whose share changes. Until now a transaction
+    /// could change them without moving the version on.
+    pub expense_totals: MonthlyTotalsRead,
+    pub entry: Option<TransactionContent>,
+}
+
+/// An account title's totals in each month of a fiscal year, zeros included.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonthlyTotalsRead {
+    pub account_title_id: AccountTitleId,
+    pub totals: BTreeMap<Month, SideTotals>,
+}
+
 /// An HTTP request signed for the client to send as is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignedRequest {
@@ -424,6 +493,7 @@ pub struct TransactionWrite {
     pub years: Vec<OpenFiscalYear>,
     pub summary_deltas: BTreeMap<Month, AccountTitleTotals>,
     pub references: ReferenceChanges,
+    pub household_apportionments: Vec<HouseholdApportionmentWrite>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

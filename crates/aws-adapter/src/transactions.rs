@@ -56,6 +56,12 @@
 //!    supporting document's item, so it fails the condition too.
 //! 5. `ADD` of the deltas to the summary of each month the write changes.
 //!
+//! A write that touches an expense also acts on the business shares of each
+//! fiscal year it does so in, right after action 2, and may carry the write of
+//! that year's household apportionment ([`crate::household_apportionment`]).
+//! Their counts and deltas on one item are added up, since one
+//! `TransactWriteItems` takes no two actions on it.
+//!
 //! A write to a system transaction is the same without action 2, and its put
 //! is conditioned on every attribute of the item it read being unchanged, or,
 //! when it read none, on there being none or a deleted system transaction's. A
@@ -72,17 +78,17 @@ use application::record_transaction::side;
 use aws_sdk_dynamodb::error::{BuildError, SdkError};
 use aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError;
 use aws_sdk_dynamodb::types::builders::PutBuilder;
-use aws_sdk_dynamodb::types::{AttributeValue, Put, TransactWriteItem, Update};
+use aws_sdk_dynamodb::types::{AttributeValue, ConditionCheck, Put, TransactWriteItem, Update};
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use domain::account_title::TaxCategory;
 use domain::fiscal_year::OpenFiscalYear;
 use domain::ids::{
-    EmptyIdError, FiscalYearId, PartnerId, RevisionNumber, SupportingDocumentId, TagId, TenantId,
-    TransactionId, UserId,
+    AccountTitleId, EmptyIdError, FiscalYearId, PartnerId, RevisionNumber, SupportingDocumentId,
+    TagId, TenantId, TransactionId, UserId,
 };
 use domain::money::{MonetaryAmount, PositiveMonetaryAmount};
 use domain::monthly_summary::{
-    AccountTitleTotals, Month, MonthlySummary, SideTotals, summary_deltas,
+    AccountTitleTotals, Month, MonthlySummary, SideTotals, merged_deltas, summary_deltas,
 };
 use domain::transaction::{
     DeletedUserTransaction, Line, LineSides, LiveTransaction, LiveUserTransaction,
@@ -130,8 +136,8 @@ pub(crate) type Action = (TransactWriteItem, Option<WriteError>);
 
 pub(crate) struct SystemChange<'a> {
     id: TransactionId,
-    read: Option<TransactionContent>,
-    content: Option<&'a TransactionContent>,
+    pub(crate) read: Option<TransactionContent>,
+    pub(crate) content: Option<&'a TransactionContent>,
 }
 
 struct ReferenceCount {
@@ -316,6 +322,24 @@ const SYSTEM_TRANSACTION_ATTRIBUTES: [&str; 9] = [
     "system",
 ];
 
+/// The condition that a summary holds `read` for account title `id`, with its
+/// names and values. A side nothing was ever booked to has no attribute.
+fn totals_unchanged(
+    id: &AccountTitleId,
+    read: SideTotals,
+) -> (String, HashMap<String, String>, Item) {
+    let (mut conditions, mut names, mut values) = (Vec::new(), HashMap::new(), Item::new());
+    for (side, yen) in [("debit", read.debit), ("credit", read.credit)] {
+        names.insert(format!("#{side}"), format!("{side}#{id}"));
+        values.insert(format!(":{side}"), n(yen));
+        conditions.push(match yen {
+            0 => format!("(attribute_not_exists(#{side}) OR #{side} = :{side})"),
+            _ => format!("#{side} = :{side}"),
+        });
+    }
+    (conditions.join(" AND "), names, values)
+}
+
 /// `put`, conditioned on the stored item still being `read`.
 fn if_unchanged(mut put: PutBuilder, read: &Item) -> PutBuilder {
     let mut conditions = Vec::new();
@@ -363,7 +387,11 @@ impl DynamoDbBooks {
 
     /// Applies `write` in one `TransactWriteItems`.
     pub(crate) async fn write(&self, write: &TransactionWrite) -> Result<(), WriteError> {
-        self.apply(self.actions(write)).await
+        let rebookings = self
+            .rebookings(&write.household_apportionments)
+            .await
+            .map_err(WriteError::Storage)?;
+        self.apply(self.actions(write, &rebookings)).await
     }
 
     /// Makes `content` the content of the system transaction made from
@@ -447,21 +475,19 @@ impl DynamoDbBooks {
     ) -> Result<Vec<Action>, BuildError> {
         let mut actions = Vec::new();
         let mut references = Vec::new();
-        let mut summaries = BTreeMap::new();
-        for SystemChange { id, read, content } in changes {
-            actions.push(self.system_put(id, read.as_ref(), *content)?);
-            references.push(reference_changes(read.as_ref(), *content));
-            summaries.extend(summary_deltas(read.as_ref(), *content));
+        let mut deltas = Vec::new();
+        for change in changes {
+            actions.push(self.system_put(change)?);
+            references.push(reference_changes(change.read.as_ref(), change.content));
+            deltas.push(summary_deltas(change.read.as_ref(), change.content));
         }
-        actions.extend(self.effects(years, &references, &summaries)?);
+        actions.extend(self.effects(years, &references, &merged_deltas(deltas))?);
         Ok(actions)
     }
 
-    fn system_put(
+    pub(crate) fn system_put(
         &self,
-        id: &TransactionId,
-        read: Option<&TransactionContent>,
-        content: Option<&TransactionContent>,
+        SystemChange { id, read, content }: &SystemChange,
     ) -> Result<Action, BuildError> {
         let item = match (content, read) {
             (Some(content), _) => Some(self.system_transaction_item(id, content, true)),
@@ -485,14 +511,24 @@ impl DynamoDbBooks {
         Ok((put, Some(refusal)))
     }
 
-    fn actions(&self, write: &TransactionWrite) -> Result<Vec<Action>, BuildError> {
+    fn actions(
+        &self,
+        write: &TransactionWrite,
+        rebookings: &[SystemChange],
+    ) -> Result<Vec<Action>, BuildError> {
         let transaction = &write.transaction;
         let mut actions = self.user_puts(write.based_on, transaction)?;
-        actions.extend(self.effects(
-            &write.years,
-            std::slice::from_ref(&write.references),
-            &write.summary_deltas,
-        )?);
+        for apportionment in &write.household_apportionments {
+            actions.push(self.apportionment_action(apportionment)?);
+        }
+        let mut references = vec![write.references.clone()];
+        let mut deltas = vec![write.summary_deltas.clone()];
+        for change in rebookings {
+            actions.push(self.rebooking(change)?);
+            references.push(reference_changes(change.read.as_ref(), change.content));
+            deltas.push(summary_deltas(change.read.as_ref(), change.content));
+        }
+        actions.extend(self.effects(&write.years, &references, &merged_deltas(deltas))?);
         Ok(actions)
     }
 
@@ -532,7 +568,7 @@ impl DynamoDbBooks {
     }
 
     /// What a write to a transaction does to the rest of the books.
-    fn effects(
+    pub(crate) fn effects(
         &self,
         years: &[OpenFiscalYear],
         references: &[ReferenceChanges],
@@ -549,7 +585,7 @@ impl DynamoDbBooks {
             actions.push((self.count(sk, delta)?, refusal));
         }
         for (month, totals) in summary_deltas {
-            actions.push((self.add_to_summary(*month, totals)?, None));
+            actions.push((self.add_to_summary(*month, totals, None)?, None));
         }
         Ok(actions)
     }
@@ -567,10 +603,13 @@ impl DynamoDbBooks {
         Ok(TransactWriteItem::builder().update(update).build())
     }
 
-    fn add_to_summary(
+    /// Adds `totals` to the summary of `month`, if the account title `read`
+    /// names still has the totals read there.
+    pub(crate) fn add_to_summary(
         &self,
         month: Month,
         totals: &AccountTitleTotals,
+        read: Option<(&AccountTitleId, SideTotals)>,
     ) -> Result<TransactWriteItem, BuildError> {
         let mut names = HashMap::new();
         let mut values = HashMap::new();
@@ -586,14 +625,46 @@ impl DynamoDbBooks {
                 adds.push(format!("#a{index} :a{index}"));
             }
         }
+        let condition = read.map(|(id, read)| {
+            let (condition, more_names, more_values) = totals_unchanged(id, read);
+            names.extend(more_names);
+            values.extend(more_values);
+            condition
+        });
         let update = Update::builder()
             .table_name(&self.table_name)
             .set_key(Some(self.key(summary_sk(month))))
             .update_expression(format!("ADD {}", adds.join(", ")))
+            .set_condition_expression(condition)
             .set_expression_attribute_names(Some(names))
             .set_expression_attribute_values(Some(values))
             .build()?;
         Ok(TransactWriteItem::builder().update(update).build())
+    }
+
+    pub(crate) fn check_summary(
+        &self,
+        month: Month,
+        (id, read): (&AccountTitleId, SideTotals),
+    ) -> Result<TransactWriteItem, BuildError> {
+        let (condition, names, values) = totals_unchanged(id, read);
+        let check = ConditionCheck::builder()
+            .table_name(&self.table_name)
+            .set_key(Some(self.key(summary_sk(month))))
+            .condition_expression(condition)
+            .set_expression_attribute_names(Some(names))
+            .set_expression_attribute_values(Some(values))
+            .build()?;
+        Ok(TransactWriteItem::builder().condition_check(check).build())
+    }
+
+    pub(crate) async fn stored_system_transaction(
+        &self,
+        year: FiscalYearId,
+        source: &SystemTransactionSource,
+    ) -> Result<Option<TransactionContent>, StorageError> {
+        let id = system_transaction_id(&self.tenant_id, year, source);
+        self.system_content(&id).await
     }
 
     /// The content of system transaction `id`, `None` when it is not stored or
@@ -898,7 +969,6 @@ mod tests {
     use aws_sdk_dynamodb::operation::query::QueryOutput;
     use aws_smithy_mocks::{Rule, mock};
     use domain::fiscal_year::{ConsumptionTaxMethod, OpenFiscalYear};
-    use domain::ids::AccountTitleId;
 
     use super::*;
     use crate::tests::{
@@ -966,6 +1036,7 @@ mod tests {
             summary_deltas: summary_deltas(None, next),
             references: reference_changes(None, next),
             years: vec![year()],
+            household_apportionments: Vec::new(),
             based_on: None,
             transaction: recorded.into(),
         }
@@ -983,6 +1054,7 @@ mod tests {
             summary_deltas: summary_deltas(previous, None),
             references: reference_changes(previous, None),
             years: vec![year()],
+            household_apportionments: Vec::new(),
             based_on: Some(RevisionNumber::FIRST),
             transaction: deleted.into(),
         }
@@ -1276,6 +1348,7 @@ mod tests {
             summary_deltas: summary_deltas(None, next),
             references: reference_changes(None, next),
             years: vec![year()],
+            household_apportionments: Vec::new(),
             based_on: None,
             transaction: recorded.into(),
         }

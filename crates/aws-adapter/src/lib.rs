@@ -2,6 +2,7 @@ mod account_titles;
 mod documents;
 mod fiscal_years;
 mod fixed_assets;
+mod household_apportionment;
 mod item;
 mod own;
 mod tenants;
@@ -10,10 +11,10 @@ mod transactions;
 pub use tenants::CognitoTenantDirectory;
 
 use application::ports::{
-    AddError, Books, CreateError, DepreciationEntry, FiscalYearCreation, FixedAssetRegister,
-    FixedAssetRegisterWrite, Ledger, OwnItem, OwnItems, RenameError, SignedRequest, StorageError,
-    Stored, StoredFile, TransactionPage, TransactionQuery, TransactionWrite, UpdateError,
-    WriteError,
+    AddError, Books, BusinessSharesWrite, CreateError, DepreciationEntry, FiscalYearCreation,
+    FixedAssetRegister, FixedAssetRegisterWrite, HouseholdApportionment, Ledger, OwnItem, OwnItems,
+    RenameError, SignedRequest, StorageError, Stored, StoredFile, TransactionPage,
+    TransactionQuery, TransactionWrite, UpdateError, WriteError,
 };
 use application::principal::TenantAccess;
 use aws_sdk_dynamodb::config::Credentials;
@@ -300,6 +301,25 @@ impl Books for DynamoDbBooks {
         content: Option<&TransactionContent>,
     ) -> Result<(), WriteError> {
         self.set_system(year, source, content).await
+    }
+
+    async fn system_transaction(
+        &self,
+        year: FiscalYearId,
+        source: &SystemTransactionSource,
+    ) -> Result<Option<TransactionContent>, StorageError> {
+        self.stored_system_transaction(year, source).await
+    }
+
+    async fn household_apportionment(
+        &self,
+        year: FiscalYearId,
+    ) -> Result<HouseholdApportionment, StorageError> {
+        self.apportionment(year).await
+    }
+
+    async fn write_business_shares(&self, write: &BusinessSharesWrite) -> Result<(), WriteError> {
+        self.write_shares(write).await
     }
 
     async fn fixed_assets(&self) -> Result<FixedAssetRegister, StorageError> {
@@ -1088,6 +1108,20 @@ mod tests {
                     .build(),
             )
         }
+    }
+
+    /// The sort key each action acts on.
+    pub(crate) fn keys(actions: &[TransactWriteItem]) -> Vec<String> {
+        let sk = |action: &TransactWriteItem| {
+            let item = match (action.put(), action.update(), action.condition_check()) {
+                (Some(put), _, _) => put.item(),
+                (_, Some(update), _) => update.key(),
+                (_, _, Some(check)) => check.key(),
+                _ => unreachable!("{action:?}"),
+            };
+            item["sk"].as_s().unwrap().clone()
+        };
+        actions.iter().map(sk).collect()
     }
 
     pub(crate) fn committed() -> TransactWriteItemsOutput {

@@ -11,9 +11,9 @@ use application::principal::Principal;
 use application::register_fixed_asset::{self, WriteFixedAssetError};
 use chrono::Datelike;
 use domain::fixed_asset::{
-    BusinessShare, Depreciation, DepreciationEntryError, DepreciationMethod, FixedAsset,
-    FixedAssetContent, FixedAssetError, FixedAssetKind, MethodColumn, MethodKind, RateColumn,
-    UsefulLife, UsefulLifeMismatchError,
+    Depreciation, DepreciationEntryError, DepreciationMethod, FixedAsset, FixedAssetContent,
+    FixedAssetError, FixedAssetKind, MethodColumn, MethodKind, RateColumn, UsefulLife,
+    UsefulLifeMismatchError,
 };
 use domain::ids::{AccountTitleId, FiscalYearId, FixedAssetId, TenantId};
 use domain::money::{MAX_SAFE_YEN, MonetaryAmount, PositiveMonetaryAmount};
@@ -32,6 +32,7 @@ use serde_json::{Value, json};
 
 use super::account_titles::account_title_id;
 use super::fiscal_years::FiscalYearParams;
+use super::household_apportionment::business_share;
 use super::transactions::{content_value, date, write_refusal};
 use super::{
     LedgyServer, TenantParams, answer, conflict, name, names_refusal, new_id, not_a_member,
@@ -343,12 +344,7 @@ fn content(name: Name, fields: AssetFields) -> Result<FixedAssetContent, ErrorDa
             ),
         })
     })?;
-    let business_share = BusinessShare::new(fields.business_share).map_err(|error| {
-        invalid(format!(
-            "事業専用割合「{}」は0以上100以下の整数（%）で指定してください。",
-            error.percent
-        ))
-    })?;
+    let business_share = business_share(fields.business_share)?;
     let disposed_on = fields.disposed_on.as_deref().map(date).transpose()?;
     let (acquired_on, in_service_on) = (date(&fields.acquired_on)?, date(&fields.in_service_on)?);
     Ok(FixedAssetContent {

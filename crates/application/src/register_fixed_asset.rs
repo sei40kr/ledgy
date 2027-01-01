@@ -186,7 +186,8 @@ fn refusal(error: WriteError) -> E {
 pub(crate) mod tests {
     use chrono::NaiveDate;
     use domain::account_title::{Category, TaxCategory};
-    use domain::fixed_asset::{BusinessShare, FixedAssetKind, UsefulLife};
+    use domain::business_share::BusinessShare;
+    use domain::fixed_asset::{FixedAssetKind, UsefulLife};
     use domain::ids::{AccountTitleIdSuffix, AssetAccountTitleId};
     use domain::name::Name;
 

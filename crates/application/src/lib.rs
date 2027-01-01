@@ -19,7 +19,9 @@ pub mod get_partner_names;
 pub mod get_supporting_document_file_names;
 pub mod get_tag_names;
 pub mod get_transaction;
+pub mod household_apportionment;
 pub mod list_account_titles;
+pub mod list_business_shares;
 pub mod list_fiscal_years;
 pub mod list_fixed_assets;
 pub mod list_partners;
@@ -31,6 +33,7 @@ pub mod ports;
 pub mod principal;
 pub mod record_transaction;
 pub mod register_fixed_asset;
+pub mod set_business_share;
 #[cfg(test)]
 mod system_transaction;
 pub mod trial_balance;

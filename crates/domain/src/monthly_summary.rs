@@ -80,6 +80,28 @@ pub fn summary_deltas(
             }
         }
     }
+    without_zeros(deltas)
+}
+
+/// The sum of the deltas of writes applied together.
+pub fn merged_deltas(
+    all: impl IntoIterator<Item = BTreeMap<Month, AccountTitleTotals>>,
+) -> BTreeMap<Month, AccountTitleTotals> {
+    let mut merged: BTreeMap<Month, AccountTitleTotals> = BTreeMap::new();
+    for (month, totals) in all.into_iter().flatten() {
+        let month = merged.entry(month).or_default();
+        for (id, delta) in totals {
+            let totals = month.entry(id).or_default();
+            totals.debit += delta.debit;
+            totals.credit += delta.credit;
+        }
+    }
+    without_zeros(merged)
+}
+
+fn without_zeros(
+    mut deltas: BTreeMap<Month, AccountTitleTotals>,
+) -> BTreeMap<Month, AccountTitleTotals> {
     for totals in deltas.values_mut() {
         totals.retain(|_, side_totals| *side_totals != SideTotals::default());
     }

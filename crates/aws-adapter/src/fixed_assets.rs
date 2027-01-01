@@ -4,9 +4,9 @@ use application::ports::{
 use aws_sdk_dynamodb::error::BuildError;
 use aws_sdk_dynamodb::types::{AttributeValue, Put, TransactWriteItem};
 use chrono::NaiveDate;
+use domain::business_share::BusinessShare;
 use domain::fixed_asset::{
-    BusinessShare, DepreciationMethod, FixedAsset, FixedAssetContent, FixedAssetKind, MethodKind,
-    UsefulLife,
+    DepreciationMethod, FixedAsset, FixedAssetContent, FixedAssetKind, MethodKind, UsefulLife,
 };
 use domain::ids::{AccountTitleId, FixedAssetId};
 use domain::money::{MonetaryAmount, PositiveMonetaryAmount};
@@ -187,7 +187,7 @@ mod tests {
     use domain::name::Name;
 
     use super::*;
-    use crate::tests::{Transactions, books, canceled, committed, key, transact, year};
+    use crate::tests::{Transactions, books, canceled, committed, key, keys, transact, year};
 
     const ID: &str = "00000000-0000-4000-8000-00000000fa01";
 
@@ -268,19 +268,6 @@ mod tests {
                 sk.starts_with("TX#")
             })
             .then_output(|| GetItemOutput::builder().build())
-    }
-
-    fn keys(actions: &[TransactWriteItem]) -> Vec<String> {
-        let sk = |action: &TransactWriteItem| {
-            let item = match (action.put(), action.update(), action.condition_check()) {
-                (Some(put), _, _) => put.item(),
-                (_, Some(update), _) => update.key(),
-                (_, _, Some(check)) => check.key(),
-                _ => unreachable!("{action:?}"),
-            };
-            item["sk"].as_s().unwrap().clone()
-        };
-        actions.iter().map(sk).collect()
     }
 
     #[tokio::test]

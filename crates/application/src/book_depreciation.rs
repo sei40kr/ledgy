@@ -85,8 +85,9 @@ pub(crate) fn entry_for(
 
 #[cfg(test)]
 mod tests {
+    use domain::business_share::BusinessShare;
     use domain::fiscal_year::{ConsumptionTaxMethod, FiscalYearClosedError, OpenFiscalYear};
-    use domain::fixed_asset::{BusinessShare, FixedAssetContent};
+    use domain::fixed_asset::FixedAssetContent;
     use domain::ids::UserId;
     use domain::monthly_summary::{AccountTitleTotals, Month, SideTotals};
 
