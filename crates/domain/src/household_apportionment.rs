@@ -127,7 +127,7 @@ pub fn household_apportionment_entry<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::account_title::{AccountTitle, TaxCategory};
+    use crate::account_title::AccountTitle;
     use crate::fiscal_year::ConsumptionTaxMethod;
     use crate::fixtures::{cash, content, date, drawings, journal, rent, supplies};
     use crate::ids::{AccountTitleIdSuffix, FiscalYearId};
@@ -305,24 +305,21 @@ mod tests {
     }
 
     #[test]
-    fn credits_an_expense_at_its_default_tax_category() {
+    fn gives_each_side_the_default_consumption_tax_category_of_its_account_title() {
         let own = own_expense(ExpenseLine::OtherExpenses, PurchaseTaxCategory::Taxable8);
         let own = AccountTitle::Expense(own);
 
-        let entry = entry(&[(own.clone(), 60)], &spent(&[(own, 1_000)]))
+        let entry = entry(&[(own.clone(), 60)], &spent(&[(own.clone(), 1_000)]))
             .unwrap()
             .unwrap();
 
-        let credit = entry.lines()[0].sides.credit().unwrap();
-        assert_eq!(credit.tax_category(), TaxCategory::Taxable8);
-    }
-
-    #[test]
-    fn debits_owner_drawings_out_of_scope_of_consumption_tax() {
-        let entry = rent_entry();
-
-        let debit = entry.lines()[0].sides.debit().unwrap();
-        assert_eq!(debit.tax_category(), TaxCategory::OutOfScope);
+        let sides = &entry.lines()[0].sides;
+        let tax_category = |side: Option<&Side>| side.map(Side::tax_category);
+        assert_eq!(
+            tax_category(sides.debit()),
+            drawings().default_tax_category()
+        );
+        assert_eq!(tax_category(sides.credit()), own.default_tax_category());
     }
 
     #[test]
