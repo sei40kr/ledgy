@@ -983,6 +983,8 @@ fn side_of(item: &Item, map: &Item) -> Result<Side, StorageError> {
 
 #[cfg(test)]
 mod tests {
+    use std::iter;
+
     use application::ports::{Books, UpdateError};
     use aws_sdk_dynamodb::operation::get_item::GetItemOutput;
     use aws_sdk_dynamodb::operation::query::QueryOutput;
@@ -1804,25 +1806,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refuses_as_a_conflict_when_the_system_transaction_changes_before_the_write() {
-        let sent = Transactions::default();
-        let refusing = transact(&sent).then_error(canceled(failing_at(2)));
+    async fn refuses_as_a_conflict_when_the_entry_or_a_summary_changes_before_the_write() {
+        let (entry, summaries) = (2, 7..19);
+        for changed in iter::once(entry).chain(summaries) {
+            let sent = Transactions::default();
+            let refusing = transact(&sent).then_error(canceled(failing_at(changed)));
 
-        let refused = write_apportioned_expense(&[&finding(None), &refusing]).await;
+            let refused = write_apportioned_expense(&[&finding(None), &refusing]).await;
 
-        assert_eq!(refused, Err(WriteError::Conflict));
-        assert_eq!(keys(&sent.lock().unwrap()[0])[2], sk(&system_id()));
-    }
-
-    #[tokio::test]
-    async fn refuses_as_a_conflict_when_a_summary_changes_before_the_write() {
-        let sent = Transactions::default();
-        let refusing = transact(&sent).then_error(canceled(failing_at(18)));
-
-        let refused = write_apportioned_expense(&[&finding(None), &refusing]).await;
-
-        assert_eq!(refused, Err(WriteError::Conflict));
-        assert_eq!(keys(&sent.lock().unwrap()[0])[18], "MS#2026-11");
+            assert_eq!(refused, Err(WriteError::Conflict), "action {changed}");
+        }
     }
 
     #[tokio::test]

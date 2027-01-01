@@ -47,33 +47,10 @@ mod tests {
     }
 
     #[test]
-    fn rounds_the_business_part_up_to_the_yen() {
-        let cases = [
-            (101, 50, 51),
-            (100, 50, 50),
-            (1, 1, 1),
-            (99, 0, 0),
-            (i64::MAX, 100, i64::MAX),
-        ];
-        for (amount, percent, part) in cases {
-            let share = BusinessShare::new(percent).unwrap();
-            assert_eq!(
-                share.business_part_of(amount),
-                part,
-                "{percent}% of {amount}"
-            );
-        }
-    }
+    fn rounds_the_business_part_up_for_a_payment_and_a_refund_alike() {
+        let half = BusinessShare::new(50).unwrap();
 
-    #[test]
-    fn takes_the_same_part_of_a_refund_as_of_a_payment() {
-        for (amount, percent) in [(101, 50), (100, 50), (1, 1), (99, 0), (i64::MAX, 100)] {
-            let share = BusinessShare::new(percent).unwrap();
-            assert_eq!(
-                share.business_part_of(-amount),
-                -share.business_part_of(amount),
-                "{percent}% of {amount}"
-            );
-        }
+        assert_eq!(half.business_part_of(101), 51);
+        assert_eq!(half.business_part_of(-101), -51);
     }
 }

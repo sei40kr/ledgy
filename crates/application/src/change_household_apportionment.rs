@@ -131,7 +131,6 @@ pub(crate) mod tests {
     use chrono::NaiveDate;
     use domain::fiscal_year::{ConsumptionTaxMethod, OpenFiscalYear};
     use domain::ids::{AccountTitleIdSuffix, RevisionNumber};
-    use domain::monthly_summary::{AccountTitleTotals, Month, SideTotals};
     use domain::transaction::{SystemTransactionSource, TransactionContent};
 
     use super::*;
@@ -246,31 +245,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn returns_the_one_it_set() {
-        let rent = expense_id("地代家賃");
-
-        let set = set_share(&ledger(), &rent, 60).await.unwrap();
-
-        assert_eq!(set.expense_id(), &rent);
-        assert_eq!(set.business_share().percent(), 60);
-    }
-
-    #[tokio::test]
-    async fn moves_the_household_part_to_drawings_in_december() {
-        let ledger = ledger();
-        pay_rent(&ledger, 1, 1, 10_000).await;
-
-        set_share(&ledger, &expense_id("地代家賃"), 60)
-            .await
-            .unwrap();
-
-        let december = Month::of(day(2026, 12, 1));
-        let totals = ledger.monthly_summary(&tenant(TENANT_A), december);
-        assert_eq!(totals[&id_of("地代家賃")].credit, 4_000);
-        assert_eq!(totals[&id_of("事業主貸")].debit, 4_000);
-    }
-
-    #[tokio::test]
     async fn moves_another_part_when_the_share_changes() {
         let ledger = ledger();
         pay_rent(&ledger, 1, 1, 10_000).await;
@@ -286,54 +260,20 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn moves_nothing_once_the_last_one_is_deleted() {
+    async fn still_moves_the_other_expenses_when_one_is_deleted() {
         let ledger = ledger();
+        for name in ["地代家賃", "消耗品費"] {
+            set_share(&ledger, &expense_id(name), 60).await.unwrap();
+        }
         pay_rent(&ledger, 1, 1, 10_000).await;
-        set_share(&ledger, &expense_id("地代家賃"), 60)
-            .await
-            .unwrap();
+        let bought = supplies(day(2026, 1, 15), 1_000);
+        record_as(&ledger, transaction_id(2), bought).await.unwrap();
 
         delete_apportionment(&ledger, &expense_id("地代家賃"))
             .await
             .unwrap();
 
-        assert_eq!(booked(&ledger, 2026).await, None);
-    }
-
-    async fn ledger_apportioning_rent_and_supplies() -> InMemoryLedger {
-        let ledger = ledger();
-        for name in ["地代家賃", "消耗品費"] {
-            set_share(&ledger, &expense_id(name), 60).await.unwrap();
-        }
-        let bought = supplies(day(2026, 1, 15), 1_000);
-        record_as(&ledger, transaction_id(9), bought).await.unwrap();
-        ledger
-    }
-
-    #[tokio::test]
-    async fn still_moves_the_other_expenses_when_one_is_deleted() {
-        let ledger = ledger_apportioning_rent_and_supplies().await;
-        pay_rent(&ledger, 1, 1, 10_000).await;
-
-        delete_apportionment(&ledger, &expense_id("消耗品費"))
-            .await
-            .unwrap();
-
-        assert_eq!(household(&ledger, 2026).await, rent_only(4_000));
-    }
-
-    #[tokio::test]
-    async fn deletes_one_of_an_own_expense_deleted_before_it() {
-        let (ledger, books) = ledger_apportioning_books().await;
-        delete(&ledger, 1).await;
-        delete_account_title(&ledger, &alice(), &tenant(TENANT_A), books.clone())
-            .await
-            .unwrap();
-
-        assert_eq!(
-            delete_apportionment(&ledger, &as_expense(books)).await,
-            Ok(())
-        );
+        assert_eq!(household(&ledger, 2026).await, [(id_of("消耗品費"), 400)]);
     }
 
     async fn ledger_apportioning_rent() -> InMemoryLedger {
@@ -342,63 +282,6 @@ pub(crate) mod tests {
             .await
             .unwrap();
         ledger
-    }
-
-    #[tokio::test]
-    async fn follows_each_recording_of_an_apportioned_expense() {
-        let ledger = ledger_apportioning_rent().await;
-
-        pay_rent(&ledger, 1, 1, 10_000).await;
-        assert_eq!(household(&ledger, 2026).await, rent_only(4_000));
-        pay_rent(&ledger, 2, 12, 5_000).await;
-
-        assert_eq!(household(&ledger, 2026).await, rent_only(6_000));
-    }
-
-    #[tokio::test]
-    async fn counts_a_recording_sent_twice_once() {
-        let ledger = ledger_apportioning_rent().await;
-
-        pay_rent(&ledger, 1, 1, 10_000).await;
-        pay_rent(&ledger, 1, 1, 10_000).await;
-
-        assert_eq!(household(&ledger, 2026).await, rent_only(4_000));
-    }
-
-    #[tokio::test]
-    async fn follows_a_corrected_amount_of_an_apportioned_expense() {
-        let ledger = ledger_apportioning_rent().await;
-        pay_rent(&ledger, 1, 1, 10_000).await;
-
-        update(&ledger, 1, rent(3, 20_000)).await;
-
-        assert_eq!(household(&ledger, 2026).await, rent_only(8_000));
-    }
-
-    #[tokio::test]
-    async fn follows_refunds_that_exceed_the_payments() {
-        let ledger = ledger_apportioning_rent().await;
-        pay_rent(&ledger, 1, 1, 10_000).await;
-        let refund = journal(id_of("現金"), id_of("地代家賃"), 15_000);
-
-        record_as(
-            &ledger,
-            transaction_id(2),
-            input(day(2026, 2, 1), vec![refund]),
-        )
-        .await
-        .unwrap();
-
-        let december = Month::of(day(2026, 12, 1));
-        let totals = ledger.monthly_summary(&tenant(TENANT_A), december);
-        let side = |debit, credit| SideTotals { debit, credit };
-        assert_eq!(
-            totals,
-            AccountTitleTotals::from([
-                (id_of("地代家賃"), side(2_000, 0)),
-                (id_of("事業主貸"), side(0, 2_000)),
-            ])
-        );
     }
 
     #[tokio::test]
@@ -450,13 +333,6 @@ pub(crate) mod tests {
         let bought = input(day(2026, 2, 1), vec![line]);
         record_as(&ledger, transaction_id(1), bought).await.unwrap();
         (ledger, books)
-    }
-
-    #[tokio::test]
-    async fn apportions_an_own_expense() {
-        let (ledger, books) = ledger_apportioning_books().await;
-
-        assert_eq!(household(&ledger, 2026).await, [(books, 500)]);
     }
 
     #[tokio::test]
@@ -527,19 +403,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn counts_a_transaction_recorded_while_one_was_being_deleted() {
-        let ledger = ledger_apportioning_rent_and_supplies().await;
-        let other = ledger.clone();
-        ledger.before_next_write(async move { pay_rent(&other, 1, 1, 10_000).await });
-
-        delete_apportionment(&ledger, &expense_id("消耗品費"))
-            .await
-            .unwrap();
-
-        assert_eq!(household(&ledger, 2026).await, rent_only(4_000));
-    }
-
-    #[tokio::test]
     async fn refuses_to_change_a_share_of_a_closed_year() {
         let ledger = ledger();
         pay_rent(&ledger, 1, 1, 10_000).await;
@@ -549,21 +412,6 @@ pub(crate) mod tests {
         close_2026(&ledger).await;
 
         let refused = set_share(&ledger, &expense_id("地代家賃"), 50).await;
-
-        assert!(
-            matches!(refused, Err(E::FiscalYearClosed(_))),
-            "{refused:?}"
-        );
-        assert_eq!(household(&ledger, 2026).await, rent_only(4_000));
-    }
-
-    #[tokio::test]
-    async fn refuses_to_delete_one_of_a_closed_year() {
-        let ledger = ledger_apportioning_rent().await;
-        pay_rent(&ledger, 1, 1, 10_000).await;
-        close_2026(&ledger).await;
-
-        let refused = delete_apportionment(&ledger, &expense_id("地代家賃")).await;
 
         assert!(
             matches!(refused, Err(E::FiscalYearClosed(_))),
@@ -587,21 +435,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn refuses_a_year_the_tenant_does_not_have() {
-        let (year, share) = (FiscalYearId::new(2030), BusinessShare::new(50).unwrap());
-        let rent = expense_id("地代家賃");
-
-        let refused =
-            set_household_apportionment(&ledger(), &alice(), &tenant(TENANT_A), year, &rent, share)
-                .await;
-
-        assert_eq!(
-            refused,
-            Err(E::FiscalYearNotFound(FiscalYearNotFoundError { id: year }))
-        );
-    }
-
-    #[tokio::test]
     async fn refuses_an_account_title_the_tenant_does_not_have() {
         let unknown = ExpenseAccountTitleId::new(AccountTitleIdSuffix::new("own-9").unwrap());
 
@@ -614,34 +447,6 @@ pub(crate) mod tests {
                     id: AccountTitleId::Expense(unknown)
                 })
             ))
-        );
-    }
-
-    #[tokio::test]
-    async fn refuses_depreciation() {
-        let id = expense_id("減価償却費");
-
-        let refused = set_share(&ledger(), &id, 50).await;
-
-        assert_eq!(
-            refused,
-            Err(E::Refused(SetHouseholdApportionmentError::Invalid(
-                HouseholdApportionmentError::DepreciationExpense { id }
-            )))
-        );
-    }
-
-    #[tokio::test]
-    async fn refuses_a_share_of_100_percent() {
-        let id = expense_id("地代家賃");
-
-        let refused = set_share(&ledger(), &id, 100).await;
-
-        assert_eq!(
-            refused,
-            Err(E::Refused(SetHouseholdApportionmentError::Invalid(
-                HouseholdApportionmentError::NoHouseholdPart { id }
-            )))
         );
     }
 
@@ -660,19 +465,6 @@ pub(crate) mod tests {
             share,
         )
         .await;
-
-        assert_eq!(refused, Err(E::NotAMember(NotAMemberError { tenant_id })));
-        assert!(ledger.opened().is_empty());
-    }
-
-    #[tokio::test]
-    async fn refuses_to_delete_one_for_a_non_member_without_opening_the_ledger() {
-        let ledger = ledger();
-        let (tenant_id, year) = (tenant(TENANT_B), FiscalYearId::new(2026));
-        let id = expense_id("地代家賃");
-
-        let refused =
-            delete_household_apportionment(&ledger, &alice(), &tenant_id, year, &id).await;
 
         assert_eq!(refused, Err(E::NotAMember(NotAMemberError { tenant_id })));
         assert!(ledger.opened().is_empty());

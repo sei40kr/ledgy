@@ -68,6 +68,7 @@ Dependencies flow inward: adapters → `application` → `domain`, and nowhere e
 ## Testing conventions
 
 - `domain` and `application` are covered by unit tests, with in-memory fakes for the ports.
+- Test a rule once, in the layer that decides it. A layer above tests only what it adds.
 - Cover the invariants that guard the books most: a request cannot touch another tenant, history cannot be rewritten, nothing can be hard-deleted, and an unbalanced transaction cannot be saved.
 
 ## Miscellaneous

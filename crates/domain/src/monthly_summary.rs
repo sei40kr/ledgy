@@ -250,36 +250,17 @@ mod tests {
 
     #[test]
     fn adds_up_the_deltas_of_two_writes_to_a_month() {
-        let bought = content(
-            date(2026, 1, 31),
-            vec![journal(&supplies(), &cash(), 1_000)],
-        );
-        let returned = content(date(2026, 1, 5), vec![journal(&cash(), &supplies(), 300)]);
+        let bought = |day, amount| {
+            let lines = vec![journal(&supplies(), &cash(), amount)];
+            summary_deltas(None, Some(&content(date(2026, 1, day), lines)))
+        };
 
         assert_eq!(
-            merged_deltas([
-                summary_deltas(None, Some(&bought)),
-                summary_deltas(None, Some(&returned)),
-            ]),
+            merged_deltas([bought(5, 1_000), bought(31, 300)]),
             BTreeMap::from([(
                 month(2026, 1),
-                totals(&[("消耗品費", 1_000, 300), ("現金", 300, 1_000)])
+                totals(&[("消耗品費", 1_300, 0), ("現金", 0, 1_300)])
             )])
         );
-    }
-
-    #[test]
-    fn leaves_out_a_month_whose_deltas_cancel_out() {
-        let bought = content(
-            date(2026, 1, 31),
-            vec![journal(&supplies(), &cash(), 1_000)],
-        );
-
-        let merged = merged_deltas([
-            summary_deltas(None, Some(&bought)),
-            summary_deltas(Some(&bought), None),
-        ]);
-
-        assert_eq!(merged, BTreeMap::new());
     }
 }

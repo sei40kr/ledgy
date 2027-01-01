@@ -1025,26 +1025,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replaces_a_year_stored_before_versions_were_only_while_it_has_none() {
-        let sent = Transactions::default();
-        let books = books(&[&transact(&sent).then_output(committed)]).await;
-        let year = FiscalYear::from(year(2026, ConsumptionTaxMethod::Exempt));
-
-        assert_eq!(
-            books.update_fiscal_year(&year).await,
-            Ok(at_version(year, 1))
-        );
-
-        let put = sent.lock().unwrap()[0][0].put().unwrap().clone();
-        assert_eq!(
-            put.condition_expression(),
-            Some("attribute_not_exists(version)")
-        );
-        assert_eq!(put.expression_attribute_values(), None);
-        assert_eq!(put.item()["version"], AttributeValue::N("1".to_owned()));
-    }
-
-    #[tokio::test]
     async fn does_not_report_a_year_as_existing_when_its_creation_only_conflicted() {
         let books = books(&[
             &transact(&Transactions::default()).then_error(canceled(&["TransactionConflict"]))

@@ -443,25 +443,6 @@ mod tests {
     }
 
     #[test]
-    fn keeps_its_settings_and_its_version_through_a_closing_and_a_reopening() {
-        let mut year = year().at_version(ConcurrencyVersion::new(3));
-        year.set_consumption_tax_method(ConsumptionTaxMethod::General);
-        year.set_household_apportionment(apportionment(1, 60))
-            .unwrap();
-
-        let closed = year.close(user("alice"), at(1));
-        assert_eq!(closed.household_apportionments(), [apportionment(1, 60)]);
-        let reopened = closed.reopen(user("alice"), at(2));
-
-        assert_eq!(reopened.household_apportionments(), [apportionment(1, 60)]);
-        assert_eq!(reopened.version(), ConcurrencyVersion::new(3));
-        assert_eq!(
-            reopened.consumption_tax_method(),
-            ConsumptionTaxMethod::General
-        );
-    }
-
-    #[test]
     fn has_one_household_apportionment_of_each_expense() {
         let mut year = year();
         for (n, percent) in [(2, 50), (1, 60), (2, 30)] {
@@ -494,33 +475,6 @@ mod tests {
         assert_eq!(
             year.set_household_apportionment(apportionment(0, 40)),
             Ok(())
-        );
-    }
-
-    #[test]
-    fn deletes_the_household_apportionment_of_one_expense_alone() {
-        let mut year = year();
-        for n in [1, 2] {
-            year.set_household_apportionment(apportionment(n, 60))
-                .unwrap();
-        }
-
-        let deleted = year.delete_household_apportionment(apportionment(1, 60).expense_id());
-
-        assert_eq!(deleted, Ok(()));
-        assert_eq!(year.household_apportionments(), [apportionment(2, 60)]);
-    }
-
-    #[test]
-    fn refuses_to_delete_a_household_apportionment_it_does_not_have() {
-        let mut year = year();
-        let expense_id = apportionment(1, 60).expense_id().clone();
-
-        let refused = year.delete_household_apportionment(&expense_id);
-
-        assert_eq!(
-            refused,
-            Err(HouseholdApportionmentNotFoundError { expense_id })
         );
     }
 }

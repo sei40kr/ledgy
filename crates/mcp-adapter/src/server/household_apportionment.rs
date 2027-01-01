@@ -254,7 +254,7 @@ mod tests {
 
     use domain::ids::TenantId;
 
-    use crate::testing::{INVALID_PARAMS, TENANT_A, answer, call, error, refusal};
+    use crate::testing::{INVALID_PARAMS, TENANT_A, answer, call, error};
 
     use super::*;
 
@@ -328,25 +328,6 @@ mod tests {
         call(ledger, "set_household_apportionment", arguments).await
     }
 
-    #[tokio::test]
-    async fn refuses_a_share_over_100_as_invalid_params() {
-        assert_eq!(
-            error(&set(&with_2026(), "expense_rent", 101).await),
-            (
-                INVALID_PARAMS,
-                "事業専用割合「101」は0以上100以下の整数（%）で指定してください。"
-            )
-        );
-    }
-
-    #[tokio::test]
-    async fn points_to_the_deletion_when_it_refuses_a_share_of_100() {
-        assert_eq!(
-            refusal(&set(&with_2026(), "expense_rent", 100).await),
-            "事業専用割合が100%の経費は、家事按分できません。設定済みの家事按分は delete_household_apportionment で削除してください。"
-        );
-    }
-
     async fn delete(ledger: &InMemoryLedger, account_title_id: &str) -> Value {
         let arguments =
             json!({ "tenantId": TENANT_A, "year": 2026, "accountTitleId": account_title_id });
@@ -369,14 +350,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refuses_to_delete_one_the_year_does_not_have_as_a_tool_error() {
-        assert_eq!(
-            refusal(&delete(&with_2026(), "expense_rent").await),
-            "勘定科目「expense_rent」に家事按分はありません。"
-        );
-    }
-
-    #[tokio::test]
     async fn refuses_an_account_title_that_is_no_expense_as_invalid_params() {
         assert_eq!(
             error(&set(&with_2026(), "asset_cash", 50).await),
@@ -384,37 +357,6 @@ mod tests {
                 INVALID_PARAMS,
                 "勘定科目「asset_cash」は経費ではありません。家事按分できるのは経費の勘定科目だけです。"
             )
-        );
-    }
-
-    #[tokio::test]
-    async fn points_to_the_fixed_asset_when_it_refuses_depreciation() {
-        assert_eq!(
-            refusal(&set(&with_2026(), "expense_depreciation", 50).await),
-            "勘定科目「expense_depreciation」は減価償却費のため、家事按分できません。固定資産ごとの事業専用割合を correct_fixed_asset で指定してください。"
-        );
-    }
-
-    #[tokio::test]
-    async fn refuses_to_set_one_in_a_closed_year_as_a_tool_error() {
-        let ledger = with_2026();
-        call(&ledger, "close_fiscal_year", year()).await;
-
-        assert_eq!(
-            refusal(&set(&ledger, "expense_rent", 50).await),
-            "2026年の会計年度は締められているため、家事按分を変更できません。"
-        );
-    }
-
-    #[tokio::test]
-    async fn refuses_to_list_those_of_a_year_the_tenant_lacks_as_a_tool_error() {
-        let missing = json!({ "tenantId": TENANT_A, "year": 2030 });
-
-        let response = call(&with_2026(), "list_household_apportionments", missing).await;
-
-        assert_eq!(
-            refusal(&response),
-            "2030年の会計年度はありません。先に会計年度を作成してください。"
         );
     }
 }

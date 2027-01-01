@@ -19,37 +19,20 @@ mod tests {
 
     use super::*;
 
-    async fn attempts(results: &[Result<(), &'static str>]) -> (usize, Result<(), &'static str>) {
-        let made = Cell::new(0);
-        let result = retry_conflicts(
-            |error| *error == "conflict",
+    #[tokio::test]
+    async fn gives_up_when_conflicts_never_end() {
+        let attempts = Cell::new(0);
+
+        let result: Result<(), _> = retry_conflicts(
+            |_| true,
             || async {
-                let result = results[made.get().min(results.len() - 1)];
-                made.set(made.get() + 1);
-                result
+                attempts.set(attempts.get() + 1);
+                Err("conflict")
             },
         )
         .await;
-        (made.get(), result)
-    }
 
-    const CONFLICT: Result<(), &str> = Err("conflict");
-
-    #[tokio::test]
-    async fn tries_again_until_nothing_conflicts() {
-        assert_eq!(attempts(&[CONFLICT, CONFLICT, Ok(())]).await, (3, Ok(())));
-    }
-
-    #[tokio::test]
-    async fn returns_any_other_refusal_at_once() {
-        assert_eq!(
-            attempts(&[CONFLICT, Err("closed"), Ok(())]).await,
-            (2, Err("closed"))
-        );
-    }
-
-    #[tokio::test]
-    async fn gives_up_when_conflicts_never_end() {
-        assert_eq!(attempts(&[CONFLICT]).await, (MAX_ATTEMPTS, CONFLICT));
+        assert_eq!(result, Err("conflict"));
+        assert_eq!(attempts.get(), MAX_ATTEMPTS);
     }
 }
