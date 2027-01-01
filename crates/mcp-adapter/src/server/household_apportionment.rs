@@ -36,8 +36,7 @@ struct HouseholdApportionmentParams {
     year: i32,
     /// The expense account title, by the ID list_account_titles returns.
     account_title_id: String,
-    /// 事業専用割合: the percent of the expense that is for the business, an integer from 0 to 100.
-    /// 100 stops splitting it.
+    /// The percent that is for the business. 100 stops sharing the expense.
     #[schemars(range(min = 0, max = 100))]
     business_share: u64,
 }
@@ -45,7 +44,7 @@ struct HouseholdApportionmentParams {
 #[tool_router(router = household_apportionment_router, vis = "pub(super)")]
 impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServer<L, D> {
     #[tool(
-        description = "Set the household apportionment (家事按分) of one expense account title in an open fiscal year: its business share (事業専用割合), such as for rent or a phone plan partly for the household. A fiscal year has one for each expense, and setting it again replaces it. Record the expense's whole amount with record_transaction: the household part of its balance over the year is moved to 事業主貸 by the year's one system transaction dated December 31, which follows every later change to the household apportionments and to the expenses' transactions. The business part is rounded up to the yen. Do not use it for an expense whose transactions already leave out the household part. An expense with none is wholly business, and a new fiscal year starts with none. 減価償却費 is refused: a fixed asset has a business share of its own."
+        description = "Set the business share (事業専用割合) of an expense account title shared with the household (家事按分) in an open fiscal year. The household part is moved to 事業主貸 automatically, so record the expense's whole amount, not the business part alone."
     )]
     async fn set_household_apportionment(
         &self,
@@ -92,7 +91,7 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
     }
 
     #[tool(
-        description = "List the household apportionments (家事按分) of a fiscal year: the business share (事業専用割合), in percent, of each expense account title that has one. The amounts moved to 事業主貸 are in the system transaction dated December 31, which list_transactions returns."
+        description = "List the expense account titles shared with the household (家事按分) in a fiscal year, each with its business share (事業専用割合)."
     )]
     async fn list_household_apportionments(
         &self,

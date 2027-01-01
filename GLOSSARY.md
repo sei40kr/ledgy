@@ -69,7 +69,7 @@ The whole percent of a **Fixed Asset**'s use, or of an expense **Account Title**
 _Avoid_: Ratio, rate, business percentage
 
 **Household Apportionment**:
-The **Business Share** of one expense **Account Title** in a **Fiscal Year** (家事按分). A Fiscal Year has at most one for each Account Title, and Ledgy moves the household part of them all to 事業主貸 by one **System Transaction** dated its last day.
+The **Business Share** of one expense **Account Title** in a **Fiscal Year** (家事按分). Ledgy moves the household part to 事業主貸 by a **System Transaction**.
 _Avoid_: Allocation, proration, private use adjustment
 
 **Depreciation**:
@@ -77,7 +77,7 @@ The part of a **Fixed Asset**'s cost a **Fiscal Year** expenses (減価償却費
 _Avoid_: Amortization, write-down
 
 **Concurrency Version**:
-A number that every write to a **Fiscal Year**, a **System Transaction**, a monthly summary, or the register of **Fixed Assets** moves on, so that a write computed from an older one is refused. It is no history: nothing keeps what an earlier one held.
+A number that every write to what is stored moves on, so that a write computed from an older one is refused. It keeps no history, unlike a **Revision**.
 _Avoid_: Revision, version number
 
 **Revision**:
