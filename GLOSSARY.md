@@ -65,8 +65,12 @@ How a **Fixed Asset**'s cost becomes expense: 定額法 or 定率法 over its us
 _Avoid_: Schedule, plan
 
 **Business Share**:
-The whole percent of a **Fixed Asset**'s use that is business (事業専用割合). The rest of its **Depreciation** is booked to 事業主貸.
+The whole percent of a **Fixed Asset**'s use, or of an expense **Account Title**'s **Balance** over a **Fiscal Year**, that is business (事業専用割合). The rest is booked to 事業主貸.
 _Avoid_: Ratio, rate, business percentage
+
+**Household Apportionment**:
+A **Fiscal Year**'s setting for the expenses it shares with the household (家事按分): a **Business Share** for each such expense **Account Title**. Ledgy moves the household part to 事業主貸 by one **System Transaction** dated the Fiscal Year's last day.
+_Avoid_: Allocation, proration, private use adjustment
 
 **Depreciation**:
 The part of a **Fixed Asset**'s cost a **Fiscal Year** expenses (減価償却費), computed from the register alone. It is booked as one **System Transaction** dated the Fiscal Year's last day, made when the Fiscal Year is created and following every change to the register while it is open.

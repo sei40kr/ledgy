@@ -70,6 +70,7 @@ pub(crate) async fn chart_rows<B: Books>(
         .ok_or(E::FiscalYearNotFound(FiscalYearNotFoundError { id: year }))?;
     let own = books.own_items().await.map_err(E::Storage)?;
     let summaries = books.monthly_summaries().await.map_err(E::Storage)?;
+    let summaries: Vec<_> = summaries.into_iter().map(|summary| summary.value).collect();
     let mut own_titles: Vec<_> = own
         .account_titles
         .into_iter()

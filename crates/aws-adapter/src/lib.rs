@@ -9,10 +9,13 @@ mod transactions;
 
 pub use tenants::CognitoTenantDirectory;
 
+use std::collections::BTreeMap;
+
 use application::ports::{
     AddError, Books, CreateError, DepreciationEntry, FiscalYearCreation, FixedAssetRegisterWrite,
-    Ledger, OwnItem, OwnItems, RenameError, SignedRequest, StorageError, Stored, StoredFile,
-    TransactionPage, TransactionQuery, TransactionWrite, UpdateError, Versioned, WriteError,
+    HouseholdApportionmentEntry, Ledger, OwnItem, OwnItems, RenameError, SignedRequest,
+    StorageError, Stored, StoredFile, TransactionPage, TransactionQuery, TransactionWrite,
+    UpdateError, Versioned, WriteError,
 };
 use application::principal::TenantAccess;
 use aws_sdk_dynamodb::config::Credentials;
@@ -149,17 +152,30 @@ impl Books for DynamoDbBooks {
         read: &Versioned<FiscalYear>,
         updated: &FiscalYear,
     ) -> Result<(), UpdateError> {
-        let item = fiscal_years::item(&self.tenant_id, updated, read.version.next());
-        let (condition, values) = unchanged_since(read.version);
-        let put = Put::builder()
-            .table_name(&self.table_name)
-            .set_item(Some(item))
-            .condition_expression(condition)
-            .set_expression_attribute_values(values)
-            .build()
+        let put = self
+            .year_put(read, updated)
             .map_err(|error| UpdateError::Storage(storage_error(error)))?;
-        self.update_if_unchanged(TransactWriteItem::builder().put(put).build())
-            .await
+        self.update_if_unchanged(put).await
+    }
+
+    async fn update_household_apportionment(
+        &self,
+        read: &Versioned<FiscalYear>,
+        updated: &FiscalYear,
+        entry: &HouseholdApportionmentEntry,
+    ) -> Result<(), UpdateError> {
+        let actions = || {
+            let put = (self.year_put(read, updated)?, Some(WriteError::Conflict));
+            let mut actions = vec![put];
+            let change = self.household_apportionment_change(entry);
+            let changes = change.as_slice();
+            actions.extend(self.system_actions(&[], changes, &entry.summary_versions)?);
+            Ok(actions)
+        };
+        self.apply(actions()).await.map_err(|error| match error {
+            WriteError::Storage(error) => UpdateError::Storage(error),
+            _ => UpdateError::Conflict,
+        })
     }
 
     async fn account_titles(&self) -> Result<Vec<AccountTitle>, StorageError> {
@@ -289,13 +305,21 @@ impl Books for DynamoDbBooks {
         self.live_page(query).await
     }
 
-    async fn monthly_summaries(&self) -> Result<Vec<MonthlySummary>, StorageError> {
+    async fn monthly_summaries(&self) -> Result<Vec<Versioned<MonthlySummary>>, StorageError> {
         let items = self.query(transactions::SUMMARIES_PREFIX).await?;
         items.iter().map(transactions::summary).collect()
     }
 
     async fn write_transaction(&self, write: &TransactionWrite) -> Result<(), WriteError> {
         self.write(write).await
+    }
+
+    async fn system_transaction(
+        &self,
+        year: FiscalYearId,
+        source: &SystemTransactionSource,
+    ) -> Result<Versioned<Option<TransactionContent>>, StorageError> {
+        self.stored_system_transaction(year, source).await
     }
 
     async fn set_system_transaction(
@@ -432,7 +456,7 @@ impl DynamoDbBooks {
             ),
             self.next_register_version(creation.register_version)?,
         ];
-        actions.extend(self.system_actions(&[], change.as_slice())?);
+        actions.extend(self.system_actions(&[], change.as_slice(), &BTreeMap::new())?);
         Ok(actions)
     }
 
@@ -456,6 +480,22 @@ impl DynamoDbBooks {
                     CreateError::Storage(storage_error(error))
                 }
             })
+    }
+
+    fn year_put(
+        &self,
+        read: &Versioned<FiscalYear>,
+        updated: &FiscalYear,
+    ) -> Result<TransactWriteItem, BuildError> {
+        let item = fiscal_years::item(&self.tenant_id, updated, read.version.next());
+        let (condition, values) = unchanged_since(read.version);
+        let put = Put::builder()
+            .table_name(&self.table_name)
+            .set_item(Some(item))
+            .condition_expression(condition)
+            .set_expression_attribute_values(values)
+            .build()?;
+        Ok(TransactWriteItem::builder().put(put).build())
     }
 
     fn year_unchanged(
@@ -1124,6 +1164,19 @@ mod tests {
                     .build(),
             )
         }
+    }
+
+    pub(crate) fn keys(actions: &[TransactWriteItem]) -> Vec<String> {
+        let sk = |action: &TransactWriteItem| {
+            let item = match (action.put(), action.update(), action.condition_check()) {
+                (Some(put), _, _) => put.item(),
+                (_, Some(update), _) => update.key(),
+                (_, _, Some(check)) => check.key(),
+                _ => unreachable!("{action:?}"),
+            };
+            item["sk"].as_s().unwrap().clone()
+        };
+        actions.iter().map(sk).collect()
     }
 
     pub(crate) fn committed() -> TransactWriteItemsOutput {

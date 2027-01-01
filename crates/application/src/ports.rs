@@ -72,6 +72,15 @@ pub trait Books: Send + Sync {
         updated: &FiscalYear,
     ) -> impl Future<Output = Result<(), UpdateError>> + Send;
 
+    /// Replaces the stored year `read` with `updated`, the same year under
+    /// another household apportionment, and applies `entry` with it.
+    fn update_household_apportionment(
+        &self,
+        read: &Versioned<FiscalYear>,
+        updated: &FiscalYear,
+        entry: &HouseholdApportionmentEntry,
+    ) -> impl Future<Output = Result<(), UpdateError>> + Send;
+
     /// The tenant's own account titles that are not deleted, in no particular
     /// order. The standard ones are not stored.
     fn account_titles(
@@ -204,13 +213,19 @@ pub trait Books: Send + Sync {
     /// Every monthly summary of the tenant, in no particular order.
     fn monthly_summaries(
         &self,
-    ) -> impl Future<Output = Result<Vec<MonthlySummary>, StorageError>> + Send;
+    ) -> impl Future<Output = Result<Vec<Versioned<MonthlySummary>>, StorageError>> + Send;
 
     /// Applies `write` all at once, or nothing of it.
     fn write_transaction(
         &self,
         write: &TransactionWrite,
     ) -> impl Future<Output = Result<(), WriteError>> + Send;
+
+    fn system_transaction(
+        &self,
+        year: FiscalYearId,
+        source: &SystemTransactionSource,
+    ) -> impl Future<Output = Result<Versioned<Option<TransactionContent>>, StorageError>> + Send;
 
     /// Makes `content`, dated in `year`, the content of the system transaction
     /// made from `source` in `year`, or leaves the source without one when
@@ -367,6 +382,14 @@ pub struct DepreciationEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HouseholdApportionmentEntry {
+    pub year: FiscalYearId,
+    pub read: Versioned<Option<TransactionContent>>,
+    pub content: Option<TransactionContent>,
+    pub summary_versions: BTreeMap<Month, ConcurrencyVersion>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FiscalYearCreation {
     pub register_version: ConcurrencyVersion,
     pub depreciation_entry: DepreciationEntry,
@@ -465,6 +488,7 @@ pub struct TransactionWrite {
     pub years: Vec<Versioned<OpenFiscalYear>>,
     pub summary_deltas: BTreeMap<Month, AccountTitleTotals>,
     pub references: ReferenceChanges,
+    pub household_apportionment_entries: Vec<HouseholdApportionmentEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

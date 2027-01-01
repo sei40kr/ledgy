@@ -23,6 +23,10 @@ impl Month {
         }
     }
 
+    pub fn all_of(year: FiscalYearId) -> impl Iterator<Item = Self> {
+        (1..=12).map(move |month| Self { year, month })
+    }
+
     pub fn year(self) -> i32 {
         self.year.year()
     }
@@ -80,6 +84,27 @@ pub fn summary_deltas(
             }
         }
     }
+    without_zeros(deltas)
+}
+
+pub fn merged_deltas(
+    writes: impl IntoIterator<Item = BTreeMap<Month, AccountTitleTotals>>,
+) -> BTreeMap<Month, AccountTitleTotals> {
+    let mut merged: BTreeMap<Month, AccountTitleTotals> = BTreeMap::new();
+    for (month, totals) in writes.into_iter().flatten() {
+        let month = merged.entry(month).or_default();
+        for (id, delta) in totals {
+            let totals = month.entry(id).or_default();
+            totals.debit += delta.debit;
+            totals.credit += delta.credit;
+        }
+    }
+    without_zeros(merged)
+}
+
+fn without_zeros(
+    mut deltas: BTreeMap<Month, AccountTitleTotals>,
+) -> BTreeMap<Month, AccountTitleTotals> {
     for totals in deltas.values_mut() {
         totals.retain(|_, side_totals| *side_totals != SideTotals::default());
     }
@@ -199,5 +224,33 @@ mod tests {
                 totals(&[("消耗品費", -1_000, 0), ("現金", 0, -1_000)])
             )])
         );
+    }
+
+    #[test]
+    fn merges_the_deltas_of_two_writes_and_drops_what_they_cancel_out() {
+        let bought = content(
+            date(2026, 1, 31),
+            vec![journal(&supplies(), &cash(), 1_000)],
+        );
+        let returned = content(date(2026, 1, 5), vec![journal(&cash(), &supplies(), 300)]);
+        let moved = content(date(2026, 2, 1), vec![journal(&supplies(), &cash(), 1_000)]);
+
+        let both = merged_deltas([
+            summary_deltas(None, Some(&bought)),
+            summary_deltas(None, Some(&returned)),
+        ]);
+        let undone = merged_deltas([
+            summary_deltas(None, Some(&bought)),
+            summary_deltas(Some(&bought), Some(&moved)),
+        ]);
+
+        assert_eq!(
+            both,
+            BTreeMap::from([(
+                month(2026, 1),
+                totals(&[("消耗品費", 1_000, 300), ("現金", 300, 1_000)])
+            )])
+        );
+        assert_eq!(undone, summary_deltas(None, Some(&moved)));
     }
 }
