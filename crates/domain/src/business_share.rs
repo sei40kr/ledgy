@@ -19,7 +19,7 @@ impl BusinessShare {
         self.0
     }
 
-    pub fn of_rounded_up(self, amount: i64) -> i64 {
+    pub fn business_part_of(self, amount: i64) -> i64 {
         let hundredths = i128::from(amount) * i128::from(self.0);
         i64::try_from((hundredths + 99) / 100).expect("a share of an amount is at most the amount")
     }
@@ -46,7 +46,7 @@ mod tests {
     }
 
     #[test]
-    fn rounds_its_part_of_an_amount_up_to_the_yen() {
+    fn rounds_the_business_part_up_to_the_yen() {
         let cases = [
             (101, 50, 51),
             (100, 50, 50),
@@ -56,7 +56,11 @@ mod tests {
         ];
         for (amount, percent, part) in cases {
             let share = BusinessShare::new(percent).unwrap();
-            assert_eq!(share.of_rounded_up(amount), part, "{percent}% of {amount}");
+            assert_eq!(
+                share.business_part_of(amount),
+                part,
+                "{percent}% of {amount}"
+            );
         }
     }
 }

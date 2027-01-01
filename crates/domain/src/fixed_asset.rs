@@ -575,7 +575,7 @@ pub fn depreciation(asset: &FixedAsset, year: FiscalYearId) -> Option<Depreciati
     if shown.amount == 0 && closing_book_value == 0 {
         return None;
     }
-    let business_amount = content.business_share.of_rounded_up(shown.amount);
+    let business_amount = content.business_share.business_part_of(shown.amount);
     let mut asset_at_year_end = asset.clone();
     asset_at_year_end.content.disposed_on = content
         .disposed_on

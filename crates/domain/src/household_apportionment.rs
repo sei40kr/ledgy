@@ -57,7 +57,7 @@ impl HouseholdApportionment {
 
     fn household_part_of(&self, balance: Balance) -> i64 {
         let balance = balance.value().max(0);
-        balance - self.business_share.of_rounded_up(balance)
+        balance - self.business_share.business_part_of(balance)
     }
 }
 
