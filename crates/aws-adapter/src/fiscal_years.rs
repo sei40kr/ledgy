@@ -86,7 +86,7 @@ pub(crate) fn parse(item: &Item) -> Result<FiscalYear, StorageError> {
     if item.contains_key("household_apportionments") {
         for apportionment in list(item, "household_apportionments")? {
             year.set_household_apportionment(household_apportionment(item, apportionment)?)
-                .map_err(|_| malformed(item, "too many expenses are split"))?;
+                .map_err(|_| malformed(item, "too many household apportionments"))?;
         }
     }
     let mut year = FiscalYear::Open(year);

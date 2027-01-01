@@ -22,7 +22,7 @@ pub struct HouseholdApportionment {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HouseholdApportionmentError {
     DepreciationExpense { id: ExpenseAccountTitleId },
-    WhollyBusiness { id: ExpenseAccountTitleId },
+    NoHouseholdPart { id: ExpenseAccountTitleId },
 }
 
 impl HouseholdApportionment {
@@ -42,7 +42,7 @@ impl HouseholdApportionment {
         business_share: BusinessShare,
     ) -> Result<Self, HouseholdApportionmentError> {
         if business_share.percent() == 100 {
-            return Err(HouseholdApportionmentError::WhollyBusiness { id: expense_id });
+            return Err(HouseholdApportionmentError::NoHouseholdPart { id: expense_id });
         }
         Ok(Self {
             expense_id,
@@ -120,7 +120,7 @@ pub fn household_apportionment_entry<'a>(
         .expect("a fiscal year is in chrono's range");
     let (partners, tags, documents) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let content = TransactionContent::new(last_day, lines, partners, tags, documents)
-        .expect("each line balances, and a year splits no more expenses than lines allowed");
+        .expect("each line balances, and a year apportions no more expenses than lines allowed");
     Ok(Some(content))
 }
 
@@ -291,7 +291,7 @@ mod tests {
     }
 
     #[test]
-    fn splits_each_expense_by_its_own_share() {
+    fn apportions_each_expense_by_its_own_share() {
         let totals = spent(&[(rent(), 10_000), (supplies(), 800)]);
 
         let entry = entry(&[(rent(), 60), (supplies(), 25)], &totals)
@@ -326,7 +326,7 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_year_that_splits_an_expense_missing_from_the_account_titles() {
+    fn refuses_a_year_that_apportions_an_expense_missing_from_the_account_titles() {
         let year = year(&[(rent(), 60)]);
 
         let refused = household_apportionment_entry(&year, &[expense(supplies())], []);
@@ -357,7 +357,7 @@ mod tests {
     }
 
     #[test]
-    fn refuses_an_expense_that_is_wholly_business() {
+    fn refuses_a_business_share_of_100_percent() {
         let rent = expense(rent());
 
         let refused = HouseholdApportionment::new(&rent, share(100));
@@ -365,7 +365,7 @@ mod tests {
         let id = rent.id().clone();
         assert_eq!(
             refused,
-            Err(HouseholdApportionmentError::WhollyBusiness { id })
+            Err(HouseholdApportionmentError::NoHouseholdPart { id })
         );
     }
 }

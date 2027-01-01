@@ -1716,7 +1716,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn records_a_split_expense_with_its_entry_while_every_summary_is_as_read() {
+    async fn records_an_apportioned_expense_with_its_entry_while_every_summary_is_as_read() {
         let sent = Transactions::default();
         let books = books(&[&finding(None), &transact(&sent).then_output(committed)]).await;
         let mut write = creation();
@@ -1782,7 +1782,7 @@ mod tests {
         assert_eq!(december["version"], n(1));
     }
 
-    async fn write_split_expense(rules: &[&Rule]) -> Result<(), WriteError> {
+    async fn write_apportioned_expense(rules: &[&Rule]) -> Result<(), WriteError> {
         let mut write = creation();
         write.household_apportionment_entries = vec![entry_read_when_only_january_had_a_version()];
         books(rules).await.write_transaction(&write).await
@@ -1798,7 +1798,7 @@ mod tests {
     async fn sends_nothing_when_the_system_transaction_is_not_the_one_the_entry_read() {
         let changed = finding(Some(system_item(date(1, 15), true).await));
 
-        let refused = write_split_expense(&[&changed]).await;
+        let refused = write_apportioned_expense(&[&changed]).await;
 
         assert_eq!(refused, Err(WriteError::Conflict));
     }
@@ -1808,7 +1808,7 @@ mod tests {
         let sent = Transactions::default();
         let refusing = transact(&sent).then_error(canceled(failing_at(2)));
 
-        let refused = write_split_expense(&[&finding(None), &refusing]).await;
+        let refused = write_apportioned_expense(&[&finding(None), &refusing]).await;
 
         assert_eq!(refused, Err(WriteError::Conflict));
         assert_eq!(keys(&sent.lock().unwrap()[0])[2], sk(&system_id()));
@@ -1819,7 +1819,7 @@ mod tests {
         let sent = Transactions::default();
         let refusing = transact(&sent).then_error(canceled(failing_at(18)));
 
-        let refused = write_split_expense(&[&finding(None), &refusing]).await;
+        let refused = write_apportioned_expense(&[&finding(None), &refusing]).await;
 
         assert_eq!(refused, Err(WriteError::Conflict));
         assert_eq!(keys(&sent.lock().unwrap()[0])[18], "MS#2026-11");

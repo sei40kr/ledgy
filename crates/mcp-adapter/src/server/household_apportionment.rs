@@ -31,21 +31,21 @@ use super::{
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-struct HouseholdApportionmentParams {
+struct SetHouseholdApportionmentParams {
     /// The tenant (set of books) the year belongs to.
     tenant_id: String,
     /// The calendar year. A sole proprietor's fiscal year runs from January to December.
     year: i32,
     /// The expense account title, by the ID list_account_titles returns.
     account_title_id: String,
-    /// The percent that is for the business.
+    /// The business share (事業専用割合) in percent.
     #[schemars(range(min = 0, max = 99))]
     business_share: u64,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-struct SharedExpenseParams {
+struct HouseholdApportionmentParams {
     /// The tenant (set of books) the year belongs to.
     tenant_id: String,
     /// The calendar year. A sole proprietor's fiscal year runs from January to December.
@@ -57,12 +57,12 @@ struct SharedExpenseParams {
 #[tool_router(router = household_apportionment_router, vis = "pub(super)")]
 impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServer<L, D> {
     #[tool(
-        description = "Set the business share (事業専用割合) of an expense account title shared with the household (家事按分) in an open fiscal year. The household part is moved to 事業主貸 automatically, so record the expense's whole amount, not the business part alone."
+        description = "Set the household apportionment (家事按分) of an expense account title in an open fiscal year. The household part is moved to 事業主貸 automatically, so record the expense's whole amount, not the business part alone."
     )]
     async fn set_household_apportionment(
         &self,
         Extension(parts): Extension<Parts>,
-        Parameters(params): Parameters<HouseholdApportionmentParams>,
+        Parameters(params): Parameters<SetHouseholdApportionmentParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let principal = principal(&parts)?;
         let tenant_id = tenant_id(params.tenant_id)?;
@@ -96,18 +96,18 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
     }
 
     #[tool(
-        description = "Stop sharing an expense account title with the household (家事按分) in an open fiscal year. Its whole amount counts as business again."
+        description = "Delete the household apportionment (家事按分) of an expense account title in an open fiscal year."
     )]
-    async fn remove_household_apportionment(
+    async fn delete_household_apportionment(
         &self,
         Extension(parts): Extension<Parts>,
-        Parameters(params): Parameters<SharedExpenseParams>,
+        Parameters(params): Parameters<HouseholdApportionmentParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let principal = principal(&parts)?;
         let tenant_id = tenant_id(params.tenant_id)?;
         let year = FiscalYearId::new(params.year);
         let id = expense_id(&params.account_title_id)?;
-        let result = change_household_apportionment::remove_household_apportionment(
+        let result = change_household_apportionment::delete_household_apportionment(
             &*self.ledger,
             &principal,
             &tenant_id,
@@ -117,16 +117,14 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
         .await;
         let id = AccountTitleId::Expense(id);
         match result {
-            Ok(()) => answer(json!({ "accountTitleId": id.to_string(), "removed": true })),
-            Err(error) => refusal("remove_household_apportionment", error, |_| {
-                format!("勘定科目「{id}」は家事按分されていません。")
+            Ok(()) => answer(json!({ "accountTitleId": id.to_string(), "deleted": true })),
+            Err(error) => refusal("delete_household_apportionment", error, |_| {
+                format!("勘定科目「{id}」に家事按分はありません。")
             }),
         }
     }
 
-    #[tool(
-        description = "List the expense account titles shared with the household (家事按分) in a fiscal year, each with its business share (事業専用割合)."
-    )]
+    #[tool(description = "List the household apportionments (家事按分) of a fiscal year.")]
     async fn list_household_apportionments(
         &self,
         Extension(parts): Extension<Parts>,
@@ -233,7 +231,7 @@ fn set_refusal(error: SetHouseholdApportionmentError) -> String {
             "勘定科目「{}」は減価償却費のため、家事按分できません。固定資産ごとの事業専用割合を correct_fixed_asset で指定してください。",
             AccountTitleId::Expense(id)
         ),
-        E::Invalid(Invalid::WhollyBusiness { .. }) => "事業専用割合が100%の経費は、家事按分できません。家事按分をやめるには remove_household_apportionment を使ってください。".to_owned(),
+        E::Invalid(Invalid::NoHouseholdPart { .. }) => "事業専用割合が100%の経費は、家事按分できません。設定済みの家事按分は delete_household_apportionment で削除してください。".to_owned(),
         E::TooMany(error) => format!(
             "家事按分する勘定科目は{MAX_LINES}科目までです（{}科目になります）。",
             error.count
@@ -282,7 +280,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn splits_an_expense_recorded_after_its_share_is_set() {
+    async fn apportions_an_expense_recorded_after_its_share_is_set() {
         let ledger = with_2026();
         let set = answer(
             &call(
@@ -342,39 +340,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn points_to_the_removal_when_it_refuses_a_share_of_100() {
+    async fn points_to_the_deletion_when_it_refuses_a_share_of_100() {
         assert_eq!(
             refusal(&set(&with_2026(), "expense_rent", 100).await),
-            "事業専用割合が100%の経費は、家事按分できません。家事按分をやめるには remove_household_apportionment を使ってください。"
+            "事業専用割合が100%の経費は、家事按分できません。設定済みの家事按分は delete_household_apportionment で削除してください。"
         );
     }
 
-    async fn remove(ledger: &InMemoryLedger, account_title_id: &str) -> Value {
+    async fn delete(ledger: &InMemoryLedger, account_title_id: &str) -> Value {
         let arguments =
             json!({ "tenantId": TENANT_A, "year": 2026, "accountTitleId": account_title_id });
-        call(ledger, "remove_household_apportionment", arguments).await
+        call(ledger, "delete_household_apportionment", arguments).await
     }
 
     #[tokio::test]
-    async fn lists_an_expense_no_more_once_it_is_removed() {
+    async fn lists_one_no_more_once_it_is_deleted() {
         let ledger = with_2026();
         set(&ledger, "expense_rent", 60).await;
 
-        let removed = answer(&remove(&ledger, "expense_rent").await);
+        let deleted = answer(&delete(&ledger, "expense_rent").await);
 
         assert_eq!(
-            removed,
-            json!({ "accountTitleId": "expense_rent", "removed": true })
+            deleted,
+            json!({ "accountTitleId": "expense_rent", "deleted": true })
         );
         let listed = answer(&call(&ledger, "list_household_apportionments", year()).await);
         assert_eq!(listed, json!({ "householdApportionments": [] }));
     }
 
     #[tokio::test]
-    async fn refuses_to_remove_an_expense_that_is_not_shared_as_a_tool_error() {
+    async fn refuses_to_delete_one_the_year_does_not_have_as_a_tool_error() {
         assert_eq!(
-            refusal(&remove(&with_2026(), "expense_rent").await),
-            "勘定科目「expense_rent」は家事按分されていません。"
+            refusal(&delete(&with_2026(), "expense_rent").await),
+            "勘定科目「expense_rent」に家事按分はありません。"
         );
     }
 

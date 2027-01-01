@@ -24,11 +24,11 @@ pub(crate) enum EntryError {
     Storage(StorageError),
 }
 
-pub(crate) fn splits_any(
+pub(crate) fn apportions_any(
     year: &OpenFiscalYear,
     deltas: &BTreeMap<Month, AccountTitleTotals>,
 ) -> bool {
-    let split: BTreeSet<_> = year
+    let apportioned: BTreeSet<_> = year
         .household_apportionments()
         .iter()
         .map(|apportionment| AccountTitleId::Expense(apportionment.expense_id().clone()))
@@ -36,7 +36,7 @@ pub(crate) fn splits_any(
     deltas
         .iter()
         .filter(|(month, _)| month.fiscal_year() == year.id())
-        .any(|(_, totals)| totals.keys().any(|id| split.contains(id)))
+        .any(|(_, totals)| totals.keys().any(|id| apportioned.contains(id)))
 }
 
 pub(crate) async fn entry<B: Books>(

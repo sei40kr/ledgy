@@ -271,7 +271,7 @@ impl OpenFiscalYear {
         Ok(())
     }
 
-    pub fn remove_household_apportionment(
+    pub fn delete_household_apportionment(
         &mut self,
         expense_id: &ExpenseAccountTitleId,
     ) -> Result<(), HouseholdApportionmentNotFoundError> {
@@ -476,7 +476,7 @@ mod tests {
     }
 
     #[test]
-    fn splits_no_more_expenses_than_a_transaction_has_lines() {
+    fn apportions_no_more_expenses_than_a_transaction_has_lines() {
         let mut year = year();
         for n in 0..MAX_LINES {
             year.set_household_apportionment(apportionment(n, 50))
@@ -498,25 +498,25 @@ mod tests {
     }
 
     #[test]
-    fn removes_the_household_apportionment_of_one_expense_alone() {
+    fn deletes_the_household_apportionment_of_one_expense_alone() {
         let mut year = year();
         for n in [1, 2] {
             year.set_household_apportionment(apportionment(n, 60))
                 .unwrap();
         }
 
-        let removed = year.remove_household_apportionment(apportionment(1, 60).expense_id());
+        let deleted = year.delete_household_apportionment(apportionment(1, 60).expense_id());
 
-        assert_eq!(removed, Ok(()));
+        assert_eq!(deleted, Ok(()));
         assert_eq!(year.household_apportionments(), [apportionment(2, 60)]);
     }
 
     #[test]
-    fn refuses_to_remove_a_household_apportionment_it_does_not_have() {
+    fn refuses_to_delete_a_household_apportionment_it_does_not_have() {
         let mut year = year();
         let expense_id = apportionment(1, 60).expense_id().clone();
 
-        let refused = year.remove_household_apportionment(&expense_id);
+        let refused = year.delete_household_apportionment(&expense_id);
 
         assert_eq!(
             refused,

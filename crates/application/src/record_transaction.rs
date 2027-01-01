@@ -26,7 +26,7 @@ use crate::change_partner::PartnerNotFoundError;
 use crate::change_tag::TagNotFoundError;
 use crate::download_supporting_document::SupportingDocumentNotFoundError;
 use crate::household_apportionment::{
-    EntryError, HouseholdApportionmentNotBookableError, entry, splits_any,
+    EntryError, HouseholdApportionmentNotBookableError, apportions_any, entry,
 };
 use crate::ports::{
     Books, ConflictError, Ledger, OwnItems, StorageError, TransactionWrite, WriteError,
@@ -310,7 +310,7 @@ async fn change<B: Books>(
     let references = reference_changes(previous, next);
     let mut household_apportionment_entries = Vec::new();
     for year in &years {
-        if splits_any(year, &summary_deltas) {
+        if apportions_any(year, &summary_deltas) {
             let entry = entry(books, year, &summary_deltas)
                 .await
                 .map_err(|error| match error {
