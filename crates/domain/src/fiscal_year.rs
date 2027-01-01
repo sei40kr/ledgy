@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 
 use crate::concurrency::{ConcurrencyVersion, Versioned};
 use crate::household_apportionment::HouseholdApportionment;
-use crate::ids::{FiscalYearId, UserId};
+use crate::ids::{ExpenseAccountTitleId, FiscalYearId, UserId};
 use crate::spelling::spellings;
 use crate::transaction::MAX_LINES;
 
@@ -92,6 +92,11 @@ pub struct FiscalYearClosedError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TooManyHouseholdApportionmentsError {
     pub count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HouseholdApportionmentNotFoundError {
+    pub expense_id: ExpenseAccountTitleId,
 }
 
 /// The fiscal year is open, so it cannot be reopened.
@@ -258,12 +263,25 @@ impl OpenFiscalYear {
         apportionments.retain(|other| other.expense_id() != apportionment.expense_id());
         apportionments.push(apportionment);
         apportionments.sort_by(|a, b| a.expense_id().cmp(b.expense_id()));
-        let splitting = apportionments.iter().filter(|a| a.has_household_part());
-        let count = splitting.count();
+        let count = apportionments.len();
         if count > MAX_LINES {
             return Err(TooManyHouseholdApportionmentsError { count });
         }
         self.household_apportionments = apportionments;
+        Ok(())
+    }
+
+    pub fn remove_household_apportionment(
+        &mut self,
+        expense_id: &ExpenseAccountTitleId,
+    ) -> Result<(), HouseholdApportionmentNotFoundError> {
+        let mut apportionments = self.household_apportionments.iter();
+        let index = apportionments
+            .position(|apportionment| apportionment.expense_id() == expense_id)
+            .ok_or_else(|| HouseholdApportionmentNotFoundError {
+                expense_id: expense_id.clone(),
+            })?;
+        self.household_apportionments.remove(index);
         Ok(())
     }
 }
@@ -421,6 +439,7 @@ mod tests {
             ExpenseAccountTitleId::new(id),
             BusinessShare::new(percent).unwrap(),
         )
+        .unwrap()
     }
 
     #[test]
@@ -473,12 +492,35 @@ mod tests {
         );
         assert_eq!(year, full);
         assert_eq!(
-            year.set_household_apportionment(apportionment(MAX_LINES, 100)),
-            Ok(())
-        );
-        assert_eq!(
             year.set_household_apportionment(apportionment(0, 40)),
             Ok(())
+        );
+    }
+
+    #[test]
+    fn removes_the_household_apportionment_of_one_expense_alone() {
+        let mut year = year();
+        for n in [1, 2] {
+            year.set_household_apportionment(apportionment(n, 60))
+                .unwrap();
+        }
+
+        let removed = year.remove_household_apportionment(apportionment(1, 60).expense_id());
+
+        assert_eq!(removed, Ok(()));
+        assert_eq!(year.household_apportionments(), [apportionment(2, 60)]);
+    }
+
+    #[test]
+    fn refuses_to_remove_a_household_apportionment_it_does_not_have() {
+        let mut year = year();
+        let expense_id = apportionment(1, 60).expense_id().clone();
+
+        let refused = year.remove_household_apportionment(&expense_id);
+
+        assert_eq!(
+            refused,
+            Err(HouseholdApportionmentNotFoundError { expense_id })
         );
     }
 }

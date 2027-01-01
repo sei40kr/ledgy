@@ -126,7 +126,8 @@ fn household_apportionment(
     };
     let business_share = BusinessShare::new(number(stored, "business_share")?)
         .map_err(|_| malformed(item, "a business share is over 100"))?;
-    Ok(HouseholdApportionment::restored(expense_id, business_share))
+    HouseholdApportionment::restored(expense_id, business_share)
+        .map_err(|_| malformed(item, "a household apportionment leaves no household part"))
 }
 
 fn closing_record(item: &Item, record: &Item) -> Result<ClosingRecord, StorageError> {

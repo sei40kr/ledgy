@@ -31,7 +31,6 @@ pub(crate) fn splits_any(
     let split: BTreeSet<_> = year
         .household_apportionments()
         .iter()
-        .filter(|apportionment| apportionment.has_household_part())
         .map(|apportionment| AccountTitleId::Expense(apportionment.expense_id().clone()))
         .collect();
     deltas

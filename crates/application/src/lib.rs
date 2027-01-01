@@ -3,6 +3,7 @@ pub mod book_depreciation;
 pub mod change_account_title;
 pub mod change_fiscal_year;
 pub mod change_fixed_asset;
+pub mod change_household_apportionment;
 pub mod change_partner;
 pub mod change_tag;
 pub mod change_transaction;
@@ -34,7 +35,6 @@ pub mod principal;
 pub mod record_transaction;
 pub mod register_fixed_asset;
 mod retry;
-pub mod set_household_apportionment;
 #[cfg(test)]
 mod system_transaction;
 pub mod trial_balance;

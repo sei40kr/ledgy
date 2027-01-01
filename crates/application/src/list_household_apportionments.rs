@@ -32,10 +32,10 @@ pub async fn list_household_apportionments<L: Ledger>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::change_household_apportionment::tests::{close_2026, expense_id, set_share};
     use crate::fakes::InMemoryLedger;
     use crate::fixtures::{TENANT_A, TENANT_B, tenant};
     use crate::record_transaction::tests::{alice, ledger};
-    use crate::set_household_apportionment::tests::{close_2026, expense_id, set_share};
 
     async fn list(
         ledger: &InMemoryLedger,

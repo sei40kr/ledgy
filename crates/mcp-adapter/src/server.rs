@@ -233,6 +233,7 @@ mod tests {
                 "record_transaction",
                 "register_fixed_asset",
                 "register_supporting_document",
+                "remove_household_apportionment",
                 "rename_account_title",
                 "rename_partner",
                 "rename_tag",

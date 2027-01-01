@@ -20,27 +20,34 @@ pub struct HouseholdApportionment {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DepreciationExpenseError {
-    pub id: ExpenseAccountTitleId,
+pub enum HouseholdApportionmentError {
+    DepreciationExpense { id: ExpenseAccountTitleId },
+    WhollyBusiness { id: ExpenseAccountTitleId },
 }
 
 impl HouseholdApportionment {
     pub fn new(
         expense: &Expense,
         business_share: BusinessShare,
-    ) -> Result<Self, DepreciationExpenseError> {
+    ) -> Result<Self, HouseholdApportionmentError> {
         let id = expense.id().clone();
         if expense.line() == ExpenseLine::DepreciationExpense {
-            return Err(DepreciationExpenseError { id });
+            return Err(HouseholdApportionmentError::DepreciationExpense { id });
         }
-        Ok(Self::restored(id, business_share))
+        Self::restored(id, business_share)
     }
 
-    pub fn restored(expense_id: ExpenseAccountTitleId, business_share: BusinessShare) -> Self {
-        Self {
+    pub fn restored(
+        expense_id: ExpenseAccountTitleId,
+        business_share: BusinessShare,
+    ) -> Result<Self, HouseholdApportionmentError> {
+        if business_share.percent() == 100 {
+            return Err(HouseholdApportionmentError::WhollyBusiness { id: expense_id });
+        }
+        Ok(Self {
             expense_id,
             business_share,
-        }
+        })
     }
 
     pub fn expense_id(&self) -> &ExpenseAccountTitleId {
@@ -49,10 +56,6 @@ impl HouseholdApportionment {
 
     pub fn business_share(&self) -> BusinessShare {
         self.business_share
-    }
-
-    pub fn has_household_part(&self) -> bool {
-        self.business_share.percent() < 100
     }
 
     fn household_part_of(&self, balance: Balance) -> i64 {
@@ -210,7 +213,6 @@ mod tests {
             (101, 50, 50),
             (1, 1, 0),
             (100, 0, 100),
-            (100, 100, 0),
             (0, 60, 0),
             (MAX_SAFE_YEN, 0, MAX_SAFE_YEN),
         ];
@@ -303,17 +305,6 @@ mod tests {
     }
 
     #[test]
-    fn leaves_out_an_expense_that_is_wholly_business() {
-        let totals = spent(&[(rent(), 10_000), (supplies(), 800)]);
-
-        let entry = entry(&[(rent(), 60), (supplies(), 100)], &totals)
-            .unwrap()
-            .unwrap();
-
-        assert_eq!(credited(&entry), [(rent().id(), 4_000)]);
-    }
-
-    #[test]
     fn credits_an_expense_at_its_default_tax_category() {
         let own = own_expense(ExpenseLine::OtherExpenses, PurchaseTaxCategory::Taxable8);
         let own = AccountTitle::Expense(own);
@@ -360,8 +351,21 @@ mod tests {
             let id = depreciation.id().clone();
             assert_eq!(
                 HouseholdApportionment::new(&depreciation, share(50)),
-                Err(DepreciationExpenseError { id })
+                Err(HouseholdApportionmentError::DepreciationExpense { id })
             );
         }
+    }
+
+    #[test]
+    fn refuses_an_expense_that_is_wholly_business() {
+        let rent = expense(rent());
+
+        let refused = HouseholdApportionment::new(&rent, share(100));
+
+        let id = rent.id().clone();
+        assert_eq!(
+            refused,
+            Err(HouseholdApportionmentError::WhollyBusiness { id })
+        );
     }
 }
