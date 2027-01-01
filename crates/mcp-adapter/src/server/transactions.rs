@@ -354,7 +354,7 @@ impl<L: Ledger, D> LedgyServer<L, D> {
 
     /// The names `contents` show, read at the same time. A kind of item none
     /// of them names is not read.
-    async fn read_names(
+    pub(super) async fn read_names(
         &self,
         principal: &Principal,
         tenant_id: &TenantId,
@@ -403,7 +403,7 @@ async fn read_if<K>(
 }
 
 /// The names a transaction is shown with.
-struct TransactionNamesById {
+pub(super) struct TransactionNamesById {
     account_title_names: NamesById<AccountTitleId>,
     partner_names: NamesById<PartnerId>,
     tag_names: NamesById<TagId>,
@@ -411,7 +411,7 @@ struct TransactionNamesById {
 }
 
 /// [`TransactionNamesById`], each kind of which may have failed to be read.
-struct TransactionNameReads {
+pub(super) struct TransactionNameReads {
     account_title_names: Result<NamesById<AccountTitleId>, GetNamesError>,
     partner_names: Result<NamesById<PartnerId>, GetNamesError>,
     tag_names: Result<NamesById<TagId>, GetNamesError>,
@@ -430,7 +430,7 @@ impl TransactionNameReads {
 
     /// The names that were read. A failure goes to the log and leaves its
     /// kind empty.
-    fn readable(self, tool: &str) -> TransactionNamesById {
+    pub(super) fn readable(self, tool: &str) -> TransactionNamesById {
         fn or_empty<K>(tool: &str, read: Result<NamesById<K>, GetNamesError>) -> NamesById<K> {
             read.unwrap_or_else(|error| {
                 eprintln!("{tool}: written, but names could not be read: {error:?}");
@@ -497,7 +497,7 @@ fn revision(number: u64) -> Result<RevisionNumber, ErrorData> {
         })
 }
 
-fn date(date: &str) -> Result<NaiveDate, ErrorData> {
+pub(super) fn date(date: &str) -> Result<NaiveDate, ErrorData> {
     NaiveDate::parse_from_str(date, "%Y-%m-%d").map_err(|_| {
         ErrorData::invalid_params(
             format!("日付「{date}」は YYYY-MM-DD の形式で指定してください。"),
@@ -573,7 +573,10 @@ fn side_input(side: SideParams) -> Result<SideInput, ErrorData> {
     })
 }
 
-fn write_refusal(tool: &str, error: WriteTransactionError) -> Result<CallToolResult, ErrorData> {
+pub(super) fn write_refusal(
+    tool: &str,
+    error: WriteTransactionError,
+) -> Result<CallToolResult, ErrorData> {
     use WriteTransactionError as E;
     refused(match error {
         E::NotAMember(error) => return not_a_member(error),
@@ -684,7 +687,10 @@ fn history(history: &TransactionHistory, names_by_id: &TransactionNamesById) -> 
     value
 }
 
-fn content_value(content: &TransactionContent, names_by_id: &TransactionNamesById) -> Value {
+pub(super) fn content_value(
+    content: &TransactionContent,
+    names_by_id: &TransactionNamesById,
+) -> Value {
     let lines: Vec<Value> = content
         .lines()
         .iter()

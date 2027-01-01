@@ -1,7 +1,10 @@
 use domain::fiscal_year::{ConsumptionTaxMethod, FiscalYearOutOfRangeError, OpenFiscalYear};
+use domain::fixed_asset::depreciation_rows;
 use domain::ids::{FiscalYearId, TenantId};
 
-use crate::ports::{Books, CreateError, Ledger, StorageError};
+use crate::book_depreciation::{DepreciationNotBookableError, entry_for};
+use crate::change_account_title::AccountTitleNotFoundError;
+use crate::ports::{Books, ConflictError, FiscalYearCreation, Ledger, StorageError, WriteError};
 use crate::principal::{NotAMemberError, Principal};
 
 /// The tenant already has a fiscal year with this ID, and the two would cover
@@ -16,11 +19,15 @@ pub enum CreateFiscalYearError {
     NotAMember(NotAMemberError),
     OutOfRange(FiscalYearOutOfRangeError),
     Exists(FiscalYearExistsError),
+    DepreciationNotBookable(DepreciationNotBookableError),
+    /// A fixed asset that depreciates in the year has a deleted account title.
+    AccountTitleNotFound(AccountTitleNotFoundError),
+    Conflict(ConflictError),
     Storage(StorageError),
 }
 
-/// Adds fiscal year `year` to a tenant's books, open and with no closing
-/// records.
+/// Adds fiscal year `year` to a tenant's books, open, with no closing records,
+/// and with the depreciation of the fixed asset register booked.
 pub async fn create_fiscal_year<L: Ledger>(
     ledger: &L,
     principal: &Principal,
@@ -37,23 +44,55 @@ pub async fn create_fiscal_year<L: Ledger>(
         .open(&access)
         .await
         .map_err(CreateFiscalYearError::Storage)?;
-    books
-        .create_fiscal_year(&fiscal_year)
+    let register = books
+        .fixed_assets()
         .await
-        .map_err(|error| match error {
-            CreateError::Exists => {
-                CreateFiscalYearError::Exists(FiscalYearExistsError { id: year })
-            }
-            CreateError::Storage(error) => CreateFiscalYearError::Storage(error),
-        })?;
-    Ok(fiscal_year)
+        .map_err(CreateFiscalYearError::Storage)?;
+    let rows = depreciation_rows(&register.assets, year);
+    let creation = FiscalYearCreation {
+        based_on_register_version: register.version,
+        depreciation_entry: entry_for(fiscal_year.clone(), &rows)
+            .map_err(CreateFiscalYearError::DepreciationNotBookable)?,
+    };
+    match books.create_fiscal_year(&creation).await {
+        Ok(()) => Ok(fiscal_year),
+        Err(error) => Err(refusal(year, error)),
+    }
+}
+
+fn refusal(year: FiscalYearId, error: WriteError) -> CreateFiscalYearError {
+    match error {
+        WriteError::Exists => CreateFiscalYearError::Exists(FiscalYearExistsError { id: year }),
+        WriteError::AccountTitleDeleted(id) => {
+            CreateFiscalYearError::AccountTitleNotFound(AccountTitleNotFoundError { id })
+        }
+        WriteError::Storage(error) => CreateFiscalYearError::Storage(error),
+        WriteError::Stale
+        | WriteError::FiscalYearChanged(_)
+        | WriteError::PartnerDeleted(_)
+        | WriteError::TagDeleted(_)
+        | WriteError::SupportingDocumentDeleted(_)
+        | WriteError::TooLarge
+        | WriteError::Conflict => CreateFiscalYearError::Conflict(ConflictError),
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use domain::account_title::TaxCategory;
+    use domain::fixed_asset::FixedAssetContent;
+    use domain::ids::{AccountTitleId, AccountTitleIdSuffix, AssetAccountTitleId};
+    use domain::monthly_summary::{AccountTitleTotals, Month, SideTotals};
+    use domain::name::Name;
+
     use super::*;
+    use crate::add_account_title::add_account_title;
+    use crate::change_account_title::delete_account_title;
     use crate::fakes::InMemoryLedger;
     use crate::fixtures::{TENANT_A, TENANT_B, member_of, tenant};
+    use crate::ports::FixedAssetRegisterWrite;
+    use crate::record_transaction::tests::{alice, day, id_of, ledger};
+    use crate::register_fixed_asset::tests::{machine, register};
 
     fn stored(ledger: &InMemoryLedger, tenant_id: &str, year: i32) -> Option<OpenFiscalYear> {
         let year = ledger.fiscal_year(&tenant(tenant_id), FiscalYearId::new(year))?;
@@ -220,5 +259,89 @@ mod tests {
             stored(&ledger, TENANT_B, 2026).map(|y| y.consumption_tax_method()),
             Some(ConsumptionTaxMethod::General)
         );
+    }
+
+    fn december(ledger: &InMemoryLedger, year: i32) -> AccountTitleTotals {
+        ledger.monthly_summary(&tenant(TENANT_A), Month::of(day(year, 12, 1)))
+    }
+
+    async fn create_2027(ledger: &InMemoryLedger) -> Result<OpenFiscalYear, CreateFiscalYearError> {
+        let method = ConsumptionTaxMethod::Exempt;
+        create(ledger, &alice(), TENANT_A, 2027, method).await
+    }
+
+    #[tokio::test]
+    async fn books_the_depreciation_of_assets_registered_before_the_year() {
+        let ledger = ledger();
+        register(&ledger, 1, machine(day(2026, 10, 1)))
+            .await
+            .unwrap();
+
+        create_2027(&ledger).await.unwrap();
+
+        let side = |debit, credit| SideTotals { debit, credit };
+        assert_eq!(
+            december(&ledger, 2027),
+            AccountTitleTotals::from([
+                (id_of("減価償却費"), side(150_000, 0)),
+                (id_of("機械装置"), side(0, 150_000)),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_a_register_write_that_did_not_see_the_new_year() {
+        let ledger = ledger();
+        let access = alice().require_member(&tenant(TENANT_A)).unwrap();
+        let books = ledger.open(&access).await.unwrap();
+        let read = books.fixed_assets().await.unwrap();
+        create_2027(&ledger).await.unwrap();
+
+        let refused = books
+            .write_fixed_asset_register(&FixedAssetRegisterWrite {
+                based_on_version: read.version,
+                changed_asset: None,
+                depreciation_entries: Vec::new(),
+            })
+            .await;
+
+        assert_eq!(refused, Err(WriteError::Conflict));
+    }
+
+    #[tokio::test]
+    async fn adds_no_year_while_an_asset_depreciating_in_it_has_a_deleted_account_title() {
+        let ledger = ledger();
+        let suffix = AccountTitleIdSuffix::new("own").unwrap();
+        let own = AssetAccountTitleId::new(suffix);
+        let id = AccountTitleId::Asset(own.clone());
+        add_account_title(
+            &ledger,
+            &alice(),
+            &tenant(TENANT_A),
+            id.clone(),
+            Name::new("測定機器").unwrap(),
+            "depreciation",
+            Some(TaxCategory::Taxable10),
+        )
+        .await
+        .unwrap();
+        let asset = FixedAssetContent {
+            account_title_id: own,
+            ..machine(day(2027, 1, 1))
+        };
+        register(&ledger, 1, asset).await.unwrap();
+        delete_account_title(&ledger, &alice(), &tenant(TENANT_A), id.clone())
+            .await
+            .unwrap();
+
+        let refused = create_2027(&ledger).await;
+
+        assert_eq!(
+            refused,
+            Err(CreateFiscalYearError::AccountTitleNotFound(
+                AccountTitleNotFoundError { id }
+            ))
+        );
+        assert_eq!(stored(&ledger, TENANT_A, 2027), None);
     }
 }

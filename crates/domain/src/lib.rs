@@ -2,7 +2,9 @@ mod spelling;
 
 pub mod account_title;
 pub mod balances;
+mod depreciation_rates;
 pub mod fiscal_year;
+pub mod fixed_asset;
 pub mod ids;
 pub mod money;
 pub mod monthly_summary;

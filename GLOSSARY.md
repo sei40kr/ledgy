@@ -29,7 +29,7 @@ A **Transaction** a **Member** recorded. A Member may correct or delete it, and 
 _Avoid_: Manual transaction, ordinary transaction
 
 **System Transaction**:
-A **Transaction** Ledgy made on its own. No **Member** changes anything about it, its **Partners**, **Tags**, and **Supporting Documents** included. It has no **Revisions**: when Ledgy changes it, the new content replaces the old. It is made from one source, such as the household apportionment (家事按分), and a source has at most one in a **Fiscal Year**. In the balances and the ledgers it counts like any other Transaction.
+A **Transaction** Ledgy made on its own. No **Member** changes anything about it, its **Partners**, **Tags**, and **Supporting Documents** included. It has no **Revisions**: when Ledgy changes it, the new content replaces the old. It is made from one source, such as the household apportionment (家事按分) or the **Depreciation**, and a source has at most one in a **Fiscal Year**. In the balances and the ledgers it counts like any other Transaction.
 _Avoid_: Automatic journal entry, generated transaction, locked transaction
 
 **Line**:
@@ -51,6 +51,26 @@ _Avoid_: Customer, vendor, counterparty, client
 **Tag**:
 A label a **Member** defines to group **Transactions** across **Account Titles**. Each Tag of a **Tenant** has its own name, and it can be renamed or deleted only while no Transaction names it.
 _Avoid_: Category, label, department
+
+**Fixed Asset**:
+An asset the business uses over several years and expenses by **Depreciation** (固定資産), entered in its **Tenant**'s register with its **Fixed Asset Kind**, the asset **Account Title** it is booked on, its cost, the day it entered business use, its **Depreciation Method**, and its **Business Share**. Disposing of it records the day; it stays in the register.
+_Avoid_: Equipment, property, item
+
+**Fixed Asset Kind**:
+What the tax law counts a **Fixed Asset** as: building (建物), building improvement (建物附属設備), structure (構築物), equipment (機械装置, 車両運搬具, 工具器具備品), or intangible (無形固定資産). The kind, never the **Account Title**, decides whether 定率法 is allowed and whether 1 yen is left at the end.
+_Avoid_: Asset type, category, class
+
+**Depreciation Method**:
+How a **Fixed Asset**'s cost becomes expense: 定額法 or 定率法 over its useful life, in the version in force on the day it was acquired (旧定額法 and 旧定率法 before 2007-04-01), as an 一括償却資産 by thirds over three years, or under the 少額減価償却資産 rule at once in the year it enters business use.
+_Avoid_: Schedule, plan
+
+**Business Share**:
+The whole percent of a **Fixed Asset**'s use that is business (事業専用割合). The rest of its **Depreciation** is booked to 事業主貸.
+_Avoid_: Ratio, rate, business percentage
+
+**Depreciation**:
+The part of a **Fixed Asset**'s cost a **Fiscal Year** expenses (減価償却費), computed from the register alone. It is booked as one **System Transaction** dated the Fiscal Year's last day, made when the Fiscal Year is created and following every change to the register while it is open.
+_Avoid_: Amortization, write-down
 
 **Revision**:
 The full content of a **User Transaction** at one point in its history. A Revision never changes once recorded, and editing or deleting a Transaction adds a new one.

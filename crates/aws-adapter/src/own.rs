@@ -290,7 +290,7 @@ impl DynamoDbBooks {
     }
 }
 
-fn deleted(item: &Item) -> Result<bool, StorageError> {
+pub(crate) fn deleted(item: &Item) -> Result<bool, StorageError> {
     item.get("deleted")
         .and_then(|deleted| deleted.as_bool().ok())
         .copied()

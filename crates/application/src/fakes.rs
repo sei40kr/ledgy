@@ -9,8 +9,10 @@ use std::sync::{Arc, Mutex};
 use chrono::{DateTime, Utc};
 use domain::account_title::AccountTitle;
 use domain::fiscal_year::{FiscalYear, OpenFiscalYear};
+use domain::fixed_asset::FixedAsset;
 use domain::ids::{
-    AccountTitleId, FiscalYearId, PartnerId, SupportingDocumentId, TagId, TenantId, TransactionId,
+    AccountTitleId, FiscalYearId, FixedAssetId, PartnerId, SupportingDocumentId, TagId, TenantId,
+    TransactionId,
 };
 use domain::monthly_summary::{
     AccountTitleTotals, Month, MonthlySummary, SideTotals, summary_deltas,
@@ -25,9 +27,10 @@ use domain::transaction::{
 };
 
 use crate::ports::{
-    AddError, Books, CreateError, Ledger, OwnItem, OwnItems, Position, RenameError, SignedRequest,
-    StorageError, Stored, StoredFile, TenantDirectory, TransactionPage, TransactionQuery,
-    TransactionWrite, UpdateError, WriteError,
+    AddError, Books, CreateError, DepreciationEntry, FiscalYearCreation, FixedAssetRegister,
+    FixedAssetRegisterWrite, FixedAssetWrite, Ledger, OwnItem, OwnItems, Position, RenameError,
+    SignedRequest, StorageError, Stored, StoredFile, TenantDirectory, TransactionPage,
+    TransactionQuery, TransactionWrite, UpdateError, WriteError,
 };
 use crate::principal::TenantAccess;
 
@@ -51,6 +54,8 @@ struct State {
     /// Each stored system transaction, `None` once deleted.
     system_transactions: BTreeMap<(TenantId, TransactionId), Option<SystemTransaction>>,
     summaries: BTreeMap<(TenantId, Month), AccountTitleTotals>,
+    fixed_assets: BTreeMap<(TenantId, FixedAssetId), StoredFixedAsset>,
+    register_versions: BTreeMap<TenantId, u64>,
     uploads: BTreeMap<(TenantId, SupportingDocumentId), LiveSupportingDocument>,
     supporting_documents: Own<SupportingDocumentId, LiveSupportingDocument>,
     /// The files clients uploaded, as the bucket holds them.
@@ -63,6 +68,11 @@ struct State {
 /// each with the number of live transactions that reference it and whether it
 /// is deleted.
 type Own<K, T> = BTreeMap<(TenantId, K), Item<T>>;
+
+struct StoredFixedAsset {
+    asset: FixedAsset,
+    deleted: bool,
+}
 
 struct Item<T> {
     value: T,
@@ -321,6 +331,60 @@ impl State {
         id_refusal.or_else(|| self.effects_refusal(tenant_id, &write.years, &write.references))
     }
 
+    fn register_version(&self, tenant_id: &TenantId) -> u64 {
+        let version = self.register_versions.get(tenant_id).copied();
+        version.unwrap_or_default()
+    }
+
+    /// The actions the storage adapter takes to make `content` that of the
+    /// system transaction, or what it refuses them for.
+    fn check_system_transaction(
+        &self,
+        tenant_id: &TenantId,
+        year: &OpenFiscalYear,
+        source: &SystemTransactionSource,
+        content: Option<&TransactionContent>,
+    ) -> Result<usize, WriteError> {
+        let read = self.system_transaction(tenant_id, year.id(), source);
+        let previous = read.as_ref().map(|read| &read.content);
+        let years = std::slice::from_ref(year);
+        let references = reference_changes(previous, content);
+        match self.effects_refusal(tenant_id, years, &references) {
+            Some(refusal) => Err(refusal),
+            None => Ok(1 + actions(years, &references, &summary_deltas(previous, content))),
+        }
+    }
+
+    fn apply_system_transaction(
+        &mut self,
+        tenant_id: &TenantId,
+        year: FiscalYearId,
+        source: &SystemTransactionSource,
+        content: Option<&TransactionContent>,
+    ) {
+        let read = self.system_transaction(tenant_id, year, source);
+        let previous = read.as_ref().map(|read| &read.content);
+        if previous == content {
+            return;
+        }
+        let references = reference_changes(previous, content);
+        self.apply_effects(tenant_id, &references, &summary_deltas(previous, content));
+        let n = self.system_transaction_ids.len();
+        let id = self
+            .system_transaction_ids
+            .entry((tenant_id.clone(), year, source.clone()))
+            .or_insert_with(|| {
+                TransactionId::new(format!("ffffffff-0000-4000-8000-{n:012x}")).unwrap()
+            })
+            .clone();
+        let stored = content.map(|content| SystemTransaction {
+            id: id.clone(),
+            content: content.clone(),
+        });
+        self.system_transactions
+            .insert((tenant_id.clone(), id), stored);
+    }
+
     fn effects_refusal(
         &self,
         tenant_id: &TenantId,
@@ -492,18 +556,28 @@ impl TenantDirectory for InMemoryLedger {
 }
 
 impl Books for InMemoryBooks {
-    async fn create_fiscal_year(&self, year: &OpenFiscalYear) -> Result<(), CreateError> {
+    async fn create_fiscal_year(&self, creation: &FiscalYearCreation) -> Result<(), WriteError> {
         let mut state = self.state.lock().unwrap();
-        match state
-            .fiscal_years
-            .entry((self.tenant_id.clone(), year.id()))
-        {
-            Entry::Occupied(_) => Err(CreateError::Exists),
-            Entry::Vacant(entry) => {
-                entry.insert(year.clone().into());
-                Ok(())
-            }
+        let DepreciationEntry { year, content } = &creation.depreciation_entry;
+        let key = (self.tenant_id.clone(), year.id());
+        if state.fiscal_years.contains_key(&key) {
+            return Err(WriteError::Exists);
         }
+        let version = creation.based_on_register_version;
+        if state.register_version(&self.tenant_id) != version {
+            return Err(WriteError::Conflict);
+        }
+        let references = reference_changes(None, content.as_ref());
+        if let Some(refusal) = state.effects_refusal(&self.tenant_id, &[], &references) {
+            return Err(refusal);
+        }
+        state.fiscal_years.insert(key, year.clone().into());
+        state
+            .register_versions
+            .insert(self.tenant_id.clone(), version + 1);
+        let source = SystemTransactionSource::Depreciation;
+        state.apply_system_transaction(&self.tenant_id, year.id(), &source, content.as_ref());
+        Ok(())
     }
 
     async fn fiscal_years(&self) -> Result<Vec<FiscalYear>, StorageError> {
@@ -787,37 +861,62 @@ impl Books for InMemoryBooks {
         content: Option<&TransactionContent>,
     ) -> Result<(), WriteError> {
         let mut state = self.state.lock().unwrap();
-        let tenant_id = &self.tenant_id;
-        let read = state.system_transaction(tenant_id, year.id(), source);
-        let previous = read.as_ref().map(|read| &read.content);
-        if previous == content {
-            return Ok(());
-        }
-        let years = std::slice::from_ref(year);
-        let references = reference_changes(previous, content);
-        let summary_deltas = summary_deltas(previous, content);
-        if 1 + actions(years, &references, &summary_deltas) > MAX_ACTIONS {
+        let actions = state.check_system_transaction(&self.tenant_id, year, source, content)?;
+        if actions > MAX_ACTIONS {
             return Err(WriteError::TooLarge);
         }
-        if let Some(refusal) = state.effects_refusal(tenant_id, years, &references) {
-            return Err(refusal);
+        state.apply_system_transaction(&self.tenant_id, year.id(), source, content);
+        Ok(())
+    }
+
+    async fn fixed_assets(&self) -> Result<FixedAssetRegister, StorageError> {
+        let state = self.state.lock().unwrap();
+        let version = state.register_versions.get(&self.tenant_id).copied();
+        let assets = state
+            .fixed_assets
+            .iter()
+            .filter(|((tenant_id, _), stored)| *tenant_id == self.tenant_id && !stored.deleted)
+            .map(|(_, stored)| stored.asset.clone())
+            .collect();
+        Ok(FixedAssetRegister {
+            version: version.unwrap_or_default(),
+            assets,
+        })
+    }
+
+    async fn write_fixed_asset_register(
+        &self,
+        write: &FixedAssetRegisterWrite,
+    ) -> Result<(), WriteError> {
+        let mut state = self.state.lock().unwrap();
+        if state.register_version(&self.tenant_id) != write.based_on_version {
+            return Err(WriteError::Conflict);
         }
-        state.apply_effects(tenant_id, &references, &summary_deltas);
-        let n = state.system_transaction_ids.len();
-        let id = state
-            .system_transaction_ids
-            .entry((tenant_id.clone(), year.id(), source.clone()))
-            .or_insert_with(|| {
-                TransactionId::new(format!("ffffffff-0000-4000-8000-{n:012x}")).unwrap()
-            })
-            .clone();
-        let stored = content.map(|content| SystemTransaction {
-            id: id.clone(),
-            content: content.clone(),
-        });
+        let source = SystemTransactionSource::Depreciation;
+        let mut actions = 1 + usize::from(write.changed_asset.is_some());
+        for entry in &write.depreciation_entries {
+            let content = entry.content.as_ref();
+            actions +=
+                state.check_system_transaction(&self.tenant_id, &entry.year, &source, content)?;
+        }
+        if actions > MAX_ACTIONS {
+            return Err(WriteError::TooLarge);
+        }
+        for entry in &write.depreciation_entries {
+            let content = entry.content.as_ref();
+            state.apply_system_transaction(&self.tenant_id, entry.year.id(), &source, content);
+        }
         state
-            .system_transactions
-            .insert((tenant_id.clone(), id), stored);
+            .register_versions
+            .insert(self.tenant_id.clone(), write.based_on_version + 1);
+        if let Some(FixedAssetWrite { asset, deleted }) = &write.changed_asset {
+            let key = (self.tenant_id.clone(), asset.id().clone());
+            let stored = StoredFixedAsset {
+                asset: asset.clone(),
+                deleted: *deleted,
+            };
+            state.fixed_assets.insert(key, stored);
+        }
         Ok(())
     }
 

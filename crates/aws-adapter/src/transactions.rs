@@ -48,7 +48,7 @@
 //! 2. A put of the new revision's item, conditioned on
 //!    `attribute_not_exists(sk)`.
 //! 3. A condition check of each fiscal year the transaction's dates fall in
-//!    before and after, on [`fiscal_years::UNCHANGED`] as read open.
+//!    before and after, on [`crate::fiscal_years::UNCHANGED`] as read open.
 //! 4. `ADD refs :one` on each own account title, partner, tag, and supporting
 //!    document the write starts referencing, and then `ADD refs :minus_one` on
 //!    each it stops referencing, both conditioned on `deleted = :false`
@@ -58,7 +58,9 @@
 //!
 //! A write to a system transaction is the same without action 2, and its put
 //! is conditioned on every attribute of the item it read being unchanged, or,
-//! when it read none, on there being none or a deleted system transaction's.
+//! when it read none, on there being none or a deleted system transaction's. A
+//! write to the fixed asset register carries such writes for several fiscal
+//! years ([`crate::fixed_assets`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::num::NonZeroU64;
@@ -70,7 +72,7 @@ use application::record_transaction::side;
 use aws_sdk_dynamodb::error::{BuildError, SdkError};
 use aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError;
 use aws_sdk_dynamodb::types::builders::PutBuilder;
-use aws_sdk_dynamodb::types::{AttributeValue, ConditionCheck, Put, TransactWriteItem, Update};
+use aws_sdk_dynamodb::types::{AttributeValue, Put, TransactWriteItem, Update};
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use domain::account_title::TaxCategory;
 use domain::fiscal_year::OpenFiscalYear;
@@ -91,7 +93,7 @@ use uuid::Uuid;
 
 use crate::item::{Item, list, malformed, number, s, string};
 use crate::own::{ACCOUNT_TITLES, PARTNERS, TAGS};
-use crate::{DynamoDbBooks, documents, fiscal_years, storage_error};
+use crate::{DynamoDbBooks, documents, storage_error};
 
 pub(crate) const LIVE_BY_DATE: &str = "live_by_date";
 
@@ -116,6 +118,7 @@ fn system_transaction_id(
 ) -> TransactionId {
     let source = match source {
         SystemTransactionSource::HouseholdApportionment => "householdApportionment",
+        SystemTransactionSource::Depreciation => "depreciation",
     };
     let name = format!("{}/{}/{source}", tenant_id.as_str(), year.year());
     TransactionId::new(Uuid::new_v5(&SYSTEM_TRANSACTIONS, name.as_bytes()).to_string())
@@ -123,7 +126,56 @@ fn system_transaction_id(
 }
 
 /// One action of a write, with what a failure of its condition refuses.
-type Action = (TransactWriteItem, Option<WriteError>);
+pub(crate) type Action = (TransactWriteItem, Option<WriteError>);
+
+pub(crate) struct SystemChange<'a> {
+    id: TransactionId,
+    read: Option<TransactionContent>,
+    content: Option<&'a TransactionContent>,
+}
+
+struct ReferenceCount {
+    sk: String,
+    delta: i64,
+    refusal: Option<WriteError>,
+}
+
+/// One count per item, since `TransactWriteItems` takes no two actions on the
+/// same item. Only an item a write starts referencing can have been deleted.
+fn reference_counts(changes: &[ReferenceChanges]) -> Vec<ReferenceCount> {
+    let added = changes.iter().map(|changes| (&changes.added, 1));
+    let removed = changes.iter().map(|changes| (&changes.removed, -1));
+    let mut counts: Vec<ReferenceCount> = Vec::new();
+    for (references, delta) in added.chain(removed) {
+        let account_titles = references.account_titles.iter().map(|id| {
+            let refusal = WriteError::AccountTitleDeleted(id.clone());
+            (ACCOUNT_TITLES.sk(&id.to_string()), refusal)
+        });
+        let partners = references.partners.iter().map(|id| {
+            let refusal = WriteError::PartnerDeleted(id.clone());
+            (PARTNERS.sk(id.as_str()), refusal)
+        });
+        let tags = references.tags.iter().map(|id| {
+            let refusal = WriteError::TagDeleted(id.clone());
+            (TAGS.sk(id.as_str()), refusal)
+        });
+        let documents = references.supporting_documents.iter().map(|id| {
+            let refusal = WriteError::SupportingDocumentDeleted(id.clone());
+            (documents::sk(id), refusal)
+        });
+        for (sk, refusal) in account_titles.chain(partners).chain(tags).chain(documents) {
+            match counts.iter_mut().find(|count| count.sk == sk) {
+                Some(count) => count.delta += delta,
+                None => counts.push(ReferenceCount {
+                    sk,
+                    delta,
+                    refusal: (delta > 0).then_some(refusal),
+                }),
+            }
+        }
+    }
+    counts
+}
 
 pub(crate) fn sk(id: &TransactionId) -> String {
     format!("{PREFIX}{}", id.as_str())
@@ -323,20 +375,16 @@ impl DynamoDbBooks {
         source: &SystemTransactionSource,
         content: Option<&TransactionContent>,
     ) -> Result<(), WriteError> {
-        let id = system_transaction_id(&self.tenant_id, year.id(), source);
         let mut attempt = 1;
         loop {
-            let read = self
-                .system_content(&id)
+            let change = self
+                .system_change(year.id(), source, content)
                 .await
                 .map_err(WriteError::Storage)?;
-            let item = match (&read, content) {
-                (None, None) => return Ok(()),
-                (Some(read), Some(content)) if read == content => return Ok(()),
-                (_, Some(content)) => self.system_transaction_item(&id, content, true),
-                (Some(read), None) => self.system_transaction_item(&id, read, false),
+            let Some(change) = change else {
+                return Ok(());
             };
-            let actions = self.system_actions(&id, item, year, read.as_ref(), content);
+            let actions = self.system_actions(std::slice::from_ref(year), &[change]);
             match self.apply(actions).await {
                 Err(WriteError::Exists | WriteError::Stale | WriteError::Conflict)
                     if attempt < MAX_ATTEMPTS =>
@@ -348,7 +396,38 @@ impl DynamoDbBooks {
         }
     }
 
-    async fn apply(&self, actions: Result<Vec<Action>, BuildError>) -> Result<(), WriteError> {
+    /// What making `content` the content of the system transaction made from
+    /// `source` in `year` changes, `None` when it has that content already.
+    pub(crate) async fn system_change<'a>(
+        &self,
+        year: FiscalYearId,
+        source: &SystemTransactionSource,
+        content: Option<&'a TransactionContent>,
+    ) -> Result<Option<SystemChange<'a>>, StorageError> {
+        let id = system_transaction_id(&self.tenant_id, year, source);
+        let read = self.system_content(&id).await?;
+        Ok((read.as_ref() != content).then_some(SystemChange { id, read, content }))
+    }
+
+    /// The change that makes the first transaction made from `source` in
+    /// `year`, a fiscal year still to be created.
+    pub(crate) fn first_system_change<'a>(
+        &self,
+        year: FiscalYearId,
+        source: &SystemTransactionSource,
+        content: &'a TransactionContent,
+    ) -> SystemChange<'a> {
+        SystemChange {
+            id: system_transaction_id(&self.tenant_id, year, source),
+            read: None,
+            content: Some(content),
+        }
+    }
+
+    pub(crate) async fn apply(
+        &self,
+        actions: Result<Vec<Action>, BuildError>,
+    ) -> Result<(), WriteError> {
         let actions = actions.map_err(|error| WriteError::Storage(storage_error(error)))?;
         if actions.len() > MAX_ACTIONS {
             return Err(WriteError::TooLarge);
@@ -359,19 +438,37 @@ impl DynamoDbBooks {
         })
     }
 
-    /// Puts `item` over the item of system transaction `id`, whose content was
-    /// read as `read`, and applies what changing it to `content` does.
-    fn system_actions(
+    /// Applies `changes`, each to the system transaction of another fiscal
+    /// year, if `years` are unchanged.
+    pub(crate) fn system_actions(
+        &self,
+        years: &[OpenFiscalYear],
+        changes: &[SystemChange],
+    ) -> Result<Vec<Action>, BuildError> {
+        let mut actions = Vec::new();
+        let mut references = Vec::new();
+        let mut summaries = BTreeMap::new();
+        for SystemChange { id, read, content } in changes {
+            actions.push(self.system_put(id, read.as_ref(), *content)?);
+            references.push(reference_changes(read.as_ref(), *content));
+            summaries.extend(summary_deltas(read.as_ref(), *content));
+        }
+        actions.extend(self.effects(years, &references, &summaries)?);
+        Ok(actions)
+    }
+
+    fn system_put(
         &self,
         id: &TransactionId,
-        item: Item,
-        year: &OpenFiscalYear,
         read: Option<&TransactionContent>,
         content: Option<&TransactionContent>,
-    ) -> Result<Vec<Action>, BuildError> {
-        let put = Put::builder()
-            .table_name(&self.table_name)
-            .set_item(Some(item));
+    ) -> Result<Action, BuildError> {
+        let item = match (content, read) {
+            (Some(content), _) => Some(self.system_transaction_item(id, content, true)),
+            (None, Some(read)) => Some(self.system_transaction_item(id, read, false)),
+            (None, None) => None,
+        };
+        let put = Put::builder().table_name(&self.table_name).set_item(item);
         let (put, refusal) = match read {
             None => (
                 put.condition_expression(NO_LIVE_SYSTEM_TRANSACTION)
@@ -384,22 +481,18 @@ impl DynamoDbBooks {
                 WriteError::Stale,
             ),
         };
-        let mut actions = vec![(
-            TransactWriteItem::builder().put(put.build()?).build(),
-            Some(refusal),
-        )];
-        actions.extend(self.effects(
-            std::slice::from_ref(year),
-            &reference_changes(read, content),
-            &summary_deltas(read, content),
-        )?);
-        Ok(actions)
+        let put = TransactWriteItem::builder().put(put.build()?).build();
+        Ok((put, Some(refusal)))
     }
 
     fn actions(&self, write: &TransactionWrite) -> Result<Vec<Action>, BuildError> {
         let transaction = &write.transaction;
         let mut actions = self.user_puts(write.based_on, transaction)?;
-        actions.extend(self.effects(&write.years, &write.references, &write.summary_deltas)?);
+        actions.extend(self.effects(
+            &write.years,
+            std::slice::from_ref(&write.references),
+            &write.summary_deltas,
+        )?);
         Ok(actions)
     }
 
@@ -442,49 +535,18 @@ impl DynamoDbBooks {
     fn effects(
         &self,
         years: &[OpenFiscalYear],
-        references: &ReferenceChanges,
+        references: &[ReferenceChanges],
         summary_deltas: &BTreeMap<Month, AccountTitleTotals>,
     ) -> Result<Vec<Action>, BuildError> {
         let mut actions = Vec::new();
         for year in years {
-            let check = ConditionCheck::builder()
-                .table_name(&self.table_name)
-                .set_key(Some(self.key(fiscal_years::sk(year.id()))))
-                .condition_expression(fiscal_years::UNCHANGED)
-                .set_expression_attribute_values(Some(fiscal_years::values(&year.clone().into())))
-                .build()?;
             actions.push((
-                TransactWriteItem::builder().condition_check(check).build(),
+                self.year_unchanged(year)?,
                 Some(WriteError::FiscalYearChanged(year.id())),
             ));
         }
-        for (references, delta) in [(&references.added, 1), (&references.removed, -1)] {
-            // Only an item the write starts referencing can have been deleted.
-            let refused = |error| (delta > 0).then_some(error);
-            for id in &references.account_titles {
-                actions.push((
-                    self.count(ACCOUNT_TITLES.sk(&id.to_string()), delta)?,
-                    refused(WriteError::AccountTitleDeleted(id.clone())),
-                ));
-            }
-            for id in &references.partners {
-                actions.push((
-                    self.count(PARTNERS.sk(id.as_str()), delta)?,
-                    refused(WriteError::PartnerDeleted(id.clone())),
-                ));
-            }
-            for id in &references.tags {
-                actions.push((
-                    self.count(TAGS.sk(id.as_str()), delta)?,
-                    refused(WriteError::TagDeleted(id.clone())),
-                ));
-            }
-            for id in &references.supporting_documents {
-                actions.push((
-                    self.count(documents::sk(id), delta)?,
-                    refused(WriteError::SupportingDocumentDeleted(id.clone())),
-                ));
-            }
+        for ReferenceCount { sk, delta, refusal } in reference_counts(references) {
+            actions.push((self.count(sk, delta)?, refusal));
         }
         for (month, totals) in summary_deltas {
             actions.push((self.add_to_summary(*month, totals)?, None));

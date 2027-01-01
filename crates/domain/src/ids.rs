@@ -179,6 +179,26 @@ impl TransactionId {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FixedAssetId(String);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FixedAssetIdFormatError;
+
+impl FixedAssetId {
+    pub fn new(value: impl Into<String>) -> Result<Self, FixedAssetIdFormatError> {
+        let value = value.into();
+        if !is_canonical_uuid(&value) {
+            return Err(FixedAssetIdFormatError);
+        }
+        Ok(Self(value))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// Whether `value` is a UUID spelled lowercase and hyphenated, with no braces
 /// or `urn:uuid:` prefix.
 fn is_canonical_uuid(value: &str) -> bool {
