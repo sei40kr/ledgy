@@ -46,6 +46,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lists_every_one_set_in_the_year() {
+        let ledger = ledger();
+        let rent = set_share(&ledger, &expense_id("地代家賃"), 60)
+            .await
+            .unwrap();
+        let supplies = set_share(&ledger, &expense_id("消耗品費"), 50)
+            .await
+            .unwrap();
+
+        let listed = list(&ledger, TENANT_A).await.unwrap();
+
+        assert_eq!(listed.iter().collect::<Vec<_>>(), [&rent, &supplies]);
+    }
+
+    #[tokio::test]
     async fn lists_those_of_a_closed_year() {
         let ledger = ledger();
         let set = set_share(&ledger, &expense_id("地代家賃"), 60)
