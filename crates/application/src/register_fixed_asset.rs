@@ -1,7 +1,7 @@
 use domain::account_title::{AccountTitle, AssetLine};
 use domain::fiscal_year::{FiscalYearClosedError, OpenFiscalYear};
 use domain::fixed_asset::{
-    DepreciationMethod, FixedAsset, FixedAssetContent, FixedAssetError,
+    DepreciationMethod, FixedAsset, FixedAssetContent, FixedAssetError, FixedAssetRegister,
     SmallAmountCapExceededError, check_full_year_small_amount_cap, depreciation,
 };
 use domain::ids::{AccountTitleId, FiscalYearId, FixedAssetId, TenantId};
@@ -10,8 +10,8 @@ use domain::standard_account_titles::standard_account_titles;
 use crate::book_depreciation::{DepreciationNotBookableError, entries_for};
 use crate::change_account_title::AccountTitleNotFoundError;
 use crate::ports::{
-    Books, ConflictError, FixedAssetRegister, FixedAssetRegisterWrite, FixedAssetWrite, Ledger,
-    StorageError, WriteError,
+    Books, ConflictError, FixedAssetRegisterWrite, FixedAssetWrite, Ledger, StorageError,
+    WriteError,
 };
 use crate::principal::{NotAMemberError, Principal};
 use crate::record_transaction::TooManyChangesError;
@@ -152,7 +152,7 @@ pub(crate) async fn write<B: Books>(
     let years = open_changed_years(books, before, after).await?;
     let assets = assets_after(register, &asset, deleted);
     let write = FixedAssetRegisterWrite {
-        based_on_version: register.version,
+        register: register.clone(),
         changed_asset: Some(FixedAssetWrite {
             asset: asset.clone(),
             deleted,
@@ -186,7 +186,8 @@ fn refusal(error: WriteError) -> E {
 pub(crate) mod tests {
     use chrono::NaiveDate;
     use domain::account_title::{Category, TaxCategory};
-    use domain::fixed_asset::{BusinessShare, FixedAssetKind, UsefulLife};
+    use domain::business_share::BusinessShare;
+    use domain::fixed_asset::{FixedAssetKind, UsefulLife};
     use domain::ids::{AccountTitleIdSuffix, AssetAccountTitleId};
     use domain::name::Name;
 

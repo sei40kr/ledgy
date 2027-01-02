@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 use chrono::{Datelike, NaiveDate};
 
+use crate::concurrency::{ConcurrencyVersion, Versioned};
 use crate::ids::{AccountTitleId, FiscalYearId};
 use crate::transaction::TransactionContent;
 
@@ -21,6 +22,10 @@ impl Month {
             year: FiscalYearId::of(date),
             month: date.month() as u8,
         }
+    }
+
+    pub fn all_of(year: FiscalYearId) -> impl Iterator<Item = Self> {
+        (1..=12).map(move |month| Self { year, month })
     }
 
     pub fn year(self) -> i32 {
@@ -51,7 +56,24 @@ pub type AccountTitleTotals = BTreeMap<AccountTitleId, SideTotals>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MonthlySummary {
     pub month: Month,
+    pub version: ConcurrencyVersion,
     pub totals: AccountTitleTotals,
+}
+
+impl MonthlySummary {
+    pub fn empty(month: Month) -> Self {
+        Self {
+            month,
+            version: ConcurrencyVersion::UNVERSIONED,
+            totals: AccountTitleTotals::new(),
+        }
+    }
+}
+
+impl Versioned for MonthlySummary {
+    fn version(&self) -> ConcurrencyVersion {
+        self.version
+    }
 }
 
 /// What one write to a transaction adds to each month's summary, given its
@@ -80,6 +102,27 @@ pub fn summary_deltas(
             }
         }
     }
+    without_zeros(deltas)
+}
+
+pub fn merged_deltas(
+    writes: impl IntoIterator<Item = BTreeMap<Month, AccountTitleTotals>>,
+) -> BTreeMap<Month, AccountTitleTotals> {
+    let mut merged: BTreeMap<Month, AccountTitleTotals> = BTreeMap::new();
+    for (month, totals) in writes.into_iter().flatten() {
+        let month = merged.entry(month).or_default();
+        for (id, delta) in totals {
+            let totals = month.entry(id).or_default();
+            totals.debit += delta.debit;
+            totals.credit += delta.credit;
+        }
+    }
+    without_zeros(merged)
+}
+
+fn without_zeros(
+    mut deltas: BTreeMap<Month, AccountTitleTotals>,
+) -> BTreeMap<Month, AccountTitleTotals> {
     for totals in deltas.values_mut() {
         totals.retain(|_, side_totals| *side_totals != SideTotals::default());
     }
@@ -197,6 +240,22 @@ mod tests {
             BTreeMap::from([(
                 month(2026, 4),
                 totals(&[("消耗品費", -1_000, 0), ("現金", 0, -1_000)])
+            )])
+        );
+    }
+
+    #[test]
+    fn adds_up_the_debits_and_credits_of_two_transactions_in_the_same_month() {
+        let bought = |day, amount| {
+            let lines = vec![journal(&supplies(), &cash(), amount)];
+            summary_deltas(None, Some(&content(date(2026, 1, day), lines)))
+        };
+
+        assert_eq!(
+            merged_deltas([bought(5, 1_000), bought(31, 300)]),
+            BTreeMap::from([(
+                month(2026, 1),
+                totals(&[("消耗品費", 1_300, 0), ("現金", 0, 1_300)])
             )])
         );
     }

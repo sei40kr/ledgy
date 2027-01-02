@@ -208,6 +208,7 @@ pub fn general_ledger(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::concurrency::ConcurrencyVersion;
     use crate::fixtures::*;
     use crate::transaction::{Line, LiveUserTransaction, SystemTransaction};
 
@@ -345,6 +346,7 @@ mod tests {
         );
         let early = LiveTransaction::System(SystemTransaction {
             id: transaction_id(3),
+            version: ConcurrencyVersion::UNVERSIONED,
             content: content(date(2026, 1, 5), vec![journal(&cash, &sales(), 5_000)]),
         });
         let compound = transaction(

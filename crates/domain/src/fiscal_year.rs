@@ -1,5 +1,7 @@
 use chrono::{DateTime, Utc};
 
+use crate::concurrency::{ConcurrencyVersion, Versioned};
+use crate::household_apportionment::HouseholdApportionments;
 use crate::ids::{FiscalYearId, UserId};
 use crate::spelling::spellings;
 
@@ -48,7 +50,9 @@ pub struct ClosingRecord {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenFiscalYear {
     id: FiscalYearId,
+    version: ConcurrencyVersion,
     consumption_tax_method: ConsumptionTaxMethod,
+    household_apportionments: HouseholdApportionments,
     closing_records: Vec<ClosingRecord>,
 }
 
@@ -57,7 +61,9 @@ pub struct OpenFiscalYear {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClosedFiscalYear {
     id: FiscalYearId,
+    version: ConcurrencyVersion,
     consumption_tax_method: ConsumptionTaxMethod,
+    household_apportionments: HouseholdApportionments,
     closing_records: Vec<ClosingRecord>,
 }
 
@@ -76,7 +82,7 @@ pub struct FiscalYearOutOfRangeError {
 }
 
 /// The fiscal year is closed, so it cannot be closed again or have its
-/// consumption tax method changed.
+/// settings changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FiscalYearClosedError {
     pub id: FiscalYearId,
@@ -103,6 +109,13 @@ impl FiscalYear {
         }
     }
 
+    pub fn household_apportionments(&self) -> &HouseholdApportionments {
+        match self {
+            Self::Open(year) => year.household_apportionments(),
+            Self::Closed(year) => year.household_apportionments(),
+        }
+    }
+
     /// Every closing and reopening, oldest first.
     pub fn closing_records(&self) -> &[ClosingRecord] {
         match self {
@@ -122,6 +135,34 @@ impl FiscalYear {
         match self {
             Self::Open(year) => Err(FiscalYearOpenError { id: year.id() }),
             Self::Closed(year) => Ok(year),
+        }
+    }
+
+    pub fn at_version(self, version: ConcurrencyVersion) -> Self {
+        match self {
+            Self::Open(year) => Self::Open(year.at_version(version)),
+            Self::Closed(year) => Self::Closed(year.at_version(version)),
+        }
+    }
+}
+
+impl Versioned for OpenFiscalYear {
+    fn version(&self) -> ConcurrencyVersion {
+        self.version
+    }
+}
+
+impl Versioned for ClosedFiscalYear {
+    fn version(&self) -> ConcurrencyVersion {
+        self.version
+    }
+}
+
+impl Versioned for FiscalYear {
+    fn version(&self) -> ConcurrencyVersion {
+        match self {
+            Self::Open(year) => year.version(),
+            Self::Closed(year) => year.version(),
         }
     }
 }
@@ -152,7 +193,9 @@ impl OpenFiscalYear {
         }
         Ok(Self {
             id,
+            version: ConcurrencyVersion::UNVERSIONED,
             consumption_tax_method,
+            household_apportionments: HouseholdApportionments::default(),
             closing_records: Vec::new(),
         })
     }
@@ -163,6 +206,10 @@ impl OpenFiscalYear {
 
     pub fn consumption_tax_method(&self) -> ConsumptionTaxMethod {
         self.consumption_tax_method
+    }
+
+    pub fn household_apportionments(&self) -> &HouseholdApportionments {
+        &self.household_apportionments
     }
 
     /// Every closing and reopening, oldest first.
@@ -178,13 +225,23 @@ impl OpenFiscalYear {
         });
         ClosedFiscalYear {
             id: self.id,
+            version: self.version,
             consumption_tax_method: self.consumption_tax_method,
+            household_apportionments: self.household_apportionments,
             closing_records: self.closing_records,
         }
     }
 
     pub fn set_consumption_tax_method(&mut self, method: ConsumptionTaxMethod) {
         self.consumption_tax_method = method;
+    }
+
+    pub fn household_apportionments_mut(&mut self) -> &mut HouseholdApportionments {
+        &mut self.household_apportionments
+    }
+
+    pub fn at_version(self, version: ConcurrencyVersion) -> Self {
+        Self { version, ..self }
     }
 }
 
@@ -195,6 +252,10 @@ impl ClosedFiscalYear {
 
     pub fn consumption_tax_method(&self) -> ConsumptionTaxMethod {
         self.consumption_tax_method
+    }
+
+    pub fn household_apportionments(&self) -> &HouseholdApportionments {
+        &self.household_apportionments
     }
 
     /// Every closing and reopening, oldest first.
@@ -210,9 +271,15 @@ impl ClosedFiscalYear {
         });
         OpenFiscalYear {
             id: self.id,
+            version: self.version,
             consumption_tax_method: self.consumption_tax_method,
+            household_apportionments: self.household_apportionments,
             closing_records: self.closing_records,
         }
+    }
+
+    fn at_version(self, version: ConcurrencyVersion) -> Self {
+        Self { version, ..self }
     }
 }
 

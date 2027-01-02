@@ -1,19 +1,19 @@
-use application::ports::{
-    FixedAssetRegister, FixedAssetRegisterWrite, FixedAssetWrite, StorageError, WriteError,
-};
+use application::ports::{FixedAssetRegisterWrite, FixedAssetWrite, StorageError, WriteError};
 use aws_sdk_dynamodb::error::BuildError;
 use aws_sdk_dynamodb::types::{AttributeValue, Put, TransactWriteItem};
 use chrono::NaiveDate;
+use domain::business_share::BusinessShare;
+use domain::concurrency::ConcurrencyVersion;
 use domain::fixed_asset::{
-    BusinessShare, DepreciationMethod, FixedAsset, FixedAssetContent, FixedAssetKind, MethodKind,
-    UsefulLife,
+    DepreciationMethod, FixedAsset, FixedAssetContent, FixedAssetKind, FixedAssetRegister,
+    MethodKind, UsefulLife,
 };
 use domain::ids::{AccountTitleId, FixedAssetId};
 use domain::money::{MonetaryAmount, PositiveMonetaryAmount};
 use domain::transaction::SystemTransactionSource;
 
 use crate::DynamoDbBooks;
-use crate::item::{Item, malformed, number, s, string};
+use crate::item::{Item, malformed, number, s, set_next_version, string, unchanged, version};
 use crate::own::{deleted, name};
 use crate::transactions::{Action, SystemChange};
 
@@ -25,8 +25,8 @@ impl DynamoDbBooks {
         // The version first: a write landing between the two reads then makes
         // the next write stale instead of going unseen.
         let version = match self.get(REGISTER_VERSION.to_owned()).await? {
-            Some(item) => number(&item, "version")?,
-            None => 0,
+            Some(item) => version(&item)?,
+            None => ConcurrencyVersion::UNVERSIONED,
         };
         let mut assets = Vec::new();
         for item in self.query(PREFIX).await? {
@@ -58,7 +58,7 @@ impl DynamoDbBooks {
         write: &FixedAssetRegisterWrite,
         changes: &[SystemChange],
     ) -> Result<Vec<Action>, BuildError> {
-        let mut actions = vec![self.next_register_version(write.based_on_version)?];
+        let mut actions = vec![self.next_register_version(&write.register)?];
         if let Some(FixedAssetWrite { asset, deleted }) = &write.changed_asset {
             let mut item = self.key(format!("{PREFIX}{}", asset.id().as_str()));
             item.extend(attributes(asset.content(), *deleted));
@@ -70,26 +70,25 @@ impl DynamoDbBooks {
         }
         let entries = write.depreciation_entries.iter();
         let years: Vec<_> = entries.map(|entry| entry.year.clone()).collect();
-        actions.extend(self.system_actions(&years, changes)?);
+        actions.extend(self.system_actions(&years, changes, &[])?);
         Ok(actions)
     }
 
-    /// Moves the register on from version `base`, if it is still at it.
-    pub(crate) fn next_register_version(&self, base: u64) -> Result<Action, BuildError> {
-        let mut version = self.key(REGISTER_VERSION.to_owned());
-        let next = AttributeValue::N((base + 1).to_string());
-        version.insert("version".to_owned(), next);
-        let version = Put::builder()
+    pub(crate) fn next_register_version(
+        &self,
+        read: &FixedAssetRegister,
+    ) -> Result<Action, BuildError> {
+        let mut register = self.key(REGISTER_VERSION.to_owned());
+        set_next_version(&mut register, read);
+        let (condition, values) = unchanged(read);
+        let put = Put::builder()
             .table_name(&self.table_name)
-            .set_item(Some(version));
-        let version = match base {
-            0 => version.condition_expression("attribute_not_exists(sk)"),
-            base => version
-                .condition_expression("version = :base")
-                .expression_attribute_values(":base", AttributeValue::N(base.to_string())),
-        };
+            .set_item(Some(register))
+            .condition_expression(condition)
+            .set_expression_attribute_values(values)
+            .build()?;
         Ok((
-            TransactWriteItem::builder().put(version.build()?).build(),
+            TransactWriteItem::builder().put(put).build(),
             Some(WriteError::Conflict),
         ))
     }
@@ -187,7 +186,7 @@ mod tests {
     use domain::name::Name;
 
     use super::*;
-    use crate::tests::{Transactions, books, canceled, committed, key, transact, year};
+    use crate::tests::{Transactions, books, canceled, committed, key, keys, transact, year};
 
     const ID: &str = "00000000-0000-4000-8000-00000000fa01";
 
@@ -259,6 +258,13 @@ mod tests {
         }
     }
 
+    fn register_at(version: u64) -> FixedAssetRegister {
+        FixedAssetRegister {
+            version: ConcurrencyVersion::new(version),
+            assets: Vec::new(),
+        }
+    }
+
     fn nothing_booked() -> Rule {
         mock!(aws_sdk_dynamodb::Client::get_item)
             .match_requests(|req| {
@@ -268,19 +274,6 @@ mod tests {
                 sk.starts_with("TX#")
             })
             .then_output(|| GetItemOutput::builder().build())
-    }
-
-    fn keys(actions: &[TransactWriteItem]) -> Vec<String> {
-        let sk = |action: &TransactWriteItem| {
-            let item = match (action.put(), action.update(), action.condition_check()) {
-                (Some(put), _, _) => put.item(),
-                (_, Some(update), _) => update.key(),
-                (_, _, Some(check)) => check.key(),
-                _ => unreachable!("{action:?}"),
-            };
-            item["sk"].as_s().unwrap().clone()
-        };
-        actions.iter().map(sk).collect()
     }
 
     #[tokio::test]
@@ -293,7 +286,7 @@ mod tests {
         ])
         .await;
         let first = FixedAssetRegisterWrite {
-            based_on_version: 0,
+            register: register_at(0),
             changed_asset: Some(FixedAssetWrite {
                 asset: machine(None),
                 deleted: false,
@@ -301,7 +294,7 @@ mod tests {
             depreciation_entries: Vec::new(),
         };
         let second = FixedAssetRegisterWrite {
-            based_on_version: 4,
+            register: register_at(4),
             changed_asset: Some(FixedAssetWrite {
                 asset: disposed(),
                 deleted: true,
@@ -326,7 +319,7 @@ mod tests {
         assert_eq!(register.item(), &version);
         assert_eq!(
             register.condition_expression(),
-            Some("attribute_not_exists(sk)")
+            Some("attribute_not_exists(version)")
         );
         let [register, asset, check] = sent[1].as_slice() else {
             panic!("{:?}", sent[1]);
@@ -336,9 +329,9 @@ mod tests {
             register.item()["version"],
             AttributeValue::N("5".to_owned())
         );
-        assert_eq!(register.condition_expression(), Some("version = :base"));
+        assert_eq!(register.condition_expression(), Some("version = :version"));
         assert_eq!(
-            register.expression_attribute_values().unwrap()[":base"],
+            register.expression_attribute_values().unwrap()[":version"],
             AttributeValue::N("4".to_owned())
         );
         assert_eq!(asset.put().unwrap().item(), &disposed_machine_item(true));
@@ -355,7 +348,7 @@ mod tests {
         ])
         .await;
         let write = FixedAssetRegisterWrite {
-            based_on_version: 4,
+            register: register_at(4),
             changed_asset: Some(FixedAssetWrite {
                 asset: machine(None),
                 deleted: false,
@@ -392,11 +385,11 @@ mod tests {
         let sent = Transactions::default();
         let books = books(&[&transact(&sent).then_output(committed)]).await;
         let creation = FiscalYearCreation {
-            based_on_register_version: 4,
+            register: register_at(4),
             depreciation_entry: entry(2027, Some(2_000)),
         };
 
-        assert_eq!(books.create_fiscal_year(&creation).await, Ok(()));
+        assert!(books.create_fiscal_year(&creation).await.is_ok());
 
         let sent = sent.lock().unwrap();
         let mut keys = keys(&sent[0]);
@@ -406,7 +399,7 @@ mod tests {
             ["FY#2027", "FAREG", &format!("AT#{SOFTWARE}"), "MS#2027-12"]
         );
         let register = sent[0][1].put().unwrap();
-        assert_eq!(register.condition_expression(), Some("version = :base"));
+        assert_eq!(register.condition_expression(), Some("version = :version"));
         assert_eq!(
             register.item()["version"],
             AttributeValue::N("5".to_owned())
@@ -416,7 +409,7 @@ mod tests {
     #[tokio::test]
     async fn refuses_a_write_by_what_changed_since_it_was_read() {
         let write = FixedAssetRegisterWrite {
-            based_on_version: 4,
+            register: register_at(4),
             changed_asset: None,
             depreciation_entries: vec![entry(2026, Some(1_000))],
         };
@@ -425,7 +418,7 @@ mod tests {
         let cases: [(&'static [&'static str], _); 5] = [
             (&["ConditionalCheckFailed"], WriteError::Conflict),
             (&["TransactionConflict"], WriteError::Conflict),
-            (&["None", "ConditionalCheckFailed"], WriteError::Exists),
+            (&["None", "ConditionalCheckFailed"], WriteError::Conflict),
             (&["None", "None", "ConditionalCheckFailed"], year_changed),
             (
                 &["None", "None", "None", "ConditionalCheckFailed"],
@@ -491,11 +484,11 @@ mod tests {
         assert_eq!(
             register,
             Ok(FixedAssetRegister {
-                version: 7,
+                version: ConcurrencyVersion::new(7),
                 assets: vec![disposed()],
             })
         );
-        assert_eq!(empty, Ok(FixedAssetRegister::default()));
+        assert_eq!(empty, Ok(register_at(0)));
     }
 
     #[test]

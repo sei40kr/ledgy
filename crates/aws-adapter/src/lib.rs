@@ -10,9 +10,9 @@ mod transactions;
 pub use tenants::CognitoTenantDirectory;
 
 use application::ports::{
-    AddError, Books, CreateError, DepreciationEntry, FiscalYearCreation, FixedAssetRegister,
-    FixedAssetRegisterWrite, Ledger, OwnItem, OwnItems, RenameError, SignedRequest, StorageError,
-    Stored, StoredFile, TransactionPage, TransactionQuery, TransactionWrite, UpdateError,
+    AddError, Books, CreateError, DepreciationEntry, FiscalYearCreation, FixedAssetRegisterWrite,
+    Ledger, OwnItem, OwnItems, RenameError, SignedRequest, StorageError, Stored, StoredFile,
+    SystemTransactionWrite, TransactionPage, TransactionQuery, TransactionWrite, UpdateError,
     WriteError,
 };
 use application::principal::TenantAccess;
@@ -23,7 +23,9 @@ use aws_sdk_sts::types::Tag as SessionTag;
 use aws_types::SdkConfig;
 use chrono::{DateTime, Utc};
 use domain::account_title::AccountTitle;
+use domain::concurrency::Versioned;
 use domain::fiscal_year::{FiscalYear, OpenFiscalYear};
+use domain::fixed_asset::FixedAssetRegister;
 use domain::ids::{
     AccountTitleId, FiscalYearId, PartnerId, SupportingDocumentId, TagId, TenantId, TransactionId,
     UserId,
@@ -32,11 +34,11 @@ use domain::monthly_summary::MonthlySummary;
 use domain::partner::Partner;
 use domain::supporting_document::{LiveSupportingDocument, SupportingDocument};
 use domain::tag::Tag;
-use domain::transaction::{Revision, SystemTransactionSource, Transaction, TransactionContent};
+use domain::transaction::{Revision, SystemTransaction, SystemTransactionSource, Transaction};
 
-use crate::item::{Item, number, s};
+use crate::item::{Item, number, s, unchanged};
 use crate::own::{ACCOUNT_TITLES, PARTNERS, TAGS};
-use crate::transactions::Action;
+use crate::transactions::{Action, system_transaction_id};
 
 /// Opens a tenant's books by assuming the tenant role with a `tenant_id`
 /// session tag, so IAM limits every access to that tenant's partition and to
@@ -127,8 +129,14 @@ impl Ledger for DynamoDbLedger {
 }
 
 impl Books for DynamoDbBooks {
-    async fn create_fiscal_year(&self, creation: &FiscalYearCreation) -> Result<(), WriteError> {
-        self.apply(self.creation_actions(creation)).await
+    async fn create_fiscal_year(
+        &self,
+        creation: &FiscalYearCreation,
+    ) -> Result<OpenFiscalYear, WriteError> {
+        self.apply(self.creation_actions(creation)).await?;
+        let year = creation.depreciation_entry.year.clone();
+        let stored = year.version().next();
+        Ok(year.at_version(stored))
     }
 
     async fn fiscal_years(&self) -> Result<Vec<FiscalYear>, StorageError> {
@@ -141,20 +149,43 @@ impl Books for DynamoDbBooks {
         item.as_ref().map(fiscal_years::parse).transpose()
     }
 
-    async fn update_fiscal_year(
-        &self,
-        read: &FiscalYear,
-        updated: &FiscalYear,
-    ) -> Result<(), UpdateError> {
-        let put = Put::builder()
-            .table_name(&self.table_name)
-            .set_item(Some(fiscal_years::item(&self.tenant_id, updated)))
-            .condition_expression(fiscal_years::UNCHANGED)
-            .set_expression_attribute_values(Some(fiscal_years::values(read)))
-            .build()
+    async fn update_fiscal_year(&self, updated: &FiscalYear) -> Result<FiscalYear, UpdateError> {
+        let put = self
+            .year_put(updated)
             .map_err(|error| UpdateError::Storage(storage_error(error)))?;
-        self.update_if_unchanged(TransactWriteItem::builder().put(put).build())
-            .await
+        self.update_if_unchanged(put).await?;
+        Ok(updated.clone().at_version(updated.version().next()))
+    }
+
+    async fn update_household_apportionments(
+        &self,
+        updated: &OpenFiscalYear,
+        write: &SystemTransactionWrite,
+    ) -> Result<(), UpdateError> {
+        let written = async {
+            let change = self.system_change_as_read(write).await?;
+            let actions = || {
+                let put = self.year_put(&updated.clone().into())?;
+                let mut actions = vec![(put, Some(WriteError::Conflict))];
+                actions.extend(self.system_actions(&[], &[change], &write.summaries)?);
+                Ok(actions)
+            };
+            self.apply(actions()).await
+        };
+        written.await.map_err(|error| match error {
+            WriteError::Storage(error) => UpdateError::Storage(error),
+            WriteError::TooLarge => UpdateError::Storage(StorageError {
+                message: "the household apportionments take too many actions".to_owned(),
+            }),
+            WriteError::Exists
+            | WriteError::Stale
+            | WriteError::FiscalYearChanged(_)
+            | WriteError::AccountTitleDeleted(_)
+            | WriteError::PartnerDeleted(_)
+            | WriteError::TagDeleted(_)
+            | WriteError::SupportingDocumentDeleted(_)
+            | WriteError::Conflict => UpdateError::Conflict,
+        })
     }
 
     async fn account_titles(&self) -> Result<Vec<AccountTitle>, StorageError> {
@@ -293,13 +324,13 @@ impl Books for DynamoDbBooks {
         self.write(write).await
     }
 
-    async fn set_system_transaction(
+    async fn system_transaction(
         &self,
-        year: &OpenFiscalYear,
+        year: FiscalYearId,
         source: &SystemTransactionSource,
-        content: Option<&TransactionContent>,
-    ) -> Result<(), WriteError> {
-        self.set_system(year, source, content).await
+    ) -> Result<Option<SystemTransaction>, StorageError> {
+        let id = system_transaction_id(&self.tenant_id, year, source);
+        Ok(self.stored_system_transaction(&id).await?.live(id))
     }
 
     async fn fixed_assets(&self) -> Result<FixedAssetRegister, StorageError> {
@@ -423,9 +454,9 @@ impl DynamoDbBooks {
                 TransactWriteItem::builder().put(put).build(),
                 Some(WriteError::Exists),
             ),
-            self.next_register_version(creation.based_on_register_version)?,
+            self.next_register_version(&creation.register)?,
         ];
-        actions.extend(self.system_actions(&[], change.as_slice())?);
+        actions.extend(self.system_actions(&[], change.as_slice(), &[])?);
         Ok(actions)
     }
 
@@ -451,12 +482,25 @@ impl DynamoDbBooks {
             })
     }
 
+    fn year_put(&self, updated: &FiscalYear) -> Result<TransactWriteItem, BuildError> {
+        let item = fiscal_years::item(&self.tenant_id, updated);
+        let (condition, values) = unchanged(updated);
+        let put = Put::builder()
+            .table_name(&self.table_name)
+            .set_item(Some(item))
+            .condition_expression(condition)
+            .set_expression_attribute_values(values)
+            .build()?;
+        Ok(TransactWriteItem::builder().put(put).build())
+    }
+
     fn year_unchanged(&self, year: &OpenFiscalYear) -> Result<TransactWriteItem, BuildError> {
+        let (condition, values) = unchanged(year);
         let check = ConditionCheck::builder()
             .table_name(&self.table_name)
             .set_key(Some(self.key(fiscal_years::sk(year.id()))))
-            .condition_expression(fiscal_years::UNCHANGED)
-            .set_expression_attribute_values(Some(fiscal_years::values(&year.clone().into())))
+            .condition_expression(condition)
+            .set_expression_attribute_values(values)
             .build()?;
         Ok(TransactWriteItem::builder().condition_check(check).build())
     }
@@ -571,6 +615,7 @@ mod tests {
     use domain::supporting_document::ContentType;
 
     use application::ports::OwnItem;
+    use domain::concurrency::ConcurrencyVersion;
 
     use super::*;
 
@@ -703,7 +748,10 @@ mod tests {
     /// The creation of `id` in books whose register was never written.
     fn creation(id: i32) -> FiscalYearCreation {
         FiscalYearCreation {
-            based_on_register_version: 0,
+            register: FixedAssetRegister {
+                version: ConcurrencyVersion::UNVERSIONED,
+                assets: Vec::new(),
+            },
             depreciation_entry: DepreciationEntry {
                 year: year(id, ConsumptionTaxMethod::Exempt),
                 content: None,
@@ -731,7 +779,7 @@ mod tests {
         let books = ledger.open(&access(TENANT_A)).await.unwrap();
         let year = creation(2026);
 
-        assert_eq!(books.create_fiscal_year(&year).await, Ok(()));
+        assert!(books.create_fiscal_year(&year).await.is_ok());
         assert_eq!(
             books.create_fiscal_year(&year).await,
             Err(WriteError::Exists)
@@ -761,7 +809,7 @@ mod tests {
 
         for tenant_id in [TENANT_A, TENANT_B] {
             let books = ledger.open(&access(tenant_id)).await.unwrap();
-            assert_eq!(books.create_fiscal_year(&year).await, Ok(()));
+            assert!(books.create_fiscal_year(&year).await.is_ok());
         }
 
         assert_eq!(
@@ -831,14 +879,19 @@ mod tests {
         ledger.open(&access(TENANT_A)).await.unwrap()
     }
 
-    fn fiscal_year_item(year: &FiscalYear) -> Item {
+    fn at_version(year: impl Into<FiscalYear>, version: u64) -> FiscalYear {
+        year.into().at_version(ConcurrencyVersion::new(version))
+    }
+
+    fn item_left_by_writing(year: &FiscalYear) -> Item {
         fiscal_years::item(&TenantId::new(TENANT_A).unwrap(), year)
     }
 
     #[tokio::test]
     async fn reads_one_year_by_its_key_and_none_when_absent() {
-        let stored: FiscalYear = year(2026, ConsumptionTaxMethod::General).into();
-        let item = fiscal_year_item(&stored);
+        let year = year(2026, ConsumptionTaxMethod::General);
+        let item = item_left_by_writing(&at_version(year.clone(), 1));
+        let stored = at_version(year, 2);
         let get = |sk: &'static str| {
             mock!(aws_sdk_dynamodb::Client::get_item).match_requests(move |req| {
                 req.consistent_read() == Some(true)
@@ -868,10 +921,13 @@ mod tests {
 
     #[tokio::test]
     async fn lists_years_across_every_page() {
-        let years: Vec<FiscalYear> = (2024..=2026)
-            .map(|id| year(id, ConsumptionTaxMethod::Exempt).into())
+        let years: Vec<_> = (2024..=2026)
+            .map(|id| at_version(year(id, ConsumptionTaxMethod::Exempt), 1))
             .collect();
-        let items: Vec<Item> = years.iter().map(fiscal_year_item).collect();
+        let items: Vec<Item> = years
+            .iter()
+            .map(|year| item_left_by_writing(&at_version(year.clone(), 0)))
+            .collect();
         let first_page = items[..2].to_vec();
         let last_page = items[2..].to_vec();
         let last_key = Item::from([
@@ -926,6 +982,7 @@ mod tests {
                 DateTime::from_timestamp(2, 0).unwrap(),
             )
             .into();
+        let updated = at_version(updated, 4);
         let sent = Transactions::default();
         let books = books(&[
             &transact(&sent).then_output(committed),
@@ -935,15 +992,18 @@ mod tests {
         ])
         .await;
 
-        assert_eq!(books.update_fiscal_year(&read, &updated).await, Ok(()));
+        assert_eq!(
+            books.update_fiscal_year(&updated).await,
+            Ok(at_version(updated.clone(), 5))
+        );
         for _ in 0..2 {
             assert_eq!(
-                books.update_fiscal_year(&read, &updated).await,
+                books.update_fiscal_year(&updated).await,
                 Err(UpdateError::Conflict)
             );
         }
         assert!(matches!(
-            books.update_fiscal_year(&read, &updated).await,
+            books.update_fiscal_year(&updated).await,
             Err(UpdateError::Storage(_))
         ));
 
@@ -954,17 +1014,12 @@ mod tests {
                 panic!("one action per write, got {actions:?}");
             };
             let put = action.put().unwrap();
-            assert_eq!(put.item(), &fiscal_year_item(&updated));
-            assert_eq!(
-                put.condition_expression(),
-                Some("size(closing_records) = :count AND consumption_tax_method = :method")
-            );
+            assert_eq!(put.item(), &item_left_by_writing(&updated));
+            assert_eq!(put.item()["version"], AttributeValue::N("5".to_owned()));
+            assert_eq!(put.condition_expression(), Some("version = :version"));
             assert_eq!(
                 put.expression_attribute_values(),
-                Some(&values(&[
-                    (":count", AttributeValue::N("1".to_owned())),
-                    (":method", s("simplified")),
-                ]))
+                Some(&values(&[(":version", AttributeValue::N("4".to_owned()))]))
             );
         }
     }
@@ -1046,10 +1101,10 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(books.create_fiscal_year(&creation(2026)).await, Ok(()));
+        assert!(books.create_fiscal_year(&creation(2026)).await.is_ok());
         assert_eq!(
-            books.update_fiscal_year(&open.into(), &closed.into()).await,
-            Ok(())
+            books.update_fiscal_year(&closed.clone().into()).await,
+            Ok(at_version(closed, 1))
         );
         assert_eq!(books.add_upload(&document).await, Ok(()));
         assert_eq!(books.add_supporting_document(&document).await, Ok(()));
@@ -1088,6 +1143,19 @@ mod tests {
                     .build(),
             )
         }
+    }
+
+    pub(crate) fn keys(actions: &[TransactWriteItem]) -> Vec<String> {
+        let sk = |action: &TransactWriteItem| {
+            let item = match (action.put(), action.update(), action.condition_check()) {
+                (Some(put), _, _) => put.item(),
+                (_, Some(update), _) => update.key(),
+                (_, _, Some(check)) => check.key(),
+                _ => unreachable!("{action:?}"),
+            };
+            item["sk"].as_s().unwrap().clone()
+        };
+        actions.iter().map(sk).collect()
     }
 
     pub(crate) fn committed() -> TransactWriteItemsOutput {

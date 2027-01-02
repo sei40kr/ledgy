@@ -50,14 +50,14 @@ pub async fn create_fiscal_year<L: Ledger>(
         .map_err(CreateFiscalYearError::Storage)?;
     let rows = depreciation_rows(&register.assets, year);
     let creation = FiscalYearCreation {
-        based_on_register_version: register.version,
-        depreciation_entry: entry_for(fiscal_year.clone(), &rows)
+        register,
+        depreciation_entry: entry_for(fiscal_year, &rows)
             .map_err(CreateFiscalYearError::DepreciationNotBookable)?,
     };
-    match books.create_fiscal_year(&creation).await {
-        Ok(()) => Ok(fiscal_year),
-        Err(error) => Err(refusal(year, error)),
-    }
+    books
+        .create_fiscal_year(&creation)
+        .await
+        .map_err(|error| refusal(year, error))
 }
 
 fn refusal(year: FiscalYearId, error: WriteError) -> CreateFiscalYearError {
@@ -299,7 +299,7 @@ mod tests {
 
         let refused = books
             .write_fixed_asset_register(&FixedAssetRegisterWrite {
-                based_on_version: read.version,
+                register: read,
                 changed_asset: None,
                 depreciation_entries: Vec::new(),
             })

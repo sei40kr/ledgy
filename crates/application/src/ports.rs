@@ -4,7 +4,7 @@ use std::future::Future;
 use chrono::{DateTime, NaiveDate, Utc};
 use domain::account_title::AccountTitle;
 use domain::fiscal_year::{FiscalYear, OpenFiscalYear};
-use domain::fixed_asset::FixedAsset;
+use domain::fixed_asset::{FixedAsset, FixedAssetRegister};
 use domain::ids::{
     AccountTitleId, FiscalYearId, PartnerId, RevisionNumber, SupportingDocumentId, TagId, TenantId,
     TransactionId,
@@ -14,8 +14,8 @@ use domain::partner::Partner;
 use domain::supporting_document::{LiveSupportingDocument, SupportingDocument};
 use domain::tag::Tag;
 use domain::transaction::{
-    LiveTransaction, ReferenceChanges, Revision, SystemTransactionSource, Transaction,
-    TransactionContent, UserTransaction,
+    LiveTransaction, ReferenceChanges, Revision, SystemTransaction, SystemTransactionSource,
+    Transaction, TransactionContent, UserTransaction,
 };
 
 use crate::principal::TenantAccess;
@@ -46,14 +46,13 @@ pub trait TenantDirectory: Sync {
 /// One tenant's books.
 pub trait Books: Send + Sync {
     /// Writes the year with its depreciation entry, or nothing. Refused as
-    /// [`WriteError::Exists`] if the tenant has a fiscal year with its ID, and
-    /// as [`WriteError::Conflict`] unless the register is still at the version
-    /// the creation is based on. The register moves to the next version, so a
-    /// register write that did not see the year is refused.
+    /// [`WriteError::Exists`] if the tenant has a fiscal year with its ID. The
+    /// register moves to the next version, so a register write that did not see
+    /// the year is refused.
     fn create_fiscal_year(
         &self,
         creation: &FiscalYearCreation,
-    ) -> impl Future<Output = Result<(), WriteError>> + Send;
+    ) -> impl Future<Output = Result<OpenFiscalYear, WriteError>> + Send;
 
     /// Every fiscal year of the tenant, in no particular order.
     fn fiscal_years(&self) -> impl Future<Output = Result<Vec<FiscalYear>, StorageError>> + Send;
@@ -63,12 +62,19 @@ pub trait Books: Send + Sync {
         id: FiscalYearId,
     ) -> impl Future<Output = Result<Option<FiscalYear>, StorageError>> + Send;
 
-    /// Replaces the stored year `read` with `updated`, the same year after one
-    /// change, only if no other write changed it since it was read.
+    /// Stores `updated`, the year as read after one change, and returns it at
+    /// its next version.
     fn update_fiscal_year(
         &self,
-        read: &FiscalYear,
         updated: &FiscalYear,
+    ) -> impl Future<Output = Result<FiscalYear, UpdateError>> + Send;
+
+    /// Stores `updated`, the year as read after its household apportionments
+    /// changed, and applies `write`, which follows from them, all at once.
+    fn update_household_apportionments(
+        &self,
+        updated: &OpenFiscalYear,
+        write: &SystemTransactionWrite,
     ) -> impl Future<Output = Result<(), UpdateError>> + Send;
 
     /// The tenant's own account titles that are not deleted, in no particular
@@ -211,25 +217,18 @@ pub trait Books: Send + Sync {
         write: &TransactionWrite,
     ) -> impl Future<Output = Result<(), WriteError>> + Send;
 
-    /// Makes `content`, dated in `year`, the content of the system transaction
-    /// made from `source` in `year`, or leaves the source without one when
-    /// `content` is `None`, whatever is stored before. The monthly summaries
-    /// and the references follow. Refused if `year`, as read open, changed
-    /// since.
-    fn set_system_transaction(
+    fn system_transaction(
         &self,
-        year: &OpenFiscalYear,
+        year: FiscalYearId,
         source: &SystemTransactionSource,
-        content: Option<&TransactionContent>,
-    ) -> impl Future<Output = Result<(), WriteError>> + Send;
+    ) -> impl Future<Output = Result<Option<SystemTransaction>, StorageError>> + Send;
 
+    /// The tenant's fixed assets that are not deleted, in no particular order.
     fn fixed_assets(&self)
     -> impl Future<Output = Result<FixedAssetRegister, StorageError>> + Send;
 
-    /// Applies `write` all at once, or nothing of it, only if the register is
-    /// still at the version it is based on and each of its fiscal years is
-    /// unchanged since it was read open. The register moves to the next
-    /// version even when no asset changes. The entries replace whatever is
+    /// Applies `write` all at once, or nothing of it. The register moves to the
+    /// next version even when no asset changes. The entries replace whatever is
     /// booked before, and the monthly summaries and the references follow.
     fn write_fixed_asset_register(
         &self,
@@ -299,16 +298,9 @@ pub trait Books: Send + Sync {
     ) -> impl Future<Output = Result<SignedRequest, StorageError>> + Send;
 }
 
-/// The tenant's fixed assets that are not deleted, in no particular order.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct FixedAssetRegister {
-    pub version: u64,
-    pub assets: Vec<FixedAsset>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FixedAssetRegisterWrite {
-    pub based_on_version: u64,
+    pub register: FixedAssetRegister,
     pub changed_asset: Option<FixedAssetWrite>,
     pub depreciation_entries: Vec<DepreciationEntry>,
 }
@@ -325,9 +317,21 @@ pub struct DepreciationEntry {
     pub content: Option<TransactionContent>,
 }
 
+/// Makes `content` the content of the system transaction `source` has in
+/// `year`, or leaves the source without one, replacing `read`. It was computed
+/// from `read` and `summaries`, so it lands only while both are as read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemTransactionWrite {
+    pub source: SystemTransactionSource,
+    pub year: FiscalYearId,
+    pub read: Option<SystemTransaction>,
+    pub summaries: Vec<MonthlySummary>,
+    pub content: Option<TransactionContent>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FiscalYearCreation {
-    pub based_on_register_version: u64,
+    pub register: FixedAssetRegister,
     pub depreciation_entry: DepreciationEntry,
 }
 
@@ -420,10 +424,11 @@ pub struct TransactionWrite {
     /// The transaction after the write, its new revision current.
     pub transaction: UserTransaction,
     /// The fiscal years the transaction's dates fall in before and after the
-    /// write, each as read open. The write is refused if any changed since.
+    /// write.
     pub years: Vec<OpenFiscalYear>,
     pub summary_deltas: BTreeMap<Month, AccountTitleTotals>,
     pub references: ReferenceChanges,
+    pub system_transactions: Vec<SystemTransactionWrite>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

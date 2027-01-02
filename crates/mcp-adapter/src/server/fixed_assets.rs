@@ -10,10 +10,11 @@ use application::ports::{Ledger, TenantDirectory};
 use application::principal::Principal;
 use application::register_fixed_asset::{self, WriteFixedAssetError};
 use chrono::Datelike;
+use domain::business_share::BusinessShare;
 use domain::fixed_asset::{
-    BusinessShare, Depreciation, DepreciationEntryError, DepreciationMethod, FixedAsset,
-    FixedAssetContent, FixedAssetError, FixedAssetKind, MethodColumn, MethodKind, RateColumn,
-    UsefulLife, UsefulLifeMismatchError,
+    Depreciation, DepreciationEntryError, DepreciationMethod, FixedAsset, FixedAssetContent,
+    FixedAssetError, FixedAssetKind, MethodColumn, MethodKind, RateColumn, UsefulLife,
+    UsefulLifeMismatchError,
 };
 use domain::ids::{AccountTitleId, FiscalYearId, FixedAssetId, TenantId};
 use domain::money::{MAX_SAFE_YEN, MonetaryAmount, PositiveMonetaryAmount};

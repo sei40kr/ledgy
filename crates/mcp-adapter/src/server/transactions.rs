@@ -32,6 +32,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::account_titles::{account_title_id, tax_category};
+use super::household_apportionment::household_part_out_of_range;
 use super::partners::partner_id;
 use super::supporting_documents::{self, supporting_document_id};
 use super::tags::tag_id;
@@ -157,7 +158,7 @@ struct ListTransactionsParams {
 #[tool_router(router = transaction_router, vis = "pub(super)")]
 impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServer<L, D> {
     #[tool(
-        description = "Record a transaction: lines whose debit and credit totals are equal, dated in an open fiscal year, optionally naming partners, tags, and the supporting documents that evidence it. A side without a tax category takes its account title's default. Returns the transaction at revision 1."
+        description = "Record a transaction: lines whose debit and credit totals are equal, dated in an open fiscal year, optionally naming partners, tags, and the supporting documents that evidence it. A side without a tax category takes its account title's default. For an expense with a household apportionment (家事按分), give the whole amount: the household part is booked automatically. Returns the transaction at revision 1."
     )]
     async fn record_transaction(
         &self,
@@ -630,6 +631,7 @@ pub(super) fn write_refusal(
             "{}年の会計年度は締められているため、その年の取引は記録も変更もできません。",
             error.id.year()
         ),
+        E::HouseholdPartOutOfRange(error) => household_part_out_of_range(error),
         E::TooManyChanges(_) => {
             "一度に変える勘定科目・取引先・タグ・証憑が多すぎます。取引を分けるか、変更を何回かに分けてください。"
                 .to_owned()
@@ -746,6 +748,7 @@ mod tests {
     use application::fakes::InMemoryLedger;
     use application::ports::StorageError;
     use domain::account_title::TaxCategory;
+    use domain::concurrency::ConcurrencyVersion;
     use domain::fiscal_year::{ConsumptionTaxMethod, OpenFiscalYear};
     use domain::ids::FiscalYearId;
 
@@ -1096,6 +1099,7 @@ mod tests {
         .unwrap();
         SystemTransaction {
             id: transaction_id(ID.to_owned()).unwrap(),
+            version: ConcurrencyVersion::UNVERSIONED,
             content,
         }
     }

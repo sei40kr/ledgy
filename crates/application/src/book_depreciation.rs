@@ -44,7 +44,7 @@ pub async fn book_depreciation<L: Ledger>(
     let entry = entry_for(year, &rows).map_err(E::NotBookable)?;
     let content = entry.content.clone();
     let write = FixedAssetRegisterWrite {
-        based_on_version: register.version,
+        register,
         changed_asset: None,
         depreciation_entries: vec![entry],
     };
@@ -85,8 +85,9 @@ pub(crate) fn entry_for(
 
 #[cfg(test)]
 mod tests {
+    use domain::business_share::BusinessShare;
     use domain::fiscal_year::{ConsumptionTaxMethod, FiscalYearClosedError, OpenFiscalYear};
-    use domain::fixed_asset::{BusinessShare, FixedAssetContent};
+    use domain::fixed_asset::FixedAssetContent;
     use domain::ids::UserId;
     use domain::monthly_summary::{AccountTitleTotals, Month, SideTotals};
 

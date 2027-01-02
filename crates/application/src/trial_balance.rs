@@ -135,6 +135,7 @@ pub fn trial_balance(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use domain::concurrency::ConcurrencyVersion;
     use domain::fiscal_year::{ConsumptionTaxMethod, OpenFiscalYear};
     use domain::monthly_summary::Month;
 
@@ -272,6 +273,7 @@ pub(crate) mod tests {
     fn summary(month: &str, entries: &[(&str, i64, i64)]) -> MonthlySummary {
         MonthlySummary {
             month: Month::of(format!("{month}-01").parse().unwrap()),
+            version: ConcurrencyVersion::UNVERSIONED,
             totals: entries
                 .iter()
                 .map(|&(name, debit, credit)| (id(name), SideTotals { debit, credit }))

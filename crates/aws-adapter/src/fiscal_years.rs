@@ -1,27 +1,26 @@
 //! A fiscal year's item: sort key `FY#<year>` in the tenant's partition,
-//! holding `consumption_tax_method` and `closing_records`, a list of maps of
-//! `action`, `by`, and `at` (RFC 3339), oldest first.
+//! holding
 //!
-//! Closing records only grow, so the number of them and the consumption tax
-//! method together tell whether a year changed since it was read. A write
-//! based on a read conditions on both.
+//! - `consumption_tax_method`;
+//! - `household_apportionments`, a list of maps of `account_title_id` and
+//!   `business_share` (number, in percent), absent when there is none;
+//! - `closing_records`, a list of maps of `action`, `by`, and `at` (RFC 3339),
+//!   oldest first;
+//! - `version` (number).
 
 use application::ports::StorageError;
 use aws_sdk_dynamodb::types::AttributeValue;
 use chrono::{DateTime, SecondsFormat, Utc};
+use domain::business_share::BusinessShare;
 use domain::fiscal_year::{
     ClosingAction, ClosingRecord, ConsumptionTaxMethod, FiscalYear, OpenFiscalYear,
 };
-use domain::ids::{FiscalYearId, TenantId, UserId};
+use domain::household_apportionment::HouseholdApportionment;
+use domain::ids::{AccountTitleId, FiscalYearId, TenantId, UserId};
 
-use crate::item::{Item, list, malformed, s, string};
+use crate::item::{Item, list, malformed, number, s, set_next_version, string, version};
 
 pub(crate) const PREFIX: &str = "FY#";
-
-/// Holds for the stored year exactly when it still is the year that `values`
-/// was built from.
-pub(crate) const UNCHANGED: &str =
-    "size(closing_records) = :count AND consumption_tax_method = :method";
 
 pub(crate) fn sk(id: FiscalYearId) -> String {
     format!("{PREFIX}{}", id.year())
@@ -42,7 +41,7 @@ pub(crate) fn item(tenant_id: &TenantId, year: &FiscalYear) -> Item {
             ]))
         })
         .collect();
-    Item::from([
+    let mut item = Item::from([
         ("tenant_id".to_owned(), s(tenant_id.as_str())),
         ("sk".to_owned(), s(sk(year.id()))),
         (
@@ -50,21 +49,30 @@ pub(crate) fn item(tenant_id: &TenantId, year: &FiscalYear) -> Item {
             s(year.consumption_tax_method().spelling()),
         ),
         ("closing_records".to_owned(), AttributeValue::L(records)),
-    ])
-}
-
-/// The values [`UNCHANGED`] compares the stored year with.
-pub(crate) fn values(year: &FiscalYear) -> Item {
-    Item::from([
-        (
-            ":count".to_owned(),
-            AttributeValue::N(year.closing_records().len().to_string()),
-        ),
-        (
-            ":method".to_owned(),
-            s(year.consumption_tax_method().spelling()),
-        ),
-    ])
+    ]);
+    let apportionments: Vec<_> = year
+        .household_apportionments()
+        .iter()
+        .map(|apportionment| {
+            let id = AccountTitleId::Expense(apportionment.account_title_id().clone());
+            let percent = apportionment.business_share().percent();
+            AttributeValue::M(Item::from([
+                ("account_title_id".to_owned(), s(id.to_string())),
+                (
+                    "business_share".to_owned(),
+                    AttributeValue::N(percent.to_string()),
+                ),
+            ]))
+        })
+        .collect();
+    if !apportionments.is_empty() {
+        item.insert(
+            "household_apportionments".to_owned(),
+            AttributeValue::L(apportionments),
+        );
+    }
+    set_next_version(&mut item, year);
+    item
 }
 
 /// Rebuilds a year by replaying its closing records from an open year.
@@ -76,9 +84,16 @@ pub(crate) fn parse(item: &Item) -> Result<FiscalYear, StorageError> {
         .ok_or_else(|| malformed(item, "the sort key holds no year"))?;
     let method = ConsumptionTaxMethod::from_spelling(string(item, "consumption_tax_method")?)
         .ok_or_else(|| malformed(item, "unknown consumption tax method"))?;
-    let mut year = OpenFiscalYear::new(id, method)
-        .map(FiscalYear::Open)
-        .map_err(|_| malformed(item, "the year is out of range"))?;
+    let mut year =
+        OpenFiscalYear::new(id, method).map_err(|_| malformed(item, "the year is out of range"))?;
+    if item.contains_key("household_apportionments") {
+        for apportionment in list(item, "household_apportionments")? {
+            year.household_apportionments_mut()
+                .set(household_apportionment(item, apportionment)?)
+                .map_err(|_| malformed(item, "too many household apportionments"))?;
+        }
+    }
+    let mut year = FiscalYear::Open(year);
     for record in list(item, "closing_records")? {
         let record = record
             .as_m()
@@ -96,7 +111,26 @@ pub(crate) fn parse(item: &Item) -> Result<FiscalYear, StorageError> {
             }
         };
     }
-    Ok(year)
+    Ok(year.at_version(version(item)?))
+}
+
+fn household_apportionment(
+    item: &Item,
+    stored: &AttributeValue,
+) -> Result<HouseholdApportionment, StorageError> {
+    let stored = stored
+        .as_m()
+        .map_err(|_| malformed(item, "a household apportionment is not a map"))?;
+    let Ok(AccountTitleId::Expense(id)) = string(stored, "account_title_id")?.parse() else {
+        return Err(malformed(
+            item,
+            "a household apportionment names no expense",
+        ));
+    };
+    let business_share = BusinessShare::new(number(stored, "business_share")?)
+        .map_err(|_| malformed(item, "a business share is over 100"))?;
+    HouseholdApportionment::restore(id, business_share)
+        .map_err(|_| malformed(item, "a household apportionment leaves no household part"))
 }
 
 fn closing_record(item: &Item, record: &Item) -> Result<ClosingRecord, StorageError> {
@@ -112,8 +146,11 @@ fn closing_record(item: &Item, record: &Item) -> Result<ClosingRecord, StorageEr
 
 #[cfg(test)]
 mod tests {
+    use domain::account_title::AccountTitle;
+    use domain::concurrency::ConcurrencyVersion;
+
     use super::*;
-    use crate::tests::TENANT_A;
+    use crate::tests::{TENANT_A, expense_u};
 
     fn at(seconds: i64, nanos: u32) -> DateTime<Utc> {
         DateTime::from_timestamp(seconds, nanos).unwrap()
@@ -127,6 +164,14 @@ mod tests {
         OpenFiscalYear::new(FiscalYearId::new(2026), method).unwrap()
     }
 
+    fn books_at(percent: u64) -> HouseholdApportionment {
+        let AccountTitle::Expense(books) = expense_u("書籍代") else {
+            unreachable!("expense_u is an expense")
+        };
+        let share = BusinessShare::new(percent).unwrap();
+        HouseholdApportionment::new(&books, share).unwrap()
+    }
+
     fn record(action: &str, by: &str, at: &str) -> AttributeValue {
         AttributeValue::M(Item::from([
             ("action".to_owned(), s(action)),
@@ -136,10 +181,15 @@ mod tests {
     }
 
     #[test]
-    fn lays_out_a_year_with_its_closing_records_in_its_tenants_partition() {
-        let year = open(ConsumptionTaxMethod::General)
+    fn stores_a_year_under_its_tenant_with_its_settings_closing_records_and_next_version() {
+        let mut year = open(ConsumptionTaxMethod::General);
+        year.household_apportionments_mut()
+            .set(books_at(60))
+            .unwrap();
+        let year = year
             .close(user("u-1"), at(1_798_761_600, 0))
-            .reopen(user("u-2"), at(1_798_761_601, 250_000_000));
+            .reopen(user("u-2"), at(1_798_761_601, 250_000_000))
+            .at_version(ConcurrencyVersion::new(2));
 
         assert_eq!(
             item(&TenantId::new(TENANT_A).unwrap(), &year.into()),
@@ -148,12 +198,23 @@ mod tests {
                 ("sk".to_owned(), s("FY#2026")),
                 ("consumption_tax_method".to_owned(), s("general")),
                 (
+                    "household_apportionments".to_owned(),
+                    AttributeValue::L(vec![AttributeValue::M(Item::from([
+                        ("account_title_id".to_owned(), s("expense_u")),
+                        (
+                            "business_share".to_owned(),
+                            AttributeValue::N("60".to_owned())
+                        ),
+                    ]))])
+                ),
+                (
                     "closing_records".to_owned(),
                     AttributeValue::L(vec![
                         record("close", "u-1", "2027-01-01T00:00:00Z"),
                         record("reopen", "u-2", "2027-01-01T00:00:01.250Z"),
                     ])
                 ),
+                ("version".to_owned(), AttributeValue::N("3".to_owned())),
             ])
         );
     }
@@ -161,13 +222,29 @@ mod tests {
     #[test]
     fn reads_back_every_year_it_writes() {
         let tenant_id = TenantId::new(TENANT_A).unwrap();
-        let open = open(ConsumptionTaxMethod::TwoTenthsSpecial);
+        let mut open = open(ConsumptionTaxMethod::TwoTenthsSpecial);
+        open.household_apportionments_mut()
+            .set(books_at(0))
+            .unwrap();
         let closed = open.clone().close(user("u-1"), at(1, 123_456_789));
         let reopened = closed.clone().reopen(user("u-1"), at(2, 0));
 
         for year in [open.into(), closed.into(), FiscalYear::from(reopened)] {
-            assert_eq!(parse(&item(&tenant_id, &year)), Ok(year));
+            let year = year.at_version(ConcurrencyVersion::new(2));
+            assert_eq!(
+                parse(&item(&tenant_id, &year)),
+                Ok(year.at_version(ConcurrencyVersion::new(3)))
+            );
         }
+    }
+
+    #[test]
+    fn reads_a_year_stored_without_a_version() {
+        let year = FiscalYear::from(open(ConsumptionTaxMethod::Exempt));
+        let mut item = item(&TenantId::new(TENANT_A).unwrap(), &year);
+        item.remove("version");
+
+        assert_eq!(parse(&item), Ok(year));
     }
 
     #[test]
