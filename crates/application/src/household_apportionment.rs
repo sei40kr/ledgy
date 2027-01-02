@@ -62,13 +62,10 @@ pub(crate) async fn entry<B: Books>(
                 .unwrap_or_else(|| MonthlySummary::empty(month))
         })
         .collect();
-    let own = books
-        .account_titles_including_deleted()
-        .await
-        .map_err(EntryError::Storage)?;
+    let own = books.account_titles().await.map_err(EntryError::Storage)?;
     let expenses: Vec<Expense> = standard_account_titles()
         .into_iter()
-        .chain(own.into_iter().map(|own| own.value))
+        .chain(own)
         .filter_map(|title| match title {
             AccountTitle::Expense(expense) => Some(expense),
             _ => None,

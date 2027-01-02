@@ -22,7 +22,7 @@ pub struct HouseholdApportionment {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HouseholdApportionmentError {
     DepreciationExpense { id: ExpenseAccountTitleId },
-    NoHouseholdPart { id: ExpenseAccountTitleId },
+    NoHouseholdPart,
 }
 
 impl HouseholdApportionment {
@@ -42,7 +42,7 @@ impl HouseholdApportionment {
         business_share: BusinessShare,
     ) -> Result<Self, HouseholdApportionmentError> {
         if business_share.percent() == 100 {
-            return Err(HouseholdApportionmentError::NoHouseholdPart { id: expense_id });
+            return Err(HouseholdApportionmentError::NoHouseholdPart);
         }
         Ok(Self {
             expense_id,
@@ -127,10 +127,6 @@ pub fn household_apportionment_entry<'a>(
     let mut lines = Vec::new();
     for apportionment in year.household_apportionments().iter() {
         let id = apportionment.expense_id();
-        let expense = expenses
-            .iter()
-            .find(|expense| expense.id() == id)
-            .ok_or_else(|| E::UnknownExpense { id: id.clone() })?;
         let balance = balances.get(&AccountTitleId::Expense(id.clone()));
         let household_part = apportionment.household_part_of(balance.copied().unwrap_or_default());
         let amount = household_part.saturating_abs();
@@ -138,6 +134,10 @@ pub fn household_apportionment_entry<'a>(
         let Ok(amount) = PositiveMonetaryAmount::new(amount) else {
             continue;
         };
+        let expense = expenses
+            .iter()
+            .find(|expense| expense.id() == id)
+            .ok_or_else(|| E::UnknownExpense { id: id.clone() })?;
         let drawings = Side::Asset {
             account_title_id: owner_drawings_id(),
             tax_category: PurchaseTaxCategory::OutOfScope,
@@ -262,12 +262,9 @@ mod tests {
 
     #[test]
     fn refuses_a_business_share_of_100_percent() {
-        let rent = expense(rent());
-
-        let id = rent.id().clone();
         assert_eq!(
-            apportionment(&rent, 100),
-            Err(HouseholdApportionmentError::NoHouseholdPart { id })
+            apportionment(&expense(rent()), 100),
+            Err(HouseholdApportionmentError::NoHouseholdPart)
         );
     }
 

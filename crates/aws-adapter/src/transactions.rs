@@ -1718,7 +1718,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn records_an_apportioned_expense_with_its_entry_while_every_summary_is_as_read() {
+    async fn records_a_transaction_and_the_system_transaction_in_one_write() {
         let sent = Transactions::default();
         let books = books(&[&finding(None), &transact(&sent).then_output(committed)]).await;
         let mut write = creation();
@@ -1753,7 +1753,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn books_both_in_one_action_when_they_fall_in_the_same_month() {
+    async fn updates_a_summary_once_when_both_transactions_fall_in_its_month() {
         let sent = Transactions::default();
         let books = books(&[&finding(None), &transact(&sent).then_output(committed)]).await;
         let recorded = recorded(1, date(12, 1));
@@ -1797,7 +1797,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sends_nothing_when_the_system_transaction_is_not_the_one_the_entry_read() {
+    async fn sends_nothing_when_the_system_transaction_changed_since_it_was_read() {
         let changed = finding(Some(system_item(date(1, 15), true).await));
 
         let refused = write_apportioned_expense(&[&changed]).await;
@@ -1806,9 +1806,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refuses_as_a_conflict_when_the_entry_or_a_summary_changes_before_the_write() {
-        let (entry, summaries) = (2, 7..19);
-        for changed in iter::once(entry).chain(summaries) {
+    async fn refuses_as_a_conflict_when_anything_the_entry_read_changes() {
+        let (system_transaction, summaries) = (2, 7..19);
+        for changed in iter::once(system_transaction).chain(summaries) {
             let sent = Transactions::default();
             let refusing = transact(&sent).then_error(canceled(failing_at(changed)));
 
@@ -1819,23 +1819,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sets_a_household_apportionment_with_its_entry_while_all_is_as_read() {
+    async fn refuses_a_household_apportionment_as_a_conflict_when_the_year_changed() {
         let sent = Transactions::default();
-        let books = books(&[
-            &finding(None),
-            &transact(&sent).then_output(committed),
-            &finding(None),
-            &transact(&sent).then_error(canceled(&["ConditionalCheckFailed"])),
-        ])
-        .await;
-        let updated = year().into();
+        let refusing = transact(&sent).then_error(canceled(&["ConditionalCheckFailed"]));
+        let books = books(&[&finding(None), &refusing]).await;
         let entry = entry_read_when_only_january_had_a_version();
 
-        for expected in [Ok(()), Err(UpdateError::Conflict)] {
-            let written = books.update_household_apportionment(&updated, &entry).await;
-            assert_eq!(written, expected);
-        }
+        let refused = books
+            .update_household_apportionment(&year().into(), &entry)
+            .await;
 
+        assert_eq!(refused, Err(UpdateError::Conflict));
+    }
+
+    #[tokio::test]
+    async fn stores_a_household_apportionment_and_the_system_transaction_in_one_write() {
+        let sent = Transactions::default();
+        let books = books(&[&finding(None), &transact(&sent).then_output(committed)]).await;
+        let entry = entry_read_when_only_january_had_a_version();
+
+        let written = books
+            .update_household_apportionment(&year().into(), &entry)
+            .await;
+
+        assert_eq!(written, Ok(()));
         let actions = sent.lock().unwrap().remove(0);
         assert_eq!(
             keys(&actions[..3]),

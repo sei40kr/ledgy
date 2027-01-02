@@ -231,7 +231,7 @@ fn set_refusal(error: SetHouseholdApportionmentError) -> String {
             "勘定科目「{}」は減価償却費のため、家事按分できません。固定資産ごとの事業専用割合を correct_fixed_asset で指定してください。",
             AccountTitleId::Expense(id)
         ),
-        E::Invalid(Invalid::NoHouseholdPart { .. }) => "事業専用割合が100%の経費は、家事按分できません。設定済みの家事按分は delete_household_apportionment で削除してください。".to_owned(),
+        E::Invalid(Invalid::NoHouseholdPart) => "事業専用割合が100%の経費は、家事按分できません。設定済みの家事按分は delete_household_apportionment で削除してください。".to_owned(),
         E::TooMany(_) => format!("家事按分する勘定科目は{MAX_LINES}科目までです。"),
     }
 }
@@ -277,7 +277,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn apportions_an_expense_recorded_after_its_share_is_set() {
+    async fn apportions_a_transaction_recorded_after_the_share_is_set() {
         let ledger = with_2026();
         let set = answer(
             &call(
