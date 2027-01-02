@@ -37,7 +37,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn returns_any_other_refusal_at_once() {
+    async fn does_not_retry_a_refusal_other_than_a_conflict() {
         let attempts = Cell::new(0);
 
         let result: Result<(), _> = retry_conflicts(

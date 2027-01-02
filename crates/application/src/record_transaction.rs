@@ -930,7 +930,8 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn carries_no_system_transaction_when_it_books_to_no_apportioned_expense() {
+    async fn leaves_the_system_transaction_alone_when_the_transaction_books_to_no_apportioned_expense()
+     {
         let ledger = ledger();
         set_share(&ledger, &expense_id("地代家賃"), 60)
             .await

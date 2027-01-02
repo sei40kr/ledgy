@@ -305,7 +305,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lists_the_household_apportionments_by_account_title() {
+    async fn lists_the_household_apportionments_in_the_order_of_their_account_title_ids() {
         let ledger = with_2026();
         let supplies = answer(&set(&ledger, "expense_supplies", 50).await);
         let rent = answer(&set(&ledger, "expense_rent", 60).await);
@@ -330,27 +330,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refuses_arguments_it_cannot_parse_as_invalid_params() {
-        for (account_title_id, percent, message) in [
-            (
-                "asset_cash",
-                50,
-                "勘定科目「asset_cash」は経費ではありません。家事按分できるのは経費の勘定科目だけです。",
-            ),
-            (
-                "expense_rent",
-                101,
-                "事業専用割合「101」は0以上99以下の整数（%）で指定してください。",
-            ),
-        ] {
-            let refused = set(&with_2026(), account_title_id, percent).await;
+    async fn refuses_an_account_title_that_is_no_expense_as_invalid_params() {
+        let refused = set(&with_2026(), "asset_cash", 50).await;
 
-            assert_eq!(error(&refused), (INVALID_PARAMS, message));
-        }
+        let message = "勘定科目「asset_cash」は経費ではありません。家事按分できるのは経費の勘定科目だけです。";
+        assert_eq!(error(&refused), (INVALID_PARAMS, message));
     }
 
     #[tokio::test]
-    async fn words_each_refusal_of_a_household_apportionment() {
+    async fn refuses_a_business_share_over_100_percent_as_invalid_params() {
+        let refused = set(&with_2026(), "expense_rent", 101).await;
+
+        let message = "事業専用割合「101」は0以上99以下の整数（%）で指定してください。";
+        assert_eq!(error(&refused), (INVALID_PARAMS, message));
+    }
+
+    #[tokio::test]
+    async fn words_the_refusal_to_set_a_household_apportionment_by_its_reason() {
         for (account_title_id, percent, message) in [
             (
                 "expense_rent",
@@ -378,6 +374,10 @@ mod tests {
             )),
             "家事按分できる勘定科目は、1年度に50科目までです。"
         );
+    }
+
+    #[tokio::test]
+    async fn words_the_refusal_to_delete_a_household_apportionment_that_is_not_set() {
         assert_eq!(
             refusal(&delete(&with_2026(), "expense_rent").await),
             "勘定科目「expense_rent」には、2026年の家事按分が設定されていません。"

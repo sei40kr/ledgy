@@ -342,7 +342,7 @@ mod tests {
     }
 
     #[test]
-    fn subtracts_refunds_from_the_payments() {
+    fn apportions_the_balance_left_after_refunds() {
         let made = of_rent(
             60,
             &[paid(2026, 1, 10_000), refunded(2, 5_000)],
@@ -368,7 +368,7 @@ mod tests {
     }
 
     #[test]
-    fn is_none_when_the_household_part_rounds_to_zero() {
+    fn makes_no_transaction_when_the_household_part_rounds_to_zero() {
         assert_eq!(
             of_rent(99, &[paid(2026, 1, 1)], &BTreeMap::new(), None),
             None
@@ -376,12 +376,12 @@ mod tests {
     }
 
     #[test]
-    fn is_none_when_nothing_is_booked_to_the_expense() {
+    fn makes_no_transaction_when_nothing_is_booked_to_the_expense() {
         assert_eq!(of_rent(60, &[], &BTreeMap::new(), None), None);
     }
 
     #[test]
-    fn counts_january_to_december_of_its_year_alone() {
+    fn apportions_only_what_is_booked_in_the_fiscal_year() {
         let booked = [
             paid(2025, 12, 1),
             paid(2026, 1, 10),
@@ -396,7 +396,7 @@ mod tests {
     }
 
     #[test]
-    fn counts_what_the_same_write_books() {
+    fn includes_the_transaction_being_recorded_in_the_balance() {
         let deltas = summary_deltas(None, Some(&paid(2026, 3, 5_000)));
 
         let made = of_rent(60, &[paid(2026, 1, 10_000)], &deltas, None);
@@ -406,7 +406,7 @@ mod tests {
     }
 
     #[test]
-    fn does_not_count_the_transaction_it_replaces() {
+    fn apportions_the_balance_without_the_household_part_already_moved() {
         let previous = on_december_31(vec![journal(&drawings(), &rent(), 4_000)]);
         let booked = [paid(2026, 1, 10_000), previous.clone()];
 
@@ -416,7 +416,7 @@ mod tests {
     }
 
     #[test]
-    fn books_to_an_apportioned_expense_only_in_its_year() {
+    fn finds_an_apportioned_expense_only_in_the_year_of_its_household_apportionment() {
         let year = year_2026(&[(&rent_expense(), 60)]);
         let books =
             |content| books_to_an_apportioned_expense(&summary_deltas(None, Some(&content)), &year);
@@ -426,11 +426,12 @@ mod tests {
     }
 
     #[test]
-    fn does_not_book_to_an_apportioned_expense_with_other_account_titles() {
+    fn finds_no_apportioned_expense_in_a_transaction_of_another_expense() {
         let year = year_2026(&[(&rent_expense(), 60)]);
-        let other = content(date(2026, 1, 1), vec![journal(&drawings(), &cash(), 1)]);
+        let newspapers = AccountTitle::Expense(own("新聞代", ExpenseLine::OtherExpenses));
+        let bought = content(date(2026, 1, 1), vec![journal(&newspapers, &cash(), 1)]);
 
-        let deltas = summary_deltas(None, Some(&other));
+        let deltas = summary_deltas(None, Some(&bought));
 
         assert!(!books_to_an_apportioned_expense(&deltas, &year));
     }
@@ -447,7 +448,7 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_business_share_of_100_percent() {
+    fn refuses_a_household_apportionment_with_a_business_share_of_100_percent() {
         assert_eq!(
             apportionment(&rent_expense(), 100),
             Err(HouseholdApportionmentError::NoHouseholdPart(
@@ -482,7 +483,7 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_fifty_first_expense() {
+    fn refuses_a_fifty_first_household_apportionment() {
         assert_eq!(
             full().set(nth(50, 50)),
             Err(TooManyHouseholdApportionmentsError)
@@ -490,12 +491,12 @@ mod tests {
     }
 
     #[test]
-    fn replaces_a_household_apportionment_among_fifty() {
+    fn replaces_a_household_apportionment_when_fifty_are_set() {
         assert_eq!(full().set(nth(0, 40)), Ok(()));
     }
 
     #[test]
-    fn deletes_the_household_apportionment_of_one_expense_alone() {
+    fn deletes_only_the_household_apportionment_of_the_given_expense() {
         let mut apportionments = HouseholdApportionments::default();
         for n in [1, 2] {
             apportionments.set(nth(n, 50)).unwrap();

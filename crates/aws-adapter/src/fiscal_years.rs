@@ -181,7 +181,7 @@ mod tests {
     }
 
     #[test]
-    fn lays_out_a_year_in_its_tenants_partition() {
+    fn stores_a_year_under_its_tenant_with_its_settings_closing_records_and_next_version() {
         let mut year = open(ConsumptionTaxMethod::General);
         year.household_apportionments_mut()
             .set(books_at(60))

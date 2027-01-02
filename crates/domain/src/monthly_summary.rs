@@ -245,7 +245,7 @@ mod tests {
     }
 
     #[test]
-    fn adds_up_the_deltas_of_two_transactions_in_a_month() {
+    fn adds_up_the_debits_and_credits_of_two_transactions_in_the_same_month() {
         let bought = |day, amount| {
             let lines = vec![journal(&supplies(), &cash(), amount)];
             summary_deltas(None, Some(&content(date(2026, 1, day), lines)))

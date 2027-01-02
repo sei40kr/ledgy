@@ -272,7 +272,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn creates_the_system_transaction_when_a_share_is_set() {
+    async fn creates_the_system_transaction_when_a_household_apportionment_is_set() {
         let ledger = ledger();
         pay_rent(&ledger, 1, 1, 10_000).await;
 
@@ -284,7 +284,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn changes_the_amount_when_the_share_changes() {
+    async fn changes_the_household_part_when_the_business_share_changes() {
         let ledger = ledger();
         pay_rent(&ledger, 1, 1, 10_000).await;
         set_share(&ledger, &expense_id("地代家賃"), 60)
@@ -312,7 +312,8 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn deletes_only_the_line_of_the_expense_whose_household_apportionment_is_deleted() {
+    async fn keeps_the_household_part_of_other_expenses_when_a_household_apportionment_is_deleted()
+    {
         let ledger = ledger();
         for name in ["地代家賃", "消耗品費"] {
             set_share(&ledger, &expense_id(name), 60).await.unwrap();
@@ -349,7 +350,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn raises_the_amount_when_a_transaction_of_the_expense_is_recorded() {
+    async fn raises_the_household_part_when_a_transaction_of_the_expense_is_recorded() {
         let ledger = ledger_apportioning_rent().await;
         pay_rent(&ledger, 1, 1, 10_000).await;
 
@@ -359,7 +360,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn changes_the_amount_when_a_transaction_of_the_expense_is_corrected() {
+    async fn changes_the_household_part_when_a_transaction_of_the_expense_is_corrected() {
         let ledger = ledger_apportioning_rent().await;
         pay_rent(&ledger, 1, 1, 10_000).await;
 
@@ -369,8 +370,8 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn deletes_the_system_transaction_when_the_only_payment_is_corrected_to_another_expense()
-    {
+    async fn deletes_the_system_transaction_when_the_only_transaction_of_the_expense_is_corrected_to_another_expense()
+     {
         let ledger = ledger_apportioning_rent().await;
         pay_rent(&ledger, 1, 1, 10_000).await;
 
@@ -380,7 +381,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn lowers_the_amount_when_a_transaction_of_the_expense_is_deleted() {
+    async fn lowers_the_household_part_when_a_transaction_of_the_expense_is_deleted() {
         let ledger = ledger_apportioning_rent().await;
         pay_rent(&ledger, 1, 1, 10_000).await;
         pay_rent(&ledger, 2, 2, 5_000).await;
@@ -391,7 +392,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn apportions_each_year_by_its_own_shares_when_a_transaction_moves_between_them() {
+    async fn apportions_a_transaction_moved_to_another_year_by_the_business_share_of_that_year() {
         let ledger = ledger();
         put_year(&ledger, 2025);
         let id = expense_id("地代家賃");
@@ -409,7 +410,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn apportions_an_own_expense() {
+    async fn apportions_an_own_expense_account_title() {
         let ledger = ledger();
         let books = add_books(&ledger).await;
         let line = journal(books.clone(), id_of("現金"), 1_000);
@@ -424,7 +425,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn counts_a_transaction_when_the_share_is_set_while_it_is_being_recorded() {
+    async fn apportions_a_transaction_being_recorded_when_the_household_apportionment_is_set() {
         let ledger = ledger();
         pay_rent(&ledger, 1, 1, 10_000).await;
         let other = ledger.clone();
@@ -440,7 +441,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn counts_a_transaction_that_is_recorded_while_the_share_is_being_set() {
+    async fn apportions_a_transaction_recorded_while_the_household_apportionment_is_being_set() {
         let ledger = ledger();
         pay_rent(&ledger, 1, 1, 10_000).await;
         let other = ledger.clone();
@@ -454,7 +455,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn keeps_both_of_two_household_apportionments_set_at_once() {
+    async fn keeps_both_household_apportionments_set_concurrently() {
         let ledger = ledger();
         let other = ledger.clone();
         ledger.before_next_write(async move {
@@ -476,7 +477,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn counts_both_of_two_transactions_recorded_at_once() {
+    async fn apportions_both_transactions_recorded_concurrently() {
         let ledger = ledger();
         set_share(&ledger, &expense_id("地代家賃"), 60)
             .await
@@ -490,7 +491,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn counts_a_transaction_recorded_while_another_is_being_corrected() {
+    async fn apportions_a_transaction_recorded_while_another_is_being_corrected() {
         let ledger = ledger_apportioning_rent().await;
         pay_rent(&ledger, 1, 1, 10_000).await;
         let other = ledger.clone();
@@ -502,7 +503,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn counts_a_transaction_recorded_while_another_is_being_deleted() {
+    async fn apportions_a_transaction_recorded_while_another_is_being_deleted() {
         let ledger = ledger_apportioning_rent().await;
         pay_rent(&ledger, 1, 1, 10_000).await;
         let other = ledger.clone();
@@ -514,7 +515,8 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn counts_a_transaction_recorded_while_a_household_apportionment_is_being_deleted() {
+    async fn apportions_a_transaction_recorded_while_another_household_apportionment_is_being_deleted()
+     {
         let ledger = ledger_apportioning_rent().await;
         set_share(&ledger, &expense_id("消耗品費"), 50)
             .await

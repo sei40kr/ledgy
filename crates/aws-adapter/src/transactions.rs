@@ -1607,13 +1607,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_checks_a_system_transaction_whose_content_stays() {
+    async fn checks_that_a_system_transaction_that_stays_the_same_is_as_read() {
         let live = system_item(date(1, 15), true).await;
         let deleted = system_item(date(1, 15), false).await;
-        for (stored, content, condition) in [
-            (Some(live), Some(content(date(1, 15))), "version = :version"),
-            (Some(deleted), None, "version = :version"),
-            (None, None, ABSENT_OR_UNVERSIONED_SYSTEM_TRANSACTION),
+        let at_version_3 = ("version = :version", (":version".to_owned(), n(3)));
+        let absent = (
+            ABSENT_OR_UNVERSIONED_SYSTEM_TRANSACTION,
+            (":true".to_owned(), AttributeValue::Bool(true)),
+        );
+        for (stored, content, (condition, value)) in [
+            (Some(live), Some(content(date(1, 15))), at_version_3.clone()),
+            (Some(deleted), None, at_version_3),
+            (None, None, absent),
         ] {
             let actions = setting(stored, content).await;
 
@@ -1622,6 +1627,10 @@ mod tests {
             };
             let check = check.condition_check().unwrap();
             assert_eq!(check.condition_expression(), condition);
+            assert_eq!(
+                check.expression_attribute_values(),
+                Some(&Item::from([value]))
+            );
         }
     }
 
@@ -1635,7 +1644,7 @@ mod tests {
     }
 
     #[test]
-    fn never_derives_another_id_than_the_stored_system_transactions_have() {
+    fn derives_the_ids_stored_system_transactions_already_have() {
         let id = |source| {
             system_transaction_id(&tenant(TENANT_A), FiscalYearId::new(2026), &source)
                 .as_str()
@@ -1820,7 +1829,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn conditions_on_every_month_of_the_year_as_read() {
+    async fn writes_only_while_every_monthly_summary_of_the_year_is_as_read() {
         let actions = sent_by(None, &apportioned_creation()).await;
 
         let condition =
@@ -1857,7 +1866,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn updates_a_summary_once_when_both_transactions_fall_in_its_month() {
+    async fn updates_the_monthly_summary_once_when_the_transaction_falls_in_the_month_of_the_system_transaction()
+     {
         let recorded = recorded(1, date(12, 1));
         let next = Some(&recorded.current.content);
         let write = TransactionWrite {
@@ -1891,7 +1901,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn books_the_difference_when_it_replaces_the_system_transaction() {
+    async fn adds_only_the_difference_to_the_monthly_summary_when_it_replaces_the_system_transaction()
+     {
         let stored = booked_item(400).await;
         let write = TransactionWrite {
             system_transactions: vec![apportioning(Some(&stored), 1_000)],
@@ -1911,7 +1922,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn takes_back_what_was_booked_when_it_deletes_the_system_transaction() {
+    async fn takes_a_deleted_system_transaction_out_of_the_monthly_summary_and_the_reference_count()
+    {
         let actions = setting(Some(booked_item(400).await), None).await;
 
         assert_eq!(counted(&actions[1]), (key("AT#expense_u"), n(-1)));
@@ -1980,7 +1992,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sends_nothing_when_the_system_transaction_changed_since_it_was_read() {
+    async fn refuses_as_a_conflict_when_the_system_transaction_changed_before_the_write() {
         let changed = finding(Some(system_item(date(1, 15), true).await));
 
         let refused = write_apportioned_creation(&[&changed]).await;
@@ -1995,7 +2007,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refuses_as_a_conflict_when_the_system_transaction_or_a_summary_changes() {
+    async fn refuses_as_a_conflict_when_the_system_transaction_or_a_monthly_summary_changes_during_the_write()
+     {
         let (system_transaction, summaries) = (2, 7..19);
         for changed in iter::once(system_transaction).chain(summaries) {
             let sent = Transactions::default();
@@ -2008,7 +2021,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refuses_to_record_under_the_id_of_the_system_transaction_it_changes() {
+    async fn refuses_a_transaction_with_the_id_of_the_system_transaction_written_with_it() {
         let recorded = LiveUserTransaction::create(
             system_id(),
             content(date(1, 15)),
