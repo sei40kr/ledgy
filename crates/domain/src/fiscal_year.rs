@@ -137,25 +137,24 @@ impl FiscalYear {
             Self::Closed(year) => Ok(year),
         }
     }
+
+    pub fn at_version(self, version: ConcurrencyVersion) -> Self {
+        match self {
+            Self::Open(year) => Self::Open(year.at_version(version)),
+            Self::Closed(year) => Self::Closed(year.at_version(version)),
+        }
+    }
 }
 
 impl Versioned for OpenFiscalYear {
     fn version(&self) -> ConcurrencyVersion {
         self.version
     }
-
-    fn at_version(self, version: ConcurrencyVersion) -> Self {
-        Self { version, ..self }
-    }
 }
 
 impl Versioned for ClosedFiscalYear {
     fn version(&self) -> ConcurrencyVersion {
         self.version
-    }
-
-    fn at_version(self, version: ConcurrencyVersion) -> Self {
-        Self { version, ..self }
     }
 }
 
@@ -164,13 +163,6 @@ impl Versioned for FiscalYear {
         match self {
             Self::Open(year) => year.version(),
             Self::Closed(year) => year.version(),
-        }
-    }
-
-    fn at_version(self, version: ConcurrencyVersion) -> Self {
-        match self {
-            Self::Open(year) => Self::Open(year.at_version(version)),
-            Self::Closed(year) => Self::Closed(year.at_version(version)),
         }
     }
 }
@@ -247,6 +239,10 @@ impl OpenFiscalYear {
     pub fn household_apportionments_mut(&mut self) -> &mut HouseholdApportionments {
         &mut self.household_apportionments
     }
+
+    pub fn at_version(self, version: ConcurrencyVersion) -> Self {
+        Self { version, ..self }
+    }
 }
 
 impl ClosedFiscalYear {
@@ -280,6 +276,10 @@ impl ClosedFiscalYear {
             household_apportionments: self.household_apportionments,
             closing_records: self.closing_records,
         }
+    }
+
+    fn at_version(self, version: ConcurrencyVersion) -> Self {
+        Self { version, ..self }
     }
 }
 

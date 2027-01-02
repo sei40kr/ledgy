@@ -21,8 +21,6 @@ impl ConcurrencyVersion {
     }
 }
 
-pub trait Versioned: Sized {
+pub trait Versioned {
     fn version(&self) -> ConcurrencyVersion;
-
-    fn at_version(self, version: ConcurrencyVersion) -> Self;
 }

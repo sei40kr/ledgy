@@ -4,13 +4,14 @@ use application::change_household_apportionment::{
     self, ChangeHouseholdApportionmentError, SetHouseholdApportionmentError,
 };
 use application::get_account_title_names::get_account_title_names;
-use application::household_apportionment::HouseholdApportionmentNotBookableError;
 use application::list_household_apportionments::{self, ListHouseholdApportionmentsError};
 use application::ports::{Ledger, TenantDirectory};
 use domain::business_share::BusinessShare;
-use domain::household_apportionment::{HouseholdApportionment, HouseholdApportionmentError};
+use domain::household_apportionment::{
+    HouseholdApportionment, HouseholdApportionmentError, HouseholdApportionments,
+    HouseholdPartOutOfRangeError,
+};
 use domain::ids::{AccountTitleId, ExpenseAccountTitleId, FiscalYearId};
-use domain::transaction::MAX_LINES;
 use http::request::Parts;
 use rmcp::{
     ErrorData,
@@ -67,7 +68,7 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
         let principal = principal(&parts)?;
         let tenant_id = tenant_id(params.tenant_id)?;
         let year = FiscalYearId::new(params.year);
-        let id = expense_id(&params.account_title_id)?;
+        let id = expense_account_title_id(&params.account_title_id)?;
         let business_share = business_share(params.business_share)?;
         let result = change_household_apportionment::set_household_apportionment(
             &*self.ledger,
@@ -106,7 +107,7 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
         let principal = principal(&parts)?;
         let tenant_id = tenant_id(params.tenant_id)?;
         let year = FiscalYearId::new(params.year);
-        let id = expense_id(&params.account_title_id)?;
+        let id = expense_account_title_id(&params.account_title_id)?;
         let result = change_household_apportionment::delete_household_apportionment(
             &*self.ledger,
             &principal,
@@ -116,11 +117,13 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
         )
         .await;
         let id = AccountTitleId::Expense(id);
+        let not_set = |_| {
+            let year = year.year();
+            format!("勘定科目「{id}」には、{year}年の家事按分が設定されていません。")
+        };
         match result {
             Ok(()) => answer(json!({ "accountTitleId": id.to_string(), "deleted": true })),
-            Err(error) => refusal("delete_household_apportionment", error, |_| {
-                format!("勘定科目「{id}」に家事按分はありません。")
-            }),
+            Err(error) => refusal("delete_household_apportionment", error, not_set),
         }
     }
 
@@ -159,11 +162,11 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
     }
 }
 
-pub(super) fn business_share(percent: u64) -> Result<BusinessShare, ErrorData> {
+fn business_share(percent: u64) -> Result<BusinessShare, ErrorData> {
     BusinessShare::new(percent).map_err(|error| {
         ErrorData::invalid_params(
             format!(
-                "事業専用割合「{}」は0以上100以下の整数（%）で指定してください。",
+                "事業専用割合「{}」は0以上99以下の整数（%）で指定してください。",
                 error.percent
             ),
             None,
@@ -171,7 +174,7 @@ pub(super) fn business_share(percent: u64) -> Result<BusinessShare, ErrorData> {
     })
 }
 
-fn expense_id(id: &str) -> Result<ExpenseAccountTitleId, ErrorData> {
+fn expense_account_title_id(id: &str) -> Result<ExpenseAccountTitleId, ErrorData> {
     match account_title_id(id)? {
         AccountTitleId::Expense(id) => Ok(id),
         id => Err(ErrorData::invalid_params(
@@ -187,7 +190,7 @@ fn household_apportionment(
     apportionment: &HouseholdApportionment,
     names: &BTreeMap<AccountTitleId, String>,
 ) -> Value {
-    let id = AccountTitleId::Expense(apportionment.expense_id().clone());
+    let id = AccountTitleId::Expense(apportionment.account_title_id().clone());
     json!({
         "accountTitleId": id.to_string(),
         "accountTitleName": names.get(&id),
@@ -196,10 +199,7 @@ fn household_apportionment(
 }
 
 fn no_fiscal_year(id: FiscalYearId) -> String {
-    format!(
-        "{}年の会計年度はありません。先に会計年度を作成してください。",
-        id.year()
-    )
+    format!("{}年の会計年度はありません。", id.year())
 }
 
 fn refusal<R>(
@@ -218,7 +218,7 @@ fn refusal<R>(
             error.id.year()
         ),
         E::Refused(error) => refusal(error),
-        E::NotBookable(error) => not_bookable(error),
+        E::HouseholdPartOutOfRange(error) => household_part_out_of_range(error),
     })
 }
 
@@ -227,19 +227,22 @@ fn set_refusal(error: SetHouseholdApportionmentError) -> String {
     use SetHouseholdApportionmentError as E;
     match error {
         E::AccountTitleNotFound(error) => format!("勘定科目「{}」はありません。", error.id),
-        E::Invalid(Invalid::DepreciationExpense { id }) => format!(
-            "勘定科目「{}」は減価償却費のため、家事按分できません。固定資産ごとの事業専用割合を correct_fixed_asset で指定してください。",
-            AccountTitleId::Expense(id)
+        E::Invalid(Invalid::DepreciationExpense { account_title_id }) => format!(
+            "勘定科目「{}」は決算書の減価償却費に計上するため、家事按分できません。固定資産ごとの事業専用割合を correct_fixed_asset で指定してください。",
+            AccountTitleId::Expense(account_title_id)
         ),
-        E::Invalid(Invalid::NoHouseholdPart) => "事業専用割合が100%の経費は、家事按分できません。設定済みの家事按分は delete_household_apportionment で削除してください。".to_owned(),
-        E::TooMany(_) => format!("家事按分する勘定科目は{MAX_LINES}科目までです。"),
+        E::Invalid(Invalid::NoHouseholdPart(_)) => "事業専用割合が100%の経費は、家事按分できません。設定済みの家事按分は delete_household_apportionment で削除してください。".to_owned(),
+        E::TooMany(_) => format!(
+            "家事按分できる勘定科目は、1年度に{}科目までです。",
+            HouseholdApportionments::MAX
+        ),
     }
 }
 
-pub(super) fn not_bookable(error: HouseholdApportionmentNotBookableError) -> String {
+pub(super) fn household_part_out_of_range(error: HouseholdPartOutOfRangeError) -> String {
     format!(
-        "{}年の家事分（{}円）が大きすぎるため、記帳できません。",
-        error.year.year(),
+        "勘定科目「{}」の家事分（{}円）が大きすぎるため、記帳できません。",
+        AccountTitleId::Expense(error.account_title_id),
         error.error.value
     )
 }
@@ -248,12 +251,12 @@ pub(super) fn not_bookable(error: HouseholdApportionmentNotBookableError) -> Str
 mod tests {
     use application::fakes::InMemoryLedger;
     use domain::fiscal_year::{ConsumptionTaxMethod, OpenFiscalYear};
-
+    use domain::household_apportionment::TooManyHouseholdApportionmentsError;
     use domain::ids::TenantId;
-
-    use crate::testing::{INVALID_PARAMS, TENANT_A, answer, call, error};
+    use domain::money::MonetaryAmountOutOfRangeError;
 
     use super::*;
+    use crate::testing::{INVALID_PARAMS, TENANT_A, answer, call, error, refusal};
 
     fn with_2026() -> InMemoryLedger {
         let ledger = InMemoryLedger::default();
@@ -276,50 +279,6 @@ mod tests {
         })
     }
 
-    #[tokio::test]
-    async fn apportions_a_transaction_recorded_after_the_share_is_set() {
-        let ledger = with_2026();
-        let set = answer(
-            &call(
-                &ledger,
-                "set_household_apportionment",
-                share("expense_rent", 60),
-            )
-            .await,
-        );
-        let rent = json!({
-            "tenantId": TENANT_A,
-            "transactionId": "00000000-0000-4000-8000-000000000001",
-            "date": "2026-01-25",
-            "lines": [{
-                "debit": { "accountTitleId": "expense_rent", "amount": 100_001 },
-                "credit": { "accountTitleId": "asset_ordinary_deposit", "amount": 100_001 },
-            }],
-        });
-        answer(&call(&ledger, "record_transaction", rent).await);
-
-        let listed = answer(&call(&ledger, "list_household_apportionments", year()).await);
-        let december = json!({ "tenantId": TENANT_A, "from": "2026-12-31" });
-        let booked = answer(&call(&ledger, "list_transactions", december).await);
-
-        assert_eq!(
-            set,
-            json!({
-                "accountTitleId": "expense_rent",
-                "accountTitleName": "地代家賃",
-                "businessShare": 60,
-            })
-        );
-        assert_eq!(listed, json!({ "householdApportionments": [set] }));
-        let household = &booked["transactions"][0];
-        assert_eq!(household["system"], true);
-        assert_eq!(
-            household["lines"][0]["debit"]["accountTitleName"],
-            "事業主貸"
-        );
-        assert_eq!(household["lines"][0]["credit"]["amount"], 40_000);
-    }
-
     async fn set(ledger: &InMemoryLedger, account_title_id: &str, percent: u64) -> Value {
         let arguments = share(account_title_id, percent);
         call(ledger, "set_household_apportionment", arguments).await
@@ -332,28 +291,137 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lists_one_no_more_once_it_is_deleted() {
-        let ledger = with_2026();
-        set(&ledger, "expense_rent", 60).await;
-
-        let deleted = answer(&delete(&ledger, "expense_rent").await);
+    async fn answers_the_household_apportionment_it_set() {
+        let rent = answer(&set(&with_2026(), "expense_rent", 60).await);
 
         assert_eq!(
-            deleted,
-            json!({ "accountTitleId": "expense_rent", "deleted": true })
+            rent,
+            json!({
+                "accountTitleId": "expense_rent",
+                "accountTitleName": "地代家賃",
+                "businessShare": 60,
+            })
         );
-        let listed = answer(&call(&ledger, "list_household_apportionments", year()).await);
-        assert_eq!(listed, json!({ "householdApportionments": [] }));
     }
 
     #[tokio::test]
-    async fn refuses_an_account_title_that_is_no_expense_as_invalid_params() {
+    async fn lists_the_household_apportionments_by_account_title() {
+        let ledger = with_2026();
+        let supplies = answer(&set(&ledger, "expense_supplies", 50).await);
+        let rent = answer(&set(&ledger, "expense_rent", 60).await);
+
+        let listed = answer(&call(&ledger, "list_household_apportionments", year()).await);
+
         assert_eq!(
-            error(&set(&with_2026(), "asset_cash", 50).await),
+            listed,
+            json!({ "householdApportionments": [rent, supplies] })
+        );
+    }
+
+    #[tokio::test]
+    async fn answers_the_account_title_whose_household_apportionment_it_deleted() {
+        let ledger = with_2026();
+        set(&ledger, "expense_rent", 60).await;
+
+        assert_eq!(
+            answer(&delete(&ledger, "expense_rent").await),
+            json!({ "accountTitleId": "expense_rent", "deleted": true })
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_arguments_it_cannot_parse_as_invalid_params() {
+        for (account_title_id, percent, message) in [
             (
-                INVALID_PARAMS,
-                "勘定科目「asset_cash」は経費ではありません。家事按分できるのは経費の勘定科目だけです。"
-            )
+                "asset_cash",
+                50,
+                "勘定科目「asset_cash」は経費ではありません。家事按分できるのは経費の勘定科目だけです。",
+            ),
+            (
+                "expense_rent",
+                101,
+                "事業専用割合「101」は0以上99以下の整数（%）で指定してください。",
+            ),
+        ] {
+            let refused = set(&with_2026(), account_title_id, percent).await;
+
+            assert_eq!(error(&refused), (INVALID_PARAMS, message));
+        }
+    }
+
+    #[tokio::test]
+    async fn words_each_refusal_of_a_household_apportionment() {
+        for (account_title_id, percent, message) in [
+            (
+                "expense_rent",
+                100,
+                "事業専用割合が100%の経費は、家事按分できません。設定済みの家事按分は delete_household_apportionment で削除してください。",
+            ),
+            (
+                "expense_depreciation",
+                50,
+                "勘定科目「expense_depreciation」は決算書の減価償却費に計上するため、家事按分できません。固定資産ごとの事業専用割合を correct_fixed_asset で指定してください。",
+            ),
+            (
+                "expense_nothing",
+                50,
+                "勘定科目「expense_nothing」はありません。",
+            ),
+        ] {
+            let refused = set(&with_2026(), account_title_id, percent).await;
+
+            assert_eq!(refusal(&refused), message);
+        }
+        assert_eq!(
+            set_refusal(SetHouseholdApportionmentError::TooMany(
+                TooManyHouseholdApportionmentsError
+            )),
+            "家事按分できる勘定科目は、1年度に50科目までです。"
+        );
+        assert_eq!(
+            refusal(&delete(&with_2026(), "expense_rent").await),
+            "勘定科目「expense_rent」には、2026年の家事按分が設定されていません。"
+        );
+    }
+
+    #[tokio::test]
+    async fn words_the_refusal_to_change_a_closed_year() {
+        let ledger = with_2026();
+        call(&ledger, "close_fiscal_year", year()).await;
+
+        assert_eq!(
+            refusal(&set(&ledger, "expense_rent", 50).await),
+            "2026年の会計年度は締められているため、家事按分を変更できません。"
+        );
+    }
+
+    #[tokio::test]
+    async fn words_the_refusal_of_a_missing_year() {
+        let empty = InMemoryLedger::default();
+
+        for refused in [
+            set(&empty, "expense_rent", 50).await,
+            call(&empty, "list_household_apportionments", year()).await,
+        ] {
+            assert_eq!(refusal(&refused), "2026年の会計年度はありません。");
+        }
+    }
+
+    #[test]
+    fn words_a_household_part_too_large_to_book() {
+        let AccountTitleId::Expense(account_title_id) = "expense_rent".parse().unwrap() else {
+            unreachable!("expense_rent is an expense")
+        };
+        let error = MonetaryAmountOutOfRangeError {
+            value: 9_007_199_254_740_992,
+        };
+
+        assert_eq!(
+            household_part_out_of_range(HouseholdPartOutOfRangeError {
+                account_title_id,
+                error,
+            }),
+            "勘定科目「expense_rent」の家事分（9007199254740992円）が大きすぎるため、記帳できません。"
         );
     }
 }

@@ -69,12 +69,12 @@ pub trait Books: Send + Sync {
         updated: &FiscalYear,
     ) -> impl Future<Output = Result<FiscalYear, UpdateError>> + Send;
 
-    /// Stores `updated`, the year as read after one household apportionment
-    /// changed, and applies `entry` with it.
-    fn update_household_apportionment(
+    /// Stores `updated`, the year as read after its household apportionments
+    /// changed, and applies `write`, which follows from them, all at once.
+    fn update_household_apportionments(
         &self,
-        updated: &FiscalYear,
-        entry: &HouseholdApportionmentEntry,
+        updated: &OpenFiscalYear,
+        write: &SystemTransactionWrite,
     ) -> impl Future<Output = Result<(), UpdateError>> + Send;
 
     /// The tenant's own account titles that are not deleted, in no particular
@@ -223,17 +223,6 @@ pub trait Books: Send + Sync {
         source: &SystemTransactionSource,
     ) -> impl Future<Output = Result<Option<SystemTransaction>, StorageError>> + Send;
 
-    /// Makes `content`, dated in `year`, the content of the system transaction
-    /// made from `source` in `year`, or leaves the source without one when
-    /// `content` is `None`, whatever is stored before. The monthly summaries
-    /// and the references follow.
-    fn set_system_transaction(
-        &self,
-        year: &OpenFiscalYear,
-        source: &SystemTransactionSource,
-        content: Option<&TransactionContent>,
-    ) -> impl Future<Output = Result<(), WriteError>> + Send;
-
     /// The tenant's fixed assets that are not deleted, in no particular order.
     fn fixed_assets(&self)
     -> impl Future<Output = Result<FixedAssetRegister, StorageError>> + Send;
@@ -328,11 +317,15 @@ pub struct DepreciationEntry {
     pub content: Option<TransactionContent>,
 }
 
+/// Makes `content` the content of the system transaction `source` has in
+/// `year`, or leaves the source without one, replacing `read`. It was computed
+/// from `read` and `summaries`, so it lands only while both are as read.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HouseholdApportionmentEntry {
+pub struct SystemTransactionWrite {
+    pub source: SystemTransactionSource,
     pub year: FiscalYearId,
-    pub summaries: Vec<MonthlySummary>,
     pub read: Option<SystemTransaction>,
+    pub summaries: Vec<MonthlySummary>,
     pub content: Option<TransactionContent>,
 }
 
@@ -435,7 +428,7 @@ pub struct TransactionWrite {
     pub years: Vec<OpenFiscalYear>,
     pub summary_deltas: BTreeMap<Month, AccountTitleTotals>,
     pub references: ReferenceChanges,
-    pub household_apportionment_entries: Vec<HouseholdApportionmentEntry>,
+    pub system_transactions: Vec<SystemTransactionWrite>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

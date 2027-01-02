@@ -2,17 +2,19 @@ use std::collections::BTreeMap;
 
 use domain::account_title::AccountTitle;
 use domain::business_share::BusinessShare;
-use domain::fiscal_year::{FiscalYear, FiscalYearClosedError, OpenFiscalYear};
+use domain::fiscal_year::{FiscalYearClosedError, OpenFiscalYear};
 use domain::household_apportionment::{
     HouseholdApportionment, HouseholdApportionmentError, HouseholdApportionmentNotFoundError,
-    TooManyHouseholdApportionmentsError,
+    HouseholdPartOutOfRangeError, TooManyHouseholdApportionmentsError,
 };
 use domain::ids::{AccountTitleId, ExpenseAccountTitleId, FiscalYearId, TenantId};
 use domain::standard_account_titles::standard_account_titles;
 
 use crate::change_account_title::AccountTitleNotFoundError;
 use crate::change_fiscal_year::FiscalYearNotFoundError;
-use crate::household_apportionment::{EntryError, HouseholdApportionmentNotBookableError, entry};
+use crate::household_apportionment::{
+    HouseholdApportionmentWriteError, household_apportionment_write,
+};
 use crate::ports::{Books, ConflictError, Ledger, StorageError, UpdateError};
 use crate::principal::{NotAMemberError, Principal};
 use crate::retry::retry_conflicts;
@@ -23,7 +25,7 @@ pub enum ChangeHouseholdApportionmentError<R> {
     FiscalYearNotFound(FiscalYearNotFoundError),
     FiscalYearClosed(FiscalYearClosedError),
     Refused(R),
-    NotBookable(HouseholdApportionmentNotBookableError),
+    HouseholdPartOutOfRange(HouseholdPartOutOfRangeError),
     Conflict(ConflictError),
     Storage(StorageError),
 }
@@ -37,12 +39,23 @@ pub enum SetHouseholdApportionmentError {
 
 use ChangeHouseholdApportionmentError as E;
 
+impl<R> From<HouseholdApportionmentWriteError> for ChangeHouseholdApportionmentError<R> {
+    fn from(error: HouseholdApportionmentWriteError) -> Self {
+        match error {
+            HouseholdApportionmentWriteError::HouseholdPartOutOfRange(error) => {
+                Self::HouseholdPartOutOfRange(error)
+            }
+            HouseholdApportionmentWriteError::Storage(error) => Self::Storage(error),
+        }
+    }
+}
+
 pub async fn set_household_apportionment<L: Ledger>(
     ledger: &L,
     principal: &Principal,
     tenant_id: &TenantId,
     year: FiscalYearId,
-    expense_id: &ExpenseAccountTitleId,
+    account_title_id: &ExpenseAccountTitleId,
     business_share: BusinessShare,
 ) -> Result<HouseholdApportionment, E<SetHouseholdApportionmentError>> {
     use SetHouseholdApportionmentError as Refusal;
@@ -54,11 +67,11 @@ pub async fn set_household_apportionment<L: Ledger>(
             .into_iter()
             .chain(own)
             .find_map(|title| match title {
-                AccountTitle::Expense(expense) if expense.id() == expense_id => Some(expense),
+                AccountTitle::Expense(expense) if expense.id() == account_title_id => Some(expense),
                 _ => None,
             })
             .ok_or_else(|| {
-                let id = AccountTitleId::Expense(expense_id.clone());
+                let id = AccountTitleId::Expense(account_title_id.clone());
                 E::Refused(Refusal::AccountTitleNotFound(AccountTitleNotFoundError {
                     id,
                 }))
@@ -79,13 +92,13 @@ pub async fn delete_household_apportionment<L: Ledger>(
     principal: &Principal,
     tenant_id: &TenantId,
     year: FiscalYearId,
-    expense_id: &ExpenseAccountTitleId,
+    account_title_id: &ExpenseAccountTitleId,
 ) -> Result<(), E<HouseholdApportionmentNotFoundError>> {
     let books = open(ledger, principal, tenant_id).await?;
     retry_conflicts(is_conflict, || async {
         let mut year = open_year(&books, year).await?;
         year.household_apportionments_mut()
-            .delete(expense_id)
+            .delete(account_title_id)
             .map_err(E::Refused)?;
         save(&books, year).await
     })
@@ -113,14 +126,9 @@ async fn open_year<B: Books, R>(books: &B, id: FiscalYearId) -> Result<OpenFisca
 }
 
 async fn save<B: Books, R>(books: &B, year: OpenFiscalYear) -> Result<(), E<R>> {
-    let entry = entry(books, &year, &BTreeMap::new())
-        .await
-        .map_err(|error| match error {
-            EntryError::NotBookable(error) => E::NotBookable(error),
-            EntryError::Storage(error) => E::Storage(error),
-        })?;
+    let write = household_apportionment_write(books, &year, &BTreeMap::new()).await?;
     books
-        .update_household_apportionment(&FiscalYear::from(year), &entry)
+        .update_household_apportionments(&year, &write)
         .await
         .map_err(|error| match error {
             UpdateError::Conflict => E::Conflict(ConflictError),
@@ -132,6 +140,7 @@ async fn save<B: Books, R>(books: &B, year: OpenFiscalYear) -> Result<(), E<R>> 
 pub(crate) mod tests {
     use chrono::NaiveDate;
     use domain::fiscal_year::{ConsumptionTaxMethod, OpenFiscalYear};
+    use domain::household_apportionment::HouseholdApportionments;
     use domain::ids::{AccountTitleIdSuffix, RevisionNumber};
     use domain::transaction::{SystemTransactionSource, TransactionContent};
 
@@ -140,6 +149,7 @@ pub(crate) mod tests {
     use crate::change_transaction::{delete_transaction, update_transaction};
     use crate::fakes::InMemoryLedger;
     use crate::fixtures::{TENANT_A, TENANT_B, tenant};
+    use crate::list_household_apportionments::list_household_apportionments;
     use crate::record_transaction::ContentInput;
     use crate::record_transaction::tests::{
         add_books, alice, at, day, id_of, input, journal, ledger, record_as, supplies,
@@ -167,7 +177,7 @@ pub(crate) mod tests {
         set_household_apportionment(ledger, &alice(), &tenant(TENANT_A), year, id, share).await
     }
 
-    async fn delete_apportionment(
+    pub(crate) async fn delete_apportionment(
         ledger: &InMemoryLedger,
         id: &ExpenseAccountTitleId,
     ) -> Result<(), E<HouseholdApportionmentNotFoundError>> {
@@ -246,6 +256,22 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn sets_a_household_apportionment() {
+        let ledger = ledger();
+        let id = expense_id("地代家賃");
+
+        set_share(&ledger, &id, 60).await.unwrap();
+
+        let year = FiscalYearId::new(2026);
+        let set = list_household_apportionments(&ledger, &alice(), &tenant(TENANT_A), year)
+            .await
+            .unwrap();
+        let share = BusinessShare::new(60).unwrap();
+        let rent = HouseholdApportionment::restore(id, share).unwrap();
+        assert_eq!(set.iter().collect::<Vec<_>>(), [&rent]);
+    }
+
+    #[tokio::test]
     async fn creates_the_system_transaction_when_a_share_is_set() {
         let ledger = ledger();
         pay_rent(&ledger, 1, 1, 10_000).await;
@@ -270,6 +296,19 @@ pub(crate) mod tests {
             .unwrap();
 
         assert_eq!(household(&ledger, 2026).await, rent_only(7_000));
+    }
+
+    #[tokio::test]
+    async fn deletes_a_household_apportionment() {
+        let ledger = ledger_apportioning_rent().await;
+
+        delete_apportionment(&ledger, &expense_id("地代家賃"))
+            .await
+            .unwrap();
+
+        let year = FiscalYearId::new(2026);
+        let left = list_household_apportionments(&ledger, &alice(), &tenant(TENANT_A), year).await;
+        assert_eq!(left, Ok(HouseholdApportionments::default()));
     }
 
     #[tokio::test]
@@ -385,7 +424,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn apportions_a_transaction_when_the_share_is_set_while_it_is_being_recorded() {
+    async fn counts_a_transaction_when_the_share_is_set_while_it_is_being_recorded() {
         let ledger = ledger();
         pay_rent(&ledger, 1, 1, 10_000).await;
         let other = ledger.clone();
@@ -401,7 +440,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn apportions_a_transaction_that_is_recorded_while_the_share_is_being_set() {
+    async fn counts_a_transaction_that_is_recorded_while_the_share_is_being_set() {
         let ledger = ledger();
         pay_rent(&ledger, 1, 1, 10_000).await;
         let other = ledger.clone();
@@ -415,7 +454,29 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn apportions_both_of_two_transactions_recorded_at_once() {
+    async fn keeps_both_of_two_household_apportionments_set_at_once() {
+        let ledger = ledger();
+        let other = ledger.clone();
+        ledger.before_next_write(async move {
+            set_share(&other, &expense_id("消耗品費"), 50)
+                .await
+                .unwrap();
+        });
+
+        let rent = set_share(&ledger, &expense_id("地代家賃"), 60)
+            .await
+            .unwrap();
+
+        let year = FiscalYearId::new(2026);
+        let set = list_household_apportionments(&ledger, &alice(), &tenant(TENANT_A), year)
+            .await
+            .unwrap();
+        assert_eq!(set.iter().count(), 2);
+        assert!(set.iter().any(|apportionment| *apportionment == rent));
+    }
+
+    #[tokio::test]
+    async fn counts_both_of_two_transactions_recorded_at_once() {
         let ledger = ledger();
         set_share(&ledger, &expense_id("地代家賃"), 60)
             .await
@@ -429,7 +490,47 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn refuses_to_change_a_share_of_a_closed_year() {
+    async fn counts_a_transaction_recorded_while_another_is_being_corrected() {
+        let ledger = ledger_apportioning_rent().await;
+        pay_rent(&ledger, 1, 1, 10_000).await;
+        let other = ledger.clone();
+        ledger.before_next_write(async move { pay_rent(&other, 2, 2, 5_000).await });
+
+        update(&ledger, 1, rent(1, 20_000)).await;
+
+        assert_eq!(household(&ledger, 2026).await, rent_only(10_000));
+    }
+
+    #[tokio::test]
+    async fn counts_a_transaction_recorded_while_another_is_being_deleted() {
+        let ledger = ledger_apportioning_rent().await;
+        pay_rent(&ledger, 1, 1, 10_000).await;
+        let other = ledger.clone();
+        ledger.before_next_write(async move { pay_rent(&other, 2, 2, 5_000).await });
+
+        delete(&ledger, 1).await;
+
+        assert_eq!(household(&ledger, 2026).await, rent_only(2_000));
+    }
+
+    #[tokio::test]
+    async fn counts_a_transaction_recorded_while_a_household_apportionment_is_being_deleted() {
+        let ledger = ledger_apportioning_rent().await;
+        set_share(&ledger, &expense_id("消耗品費"), 50)
+            .await
+            .unwrap();
+        let other = ledger.clone();
+        ledger.before_next_write(async move { pay_rent(&other, 1, 1, 10_000).await });
+
+        delete_apportionment(&ledger, &expense_id("消耗品費"))
+            .await
+            .unwrap();
+
+        assert_eq!(household(&ledger, 2026).await, rent_only(4_000));
+    }
+
+    #[tokio::test]
+    async fn refuses_to_set_a_household_apportionment_of_a_closed_year() {
         let ledger = ledger();
         pay_rent(&ledger, 1, 1, 10_000).await;
         set_share(&ledger, &expense_id("地代家賃"), 60)
@@ -447,16 +548,28 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn refuses_to_delete_one_the_year_does_not_have() {
-        let expense_id = expense_id("地代家賃");
+    async fn refuses_to_delete_a_household_apportionment_of_a_closed_year() {
+        let ledger = ledger_apportioning_rent().await;
+        pay_rent(&ledger, 1, 1, 10_000).await;
+        close_2026(&ledger).await;
 
-        let refused = delete_apportionment(&ledger(), &expense_id).await;
+        let refused = delete_apportionment(&ledger, &expense_id("地代家賃")).await;
 
+        assert!(
+            matches!(refused, Err(E::FiscalYearClosed(_))),
+            "{refused:?}"
+        );
+        assert_eq!(household(&ledger, 2026).await, rent_only(4_000));
+    }
+
+    #[tokio::test]
+    async fn refuses_a_year_the_tenant_does_not_have() {
+        let refused = set_share(&InMemoryLedger::default(), &expense_id("地代家賃"), 60).await;
+
+        let id = FiscalYearId::new(2026);
         assert_eq!(
             refused,
-            Err(E::Refused(HouseholdApportionmentNotFoundError {
-                expense_id
-            }))
+            Err(E::FiscalYearNotFound(FiscalYearNotFoundError { id }))
         );
     }
 

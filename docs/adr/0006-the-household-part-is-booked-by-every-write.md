@@ -4,11 +4,12 @@ The household part is a share of an expense's balance over the fiscal year, so e
 
 The cost is that writes to apportioned expenses of one fiscal year race with every other transaction of the year, whatever their months, and retry. A year without a household apportionment pays nothing.
 
+Monthly summaries do not tell tax categories apart, so the household part of an expense booked at both 10% and 8% is credited entirely at its account title's default.
+
 ## Rules and their sources
 
 - Only the part clearly separated as necessary for the business is deductible (所得税法施行令 96条; タックスアンサー No.2210). How to arrive at the share is the member's to judge. https://www.nta.go.jp/taxes/shiraberu/taxanswer/shotoku/2210.htm
-- The share applies to the year's total of each expense, and a fraction of a yen counts as business. No general rule on rounding was found. This follows the 国税庁's example for 住宅宿泊事業, which apportions a year's 水道光熱費 and allows rounding up. https://www.nta.go.jp/law/joho-zeikaishaku/shotoku/shinkoku/0018005-115/0018005-115.pdf
-- The system transaction credits an expense at its account title's default tax category. Monthly summaries do not tell tax categories apart, so an expense recorded at several is not apportioned by them.
+- The share applies to the year's total of each expense, and a fraction of a yen counts as business. No general rule on rounding was found. This follows 国税庁's example for 住宅宿泊事業, which apportions a year's 水道光熱費 and allows rounding up. https://www.nta.go.jp/law/joho-zeikaishaku/shotoku/shinkoku/0018005-115/0018005-115.pdf
 
 ## Considered Options
 

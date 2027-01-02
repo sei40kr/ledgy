@@ -108,7 +108,7 @@ async fn change<L: Ledger, E>(
 
 #[cfg(test)]
 mod tests {
-    use domain::concurrency::{ConcurrencyVersion, Versioned};
+    use domain::concurrency::ConcurrencyVersion;
     use domain::fiscal_year::{ClosingAction, ClosingRecord, OpenFiscalYear};
     use domain::ids::UserId;
 

@@ -52,12 +52,12 @@ pub async fn register_fixed_asset<L: Ledger>(
 ) -> Result<FixedAsset, WriteFixedAssetError> {
     let books = open(ledger, principal, tenant_id).await?;
     let register = books.fixed_assets().await.map_err(E::Storage)?;
-    if find(&register.assets, &id).is_ok() {
+    if find(&register, &id).is_ok() {
         return Err(E::Conflict(ConflictError));
     }
     let asset = FixedAsset::new(id, content).map_err(E::Invalid)?;
     check_account_title_depreciates(&books, &asset).await?;
-    check_small_amount_cap_with(&register.assets, &asset)?;
+    check_small_amount_cap_with(&register, &asset)?;
     write(&books, &register, asset, false).await
 }
 
@@ -70,8 +70,12 @@ pub(crate) async fn open<L: Ledger>(
     ledger.open(&access).await.map_err(E::Storage)
 }
 
-pub(crate) fn find<'a>(register: &'a [FixedAsset], id: &FixedAssetId) -> Result<&'a FixedAsset, E> {
+pub(crate) fn find<'a>(
+    register: &'a FixedAssetRegister,
+    id: &FixedAssetId,
+) -> Result<&'a FixedAsset, E> {
     register
+        .assets
         .iter()
         .find(|asset| asset.id() == id)
         .ok_or_else(|| E::NotFound(FixedAssetNotFoundError { id: id.clone() }))
@@ -97,7 +101,7 @@ pub(crate) async fn check_account_title_depreciates<B: Books>(
 }
 
 pub(crate) fn check_small_amount_cap_with(
-    register: &[FixedAsset],
+    register: &FixedAssetRegister,
     asset: &FixedAsset,
 ) -> Result<(), E> {
     let content = asset.content();
@@ -109,8 +113,15 @@ pub(crate) fn check_small_amount_cap_with(
         .map_err(E::SmallAmountCapExceeded)
 }
 
-fn assets_after(register: &[FixedAsset], asset: &FixedAsset, deleted: bool) -> Vec<FixedAsset> {
-    let others = register.iter().filter(|other| other.id() != asset.id());
+fn assets_after(
+    register: &FixedAssetRegister,
+    asset: &FixedAsset,
+    deleted: bool,
+) -> Vec<FixedAsset> {
+    let others = register
+        .assets
+        .iter()
+        .filter(|other| other.id() != asset.id());
     others.chain((!deleted).then_some(asset)).cloned().collect()
 }
 
@@ -136,10 +147,10 @@ pub(crate) async fn write<B: Books>(
     asset: FixedAsset,
     deleted: bool,
 ) -> Result<FixedAsset, E> {
-    let before = find(&register.assets, asset.id()).ok();
+    let before = find(register, asset.id()).ok();
     let after = (!deleted).then_some(&asset);
     let years = open_changed_years(books, before, after).await?;
-    let assets = assets_after(&register.assets, &asset, deleted);
+    let assets = assets_after(register, &asset, deleted);
     let write = FixedAssetRegisterWrite {
         register: register.clone(),
         changed_asset: Some(FixedAssetWrite {

@@ -467,10 +467,6 @@ impl Versioned for SystemTransaction {
     fn version(&self) -> ConcurrencyVersion {
         self.version
     }
-
-    fn at_version(self, version: ConcurrencyVersion) -> Self {
-        Self { version, ..self }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

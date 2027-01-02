@@ -17,7 +17,7 @@ The period a **Tenant** closes its books over. Its opening balances are always d
 _Avoid_: Accounting period, term
 
 **Closing**:
-Marking a **Fiscal Year** so its **Transactions** can no longer change. Any **Member** may reopen a closed Fiscal Year, and every closing and reopening is recorded.
+Marking a **Fiscal Year** so its **Transactions** and its settings, such as its **Household Apportionments**, can no longer change. Any **Member** may reopen a closed Fiscal Year, and every closing and reopening is recorded.
 _Avoid_: Locking, finalizing
 
 **Transaction**:
@@ -29,7 +29,7 @@ A **Transaction** a **Member** recorded. A Member may correct or delete it, and 
 _Avoid_: Manual transaction, ordinary transaction
 
 **System Transaction**:
-A **Transaction** Ledgy made on its own. No **Member** changes anything about it, its **Partners**, **Tags**, and **Supporting Documents** included. It has no **Revisions**: when Ledgy changes it, the new content replaces the old. It is made from one source, such as the household apportionment (家事按分) or the **Depreciation**, and a source has at most one in a **Fiscal Year**. In the balances and the ledgers it counts like any other Transaction.
+A **Transaction** Ledgy made on its own. No **Member** changes anything about it, its **Partners**, **Tags**, and **Supporting Documents** included. It has no **Revisions**: when Ledgy changes it, the new content replaces the old. It is made from one source, the **Household Apportionments** or the **Depreciation**, and a source has at most one in a **Fiscal Year**. In the balances and the ledgers it counts like any other Transaction.
 _Avoid_: Automatic journal entry, generated transaction, locked transaction
 
 **Line**:
@@ -65,7 +65,7 @@ How a **Fixed Asset**'s cost becomes expense: 定額法 or 定率法 over its us
 _Avoid_: Schedule, plan
 
 **Business Share**:
-The whole percent of a **Fixed Asset**'s use, or of an expense **Account Title**'s **Balance** over a **Fiscal Year**, that is business (事業専用割合). The rest is booked to 事業主貸.
+The whole percent of a **Fixed Asset**'s use, or of an expense **Account Title**'s **Balance** over a **Fiscal Year**, that is business (事業専用割合). The rest, the household part (家事分), is booked to 事業主貸.
 _Avoid_: Ratio, rate, business percentage
 
 **Household Apportionment**:
@@ -77,7 +77,7 @@ The part of a **Fixed Asset**'s cost a **Fiscal Year** expenses (減価償却費
 _Avoid_: Amortization, write-down
 
 **Concurrency Version**:
-A number that every write to what is stored moves on, so that a write computed from an older one is refused. It keeps no history, unlike a **Revision**.
+A number on something stored that every write to it raises, so that a write computed from an older reading is refused. It keeps no history, unlike a **Revision**.
 _Avoid_: Revision, version number
 
 **Revision**:

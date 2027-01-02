@@ -7,6 +7,9 @@ use std::collections::BTreeSet;
 use chrono::{DateTime, NaiveDate, Utc};
 use domain::account_title::{AccountTitle, PurchaseTaxCategory, SalesTaxCategory, TaxCategory};
 use domain::fiscal_year::{FiscalYearClosedError, OpenFiscalYear};
+use domain::household_apportionment::{
+    HouseholdPartOutOfRangeError, books_to_an_apportioned_expense,
+};
 use domain::ids::{
     AccountTitleId, FiscalYearId, PartnerId, RevisionNumber, SupportingDocumentId, TagId, TenantId,
     TransactionId,
@@ -26,7 +29,7 @@ use crate::change_partner::PartnerNotFoundError;
 use crate::change_tag::TagNotFoundError;
 use crate::download_supporting_document::SupportingDocumentNotFoundError;
 use crate::household_apportionment::{
-    EntryError, HouseholdApportionmentNotBookableError, apportions_any, entry,
+    HouseholdApportionmentWriteError, household_apportionment_write,
 };
 use crate::ports::{
     Books, ConflictError, Ledger, OwnItems, StorageError, TransactionWrite, WriteError,
@@ -117,13 +120,24 @@ pub enum WriteTransactionError {
     Invalid(TransactionContentError),
     FiscalYearNotFound(FiscalYearNotFoundError),
     FiscalYearClosed(FiscalYearClosedError),
-    HouseholdApportionmentNotBookable(HouseholdApportionmentNotBookableError),
+    HouseholdPartOutOfRange(HouseholdPartOutOfRangeError),
     TooManyChanges(TooManyChangesError),
     Conflict(ConflictError),
     Storage(StorageError),
 }
 
 use WriteTransactionError as E;
+
+impl From<HouseholdApportionmentWriteError> for WriteTransactionError {
+    fn from(error: HouseholdApportionmentWriteError) -> Self {
+        match error {
+            HouseholdApportionmentWriteError::HouseholdPartOutOfRange(error) => {
+                Self::HouseholdPartOutOfRange(error)
+            }
+            HouseholdApportionmentWriteError::Storage(error) => Self::Storage(error),
+        }
+    }
+}
 
 /// Records a new transaction under `id`, which the client chose. A retry, the
 /// same content under the same ID from the same user, returns the stored
@@ -308,16 +322,11 @@ async fn change<B: Books>(
     };
     let summary_deltas = summary_deltas(previous, next);
     let references = reference_changes(previous, next);
-    let mut household_apportionment_entries = Vec::new();
+    let mut system_transactions = Vec::new();
     for year in &years {
-        if apportions_any(year, &summary_deltas) {
-            let entry = entry(books, year, &summary_deltas)
-                .await
-                .map_err(|error| match error {
-                    EntryError::NotBookable(error) => E::HouseholdApportionmentNotBookable(error),
-                    EntryError::Storage(error) => E::Storage(error),
-                })?;
-            household_apportionment_entries.push(entry);
+        if books_to_an_apportioned_expense(&summary_deltas, year) {
+            let write = household_apportionment_write(books, year, &summary_deltas).await?;
+            system_transactions.push(write);
         }
     }
     Ok(TransactionWrite {
@@ -326,7 +335,7 @@ async fn change<B: Books>(
         years,
         summary_deltas,
         references,
-        household_apportionment_entries,
+        system_transactions,
     })
 }
 
@@ -459,11 +468,14 @@ pub(crate) mod tests {
     use domain::monthly_summary::{Month, SideTotals};
     use domain::name::Name;
     use domain::supporting_document::ContentType;
-    use domain::transaction::{LineSides, Revision};
+    use domain::transaction::{LineSides, Revision, SystemTransactionSource};
 
     use super::*;
     use crate::add_account_title::add_account_title;
     use crate::change_account_title::{ChangeAccountTitleError, delete_account_title};
+    use crate::change_household_apportionment::tests::{
+        delete_apportionment, expense_id, set_share,
+    };
     use crate::change_tag::delete_tag;
     use crate::create_partner::create_partner;
     use crate::create_tag::create_tag;
@@ -915,6 +927,61 @@ pub(crate) mod tests {
                 credit: 1_000
             }
         );
+    }
+
+    #[tokio::test]
+    async fn carries_no_system_transaction_when_it_books_to_no_apportioned_expense() {
+        let ledger = ledger();
+        set_share(&ledger, &expense_id("地代家賃"), 60)
+            .await
+            .unwrap();
+        let access = alice().require_member(&tenant(TENANT_A)).unwrap();
+        let books = ledger.open(&access).await.unwrap();
+        let year = open_year(&books, FiscalYearId::new(2026)).await.unwrap();
+        let recorded = record(&ledger, supplies(day(2026, 1, 15), 1)).await;
+
+        let write = change(&books, None, recorded.unwrap(), vec![year]).await;
+
+        assert_eq!(write.unwrap().system_transactions, []);
+    }
+
+    /// The ID of the system transaction that apportions 地代家賃.
+    async fn apportioned_rent(ledger: &InMemoryLedger) -> TransactionId {
+        let rent = vec![journal(id_of("地代家賃"), id_of("現金"), 10_000)];
+        record_as(ledger, transaction_id(9), input(day(2026, 1, 25), rent))
+            .await
+            .unwrap();
+        set_share(ledger, &expense_id("地代家賃"), 60)
+            .await
+            .unwrap();
+        let access = alice().require_member(&tenant(TENANT_A)).unwrap();
+        let books = ledger.open(&access).await.unwrap();
+        let source = SystemTransactionSource::HouseholdApportionment;
+        let system = books.system_transaction(FiscalYearId::new(2026), &source);
+        system.await.unwrap().unwrap().id
+    }
+
+    #[tokio::test]
+    async fn refuses_the_id_of_a_system_transaction() {
+        let ledger = ledger();
+        let id = apportioned_rent(&ledger).await;
+
+        let refused = record_as(&ledger, id.clone(), supplies(day(2026, 1, 15), 1)).await;
+
+        assert_eq!(refused, Err(E::IdTaken(TransactionIdTakenError { id })));
+    }
+
+    #[tokio::test]
+    async fn refuses_the_id_of_a_deleted_system_transaction() {
+        let ledger = ledger();
+        let id = apportioned_rent(&ledger).await;
+        delete_apportionment(&ledger, &expense_id("地代家賃"))
+            .await
+            .unwrap();
+
+        let refused = record_as(&ledger, id.clone(), supplies(day(2026, 1, 15), 1)).await;
+
+        assert_eq!(refused, Err(E::IdTaken(TransactionIdTakenError { id })));
     }
 
     #[tokio::test]

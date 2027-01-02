@@ -20,7 +20,7 @@ pub mod get_partner_names;
 pub mod get_supporting_document_file_names;
 pub mod get_tag_names;
 pub mod get_transaction;
-pub mod household_apportionment;
+mod household_apportionment;
 pub mod list_account_titles;
 pub mod list_fiscal_years;
 pub mod list_fixed_assets;
@@ -35,8 +35,6 @@ pub mod principal;
 pub mod record_transaction;
 pub mod register_fixed_asset;
 mod retry;
-#[cfg(test)]
-mod system_transaction;
 pub mod trial_balance;
 pub mod upload_supporting_document;
 

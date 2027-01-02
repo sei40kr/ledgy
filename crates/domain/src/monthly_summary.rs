@@ -74,10 +74,6 @@ impl Versioned for MonthlySummary {
     fn version(&self) -> ConcurrencyVersion {
         self.version
     }
-
-    fn at_version(self, version: ConcurrencyVersion) -> Self {
-        Self { version, ..self }
-    }
 }
 
 /// What one write to a transaction adds to each month's summary, given its

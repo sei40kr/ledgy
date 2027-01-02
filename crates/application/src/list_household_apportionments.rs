@@ -46,7 +46,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lists_every_one_set_in_the_year() {
+    async fn lists_the_household_apportionments_of_an_open_year() {
         let ledger = ledger();
         let rent = set_share(&ledger, &expense_id("地代家賃"), 60)
             .await
@@ -61,7 +61,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lists_those_of_a_closed_year() {
+    async fn lists_the_household_apportionments_of_a_closed_year() {
         let ledger = ledger();
         let set = set_share(&ledger, &expense_id("地代家賃"), 60)
             .await
@@ -71,6 +71,17 @@ mod tests {
         let listed = list(&ledger, TENANT_A).await.unwrap();
 
         assert_eq!(listed.iter().collect::<Vec<_>>(), [&set]);
+    }
+
+    #[tokio::test]
+    async fn refuses_a_year_the_tenant_does_not_have() {
+        let id = FiscalYearId::new(2026);
+        assert_eq!(
+            list(&InMemoryLedger::default(), TENANT_A).await,
+            Err(ListHouseholdApportionmentsError::FiscalYearNotFound(
+                FiscalYearNotFoundError { id }
+            ))
+        );
     }
 
     #[tokio::test]

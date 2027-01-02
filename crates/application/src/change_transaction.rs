@@ -80,23 +80,26 @@ mod tests {
     use std::collections::BTreeMap;
     use std::num::NonZeroU64;
 
+    use domain::concurrency::ConcurrencyVersion;
     use domain::fiscal_year::{ConsumptionTaxMethod, FiscalYearClosedError};
     use domain::ids::{SupportingDocumentId, UserId};
     use domain::monthly_summary::{Month, SideTotals};
-    use domain::transaction::RevisionAction;
+    use domain::transaction::{RevisionAction, SystemTransaction, Transaction};
 
     use super::*;
     use crate::change_account_title::delete_account_title;
     use crate::change_fiscal_year::FiscalYearNotFoundError;
     use crate::fakes::InMemoryLedger;
     use crate::fixtures::{TENANT_A, TENANT_B, member_of, tenant};
+    use crate::ports::OwnItems;
     use crate::principal::NotAMemberError;
     use crate::record_transaction::tests::{
         add_books, alice, at, day, id_of, input, journal, ledger, record, stored, supplies,
         transaction_id,
     };
     use crate::record_transaction::{
-        StaleRevisionError, TransactionDeletedError, TransactionNotFoundError,
+        StaleRevisionError, SystemTransactionError, TransactionDeletedError,
+        TransactionNotFoundError,
     };
     use crate::upload_supporting_document::tests::add_document;
 
@@ -435,5 +438,57 @@ mod tests {
             }))
         );
         assert!(ledger.opened().is_empty());
+    }
+
+    /// A ledger that holds system transaction 1 and nothing else.
+    fn ledger_of_a_system_transaction() -> (InMemoryLedger, SystemTransaction) {
+        let ledger = ledger();
+        let system = SystemTransaction {
+            id: transaction_id(1),
+            version: ConcurrencyVersion::UNVERSIONED,
+            content: content(supplies(day(2026, 12, 31), 1_000), &OwnItems::default()).unwrap(),
+        };
+        ledger.put_system_transaction(&tenant(TENANT_A), system.clone());
+        (ledger, system)
+    }
+
+    async fn system_transaction(ledger: &InMemoryLedger) -> Option<Transaction> {
+        let access = alice().require_member(&tenant(TENANT_A)).unwrap();
+        let books = ledger.open(&access).await.unwrap();
+        books.transaction(&transaction_id(1)).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn refuses_to_update_a_system_transaction() {
+        let (ledger, system) = ledger_of_a_system_transaction();
+
+        let refused = update(&ledger, 1, supplies(day(2026, 12, 31), 1)).await;
+
+        let id = transaction_id(1);
+        assert_eq!(
+            refused,
+            Err(E::SystemTransaction(SystemTransactionError { id }))
+        );
+        assert_eq!(
+            system_transaction(&ledger).await,
+            Some(Transaction::System(system))
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_to_delete_a_system_transaction() {
+        let (ledger, system) = ledger_of_a_system_transaction();
+
+        let refused = delete(&ledger, 1).await;
+
+        let id = transaction_id(1);
+        assert_eq!(
+            refused,
+            Err(E::SystemTransaction(SystemTransactionError { id }))
+        );
+        assert_eq!(
+            system_transaction(&ledger).await,
+            Some(Transaction::System(system))
+        );
     }
 }

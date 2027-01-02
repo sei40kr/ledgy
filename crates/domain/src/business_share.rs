@@ -48,9 +48,9 @@ mod tests {
 
     #[test]
     fn rounds_the_business_part_up_for_a_payment_and_a_refund_alike() {
-        let half = BusinessShare::new(50).unwrap();
+        let share = BusinessShare::new(30).unwrap();
 
-        assert_eq!(half.business_part_of(101), 51);
-        assert_eq!(half.business_part_of(-101), -51);
+        assert_eq!(share.business_part_of(101), 31);
+        assert_eq!(share.business_part_of(-101), -31);
     }
 }

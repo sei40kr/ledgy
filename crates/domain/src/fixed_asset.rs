@@ -171,10 +171,6 @@ impl Versioned for FixedAssetRegister {
     fn version(&self) -> ConcurrencyVersion {
         self.version
     }
-
-    fn at_version(self, version: ConcurrencyVersion) -> Self {
-        Self { version, ..self }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

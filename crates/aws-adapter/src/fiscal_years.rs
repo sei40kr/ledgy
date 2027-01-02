@@ -1,14 +1,17 @@
 //! A fiscal year's item: sort key `FY#<year>` in the tenant's partition,
-//! holding `consumption_tax_method`, `household_apportionments`, a list of maps
-//! of `account_title_id` and `business_share` (number, in percent), absent when
-//! empty, `closing_records`, a list of maps of `action`, `by`, and `at`
-//! (RFC 3339), oldest first, and `version` (number).
+//! holding
+//!
+//! - `consumption_tax_method`;
+//! - `household_apportionments`, a list of maps of `account_title_id` and
+//!   `business_share` (number, in percent), absent when there is none;
+//! - `closing_records`, a list of maps of `action`, `by`, and `at` (RFC 3339),
+//!   oldest first;
+//! - `version` (number).
 
 use application::ports::StorageError;
 use aws_sdk_dynamodb::types::AttributeValue;
 use chrono::{DateTime, SecondsFormat, Utc};
 use domain::business_share::BusinessShare;
-use domain::concurrency::Versioned;
 use domain::fiscal_year::{
     ClosingAction, ClosingRecord, ConsumptionTaxMethod, FiscalYear, OpenFiscalYear,
 };
@@ -51,7 +54,7 @@ pub(crate) fn item(tenant_id: &TenantId, year: &FiscalYear) -> Item {
         .household_apportionments()
         .iter()
         .map(|apportionment| {
-            let id = AccountTitleId::Expense(apportionment.expense_id().clone());
+            let id = AccountTitleId::Expense(apportionment.account_title_id().clone());
             let percent = apportionment.business_share().percent();
             AttributeValue::M(Item::from([
                 ("account_title_id".to_owned(), s(id.to_string())),
@@ -118,8 +121,7 @@ fn household_apportionment(
     let stored = stored
         .as_m()
         .map_err(|_| malformed(item, "a household apportionment is not a map"))?;
-    let Ok(AccountTitleId::Expense(expense_id)) = string(stored, "account_title_id")?.parse()
-    else {
+    let Ok(AccountTitleId::Expense(id)) = string(stored, "account_title_id")?.parse() else {
         return Err(malformed(
             item,
             "a household apportionment names no expense",
@@ -127,7 +129,7 @@ fn household_apportionment(
     };
     let business_share = BusinessShare::new(number(stored, "business_share")?)
         .map_err(|_| malformed(item, "a business share is over 100"))?;
-    HouseholdApportionment::restored(expense_id, business_share)
+    HouseholdApportionment::restore(id, business_share)
         .map_err(|_| malformed(item, "a household apportionment leaves no household part"))
 }
 
@@ -179,7 +181,7 @@ mod tests {
     }
 
     #[test]
-    fn lays_out_a_year_with_its_closing_records_in_its_tenants_partition() {
+    fn lays_out_a_year_in_its_tenants_partition() {
         let mut year = open(ConsumptionTaxMethod::General);
         year.household_apportionments_mut()
             .set(books_at(60))
@@ -237,7 +239,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_a_year_stored_before_versions_were() {
+    fn reads_a_year_stored_without_a_version() {
         let year = FiscalYear::from(open(ConsumptionTaxMethod::Exempt));
         let mut item = item(&TenantId::new(TENANT_A).unwrap(), &year);
         item.remove("version");

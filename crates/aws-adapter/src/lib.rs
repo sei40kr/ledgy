@@ -11,9 +11,9 @@ pub use tenants::CognitoTenantDirectory;
 
 use application::ports::{
     AddError, Books, CreateError, DepreciationEntry, FiscalYearCreation, FixedAssetRegisterWrite,
-    HouseholdApportionmentEntry, Ledger, OwnItem, OwnItems, RenameError, SignedRequest,
-    StorageError, Stored, StoredFile, TransactionPage, TransactionQuery, TransactionWrite,
-    UpdateError, WriteError,
+    Ledger, OwnItem, OwnItems, RenameError, SignedRequest, StorageError, Stored, StoredFile,
+    SystemTransactionWrite, TransactionPage, TransactionQuery, TransactionWrite, UpdateError,
+    WriteError,
 };
 use application::principal::TenantAccess;
 use aws_sdk_dynamodb::config::Credentials;
@@ -34,13 +34,11 @@ use domain::monthly_summary::MonthlySummary;
 use domain::partner::Partner;
 use domain::supporting_document::{LiveSupportingDocument, SupportingDocument};
 use domain::tag::Tag;
-use domain::transaction::{
-    Revision, SystemTransaction, SystemTransactionSource, Transaction, TransactionContent,
-};
+use domain::transaction::{Revision, SystemTransaction, SystemTransactionSource, Transaction};
 
 use crate::item::{Item, number, s, unchanged};
 use crate::own::{ACCOUNT_TITLES, PARTNERS, TAGS};
-use crate::transactions::Action;
+use crate::transactions::{Action, system_transaction_id};
 
 /// Opens a tenant's books by assuming the tenant role with a `tenant_id`
 /// session tag, so IAM limits every access to that tenant's partition and to
@@ -159,24 +157,34 @@ impl Books for DynamoDbBooks {
         Ok(updated.clone().at_version(updated.version().next()))
     }
 
-    async fn update_household_apportionment(
+    async fn update_household_apportionments(
         &self,
-        updated: &FiscalYear,
-        entry: &HouseholdApportionmentEntry,
+        updated: &OpenFiscalYear,
+        write: &SystemTransactionWrite,
     ) -> Result<(), UpdateError> {
         let written = async {
-            let change = self.household_apportionment_change(entry).await?;
+            let change = self.system_change_as_read(write).await?;
             let actions = || {
-                let put = (self.year_put(updated)?, Some(WriteError::Conflict));
-                let mut actions = vec![put];
-                actions.extend(self.system_actions(&[], change.as_slice(), &entry.summaries)?);
+                let put = self.year_put(&updated.clone().into())?;
+                let mut actions = vec![(put, Some(WriteError::Conflict))];
+                actions.extend(self.system_actions(&[], &[change], &write.summaries)?);
                 Ok(actions)
             };
             self.apply(actions()).await
         };
         written.await.map_err(|error| match error {
             WriteError::Storage(error) => UpdateError::Storage(error),
-            _ => UpdateError::Conflict,
+            WriteError::TooLarge => UpdateError::Storage(StorageError {
+                message: "the household apportionments take too many actions".to_owned(),
+            }),
+            WriteError::Exists
+            | WriteError::Stale
+            | WriteError::FiscalYearChanged(_)
+            | WriteError::AccountTitleDeleted(_)
+            | WriteError::PartnerDeleted(_)
+            | WriteError::TagDeleted(_)
+            | WriteError::SupportingDocumentDeleted(_)
+            | WriteError::Conflict => UpdateError::Conflict,
         })
     }
 
@@ -321,16 +329,8 @@ impl Books for DynamoDbBooks {
         year: FiscalYearId,
         source: &SystemTransactionSource,
     ) -> Result<Option<SystemTransaction>, StorageError> {
-        Ok(self.stored_system_transaction(year, source).await?.live)
-    }
-
-    async fn set_system_transaction(
-        &self,
-        year: &OpenFiscalYear,
-        source: &SystemTransactionSource,
-        content: Option<&TransactionContent>,
-    ) -> Result<(), WriteError> {
-        self.set_system(year, source, content).await
+        let id = system_transaction_id(&self.tenant_id, year, source);
+        Ok(self.stored_system_transaction(&id).await?.live(id))
     }
 
     async fn fixed_assets(&self) -> Result<FixedAssetRegister, StorageError> {

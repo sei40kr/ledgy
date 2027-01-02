@@ -35,4 +35,21 @@ mod tests {
         assert_eq!(result, Err("conflict"));
         assert_eq!(attempts.get(), MAX_ATTEMPTS);
     }
+
+    #[tokio::test]
+    async fn returns_any_other_refusal_at_once() {
+        let attempts = Cell::new(0);
+
+        let result: Result<(), _> = retry_conflicts(
+            |_| false,
+            || async {
+                attempts.set(attempts.get() + 1);
+                Err("closed")
+            },
+        )
+        .await;
+
+        assert_eq!(result, Err("closed"));
+        assert_eq!(attempts.get(), 1);
+    }
 }

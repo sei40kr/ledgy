@@ -1,60 +1,36 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use domain::account_title::{AccountTitle, Expense};
 use domain::fiscal_year::OpenFiscalYear;
 use domain::household_apportionment::{
-    HouseholdApportionmentEntryError, household_apportionment_entry,
+    HouseholdApportionmentTransactionError, HouseholdPartOutOfRangeError,
+    household_apportionment_transaction,
 };
-use domain::ids::{AccountTitleId, FiscalYearId};
-use domain::money::MonetaryAmountOutOfRangeError;
-use domain::monthly_summary::{AccountTitleTotals, Month, MonthlySummary, summary_deltas};
+use domain::ids::AccountTitleId;
+use domain::monthly_summary::{AccountTitleTotals, Month, MonthlySummary};
 use domain::standard_account_titles::standard_account_titles;
 use domain::transaction::SystemTransactionSource;
 
-use crate::ports::{Books, HouseholdApportionmentEntry, StorageError};
+use crate::ports::{Books, StorageError, SystemTransactionWrite};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HouseholdApportionmentNotBookableError {
-    pub year: FiscalYearId,
-    pub error: MonetaryAmountOutOfRangeError,
-}
-
-pub(crate) enum EntryError {
-    NotBookable(HouseholdApportionmentNotBookableError),
+pub(crate) enum HouseholdApportionmentWriteError {
+    HouseholdPartOutOfRange(HouseholdPartOutOfRangeError),
     Storage(StorageError),
 }
 
-pub(crate) fn apportions_any(
-    year: &OpenFiscalYear,
-    deltas: &BTreeMap<Month, AccountTitleTotals>,
-) -> bool {
-    let apportioned: BTreeSet<_> = year
-        .household_apportionments()
-        .iter()
-        .map(|apportionment| AccountTitleId::Expense(apportionment.expense_id().clone()))
-        .collect();
-    deltas
-        .iter()
-        .filter(|(month, _)| month.fiscal_year() == year.id())
-        .any(|(_, totals)| totals.keys().any(|id| apportioned.contains(id)))
-}
-
-pub(crate) async fn entry<B: Books>(
+pub(crate) async fn household_apportionment_write<B: Books>(
     books: &B,
     year: &OpenFiscalYear,
     deltas: &BTreeMap<Month, AccountTitleTotals>,
-) -> Result<HouseholdApportionmentEntry, EntryError> {
-    let id = year.id();
+) -> Result<SystemTransactionWrite, HouseholdApportionmentWriteError> {
+    use HouseholdApportionmentWriteError as E;
     let source = SystemTransactionSource::HouseholdApportionment;
     let read = books
-        .system_transaction(id, &source)
+        .system_transaction(year.id(), &source)
         .await
-        .map_err(EntryError::Storage)?;
-    let stored = books
-        .monthly_summaries()
-        .await
-        .map_err(EntryError::Storage)?;
-    let summaries: Vec<MonthlySummary> = Month::all_of(id)
+        .map_err(E::Storage)?;
+    let stored = books.monthly_summaries().await.map_err(E::Storage)?;
+    let summaries: Vec<MonthlySummary> = Month::all_of(year.id())
         .map(|month| {
             let summary = stored.iter().find(|summary| summary.month == month);
             summary
@@ -62,35 +38,36 @@ pub(crate) async fn entry<B: Books>(
                 .unwrap_or_else(|| MonthlySummary::empty(month))
         })
         .collect();
-    let own = books.account_titles().await.map_err(EntryError::Storage)?;
+    let own = books
+        .account_titles_including_deleted()
+        .await
+        .map_err(E::Storage)?;
     let expenses: Vec<Expense> = standard_account_titles()
         .into_iter()
-        .chain(own)
+        .chain(own.into_iter().map(|own| own.value))
         .filter_map(|title| match title {
             AccountTitle::Expense(expense) => Some(expense),
             _ => None,
         })
         .collect();
-    let without_read = summary_deltas(read.as_ref().map(|read| &read.content), None);
-    let totals = summaries
-        .iter()
-        .map(|summary| (summary.month, &summary.totals))
-        .chain(deltas.iter().map(|(month, totals)| (*month, totals)))
-        .chain(without_read.iter().map(|(month, totals)| (*month, totals)));
+    let previous = read.as_ref().map(|read| &read.content);
     let content =
-        household_apportionment_entry(year, &expenses, totals).map_err(|error| match error {
-            HouseholdApportionmentEntryError::AmountOutOfRange(error) => {
-                EntryError::NotBookable(HouseholdApportionmentNotBookableError { year: id, error })
-            }
-            HouseholdApportionmentEntryError::UnknownExpense { id } => {
-                let message = format!("a household apportionment names no account title: {id}");
-                EntryError::Storage(StorageError { message })
-            }
-        })?;
-    Ok(HouseholdApportionmentEntry {
-        year: id,
-        summaries,
+        household_apportionment_transaction(year, &expenses, &summaries, deltas, previous)
+            .map_err(|error| match error {
+                HouseholdApportionmentTransactionError::HouseholdPartOutOfRange(error) => {
+                    E::HouseholdPartOutOfRange(error)
+                }
+                HouseholdApportionmentTransactionError::UnknownExpense { account_title_id } => {
+                    let id = AccountTitleId::Expense(account_title_id);
+                    let message = format!("a household apportionment names no account title: {id}");
+                    E::Storage(StorageError { message })
+                }
+            })?;
+    Ok(SystemTransactionWrite {
+        source,
+        year: year.id(),
         read,
+        summaries,
         content,
     })
 }
