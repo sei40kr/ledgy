@@ -2,11 +2,11 @@ use std::collections::BTreeMap;
 
 use domain::account_title::AccountTitle;
 use domain::business_share::BusinessShare;
-use domain::fiscal_year::{
-    FiscalYear, FiscalYearClosedError, HouseholdApportionmentNotFoundError, OpenFiscalYear,
+use domain::fiscal_year::{FiscalYear, FiscalYearClosedError, OpenFiscalYear};
+use domain::household_apportionment::{
+    HouseholdApportionment, HouseholdApportionmentError, HouseholdApportionmentNotFoundError,
     TooManyHouseholdApportionmentsError,
 };
-use domain::household_apportionment::{HouseholdApportionment, HouseholdApportionmentError};
 use domain::ids::{AccountTitleId, ExpenseAccountTitleId, FiscalYearId, TenantId};
 use domain::standard_account_titles::standard_account_titles;
 
@@ -65,7 +65,8 @@ pub async fn set_household_apportionment<L: Ledger>(
             })?;
         let apportionment = HouseholdApportionment::new(&expense, business_share)
             .map_err(|error| E::Refused(Refusal::Invalid(error)))?;
-        year.set_household_apportionment(apportionment.clone())
+        year.household_apportionments_mut()
+            .set(apportionment.clone())
             .map_err(|error| E::Refused(Refusal::TooMany(error)))?;
         save(&books, year).await?;
         Ok(apportionment)
@@ -83,7 +84,8 @@ pub async fn delete_household_apportionment<L: Ledger>(
     let books = open(ledger, principal, tenant_id).await?;
     retry_conflicts(is_conflict, || async {
         let mut year = open_year(&books, year).await?;
-        year.delete_household_apportionment(expense_id)
+        year.household_apportionments_mut()
+            .delete(expense_id)
             .map_err(E::Refused)?;
         save(&books, year).await
     })

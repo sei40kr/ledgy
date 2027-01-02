@@ -232,10 +232,7 @@ fn set_refusal(error: SetHouseholdApportionmentError) -> String {
             AccountTitleId::Expense(id)
         ),
         E::Invalid(Invalid::NoHouseholdPart { .. }) => "事業専用割合が100%の経費は、家事按分できません。設定済みの家事按分は delete_household_apportionment で削除してください。".to_owned(),
-        E::TooMany(error) => format!(
-            "家事按分する勘定科目は{MAX_LINES}科目までです（{}科目になります）。",
-            error.count
-        ),
+        E::TooMany(_) => format!("家事按分する勘定科目は{MAX_LINES}科目までです。"),
     }
 }
 

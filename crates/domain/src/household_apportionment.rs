@@ -11,7 +11,7 @@ use crate::money::{
 };
 use crate::monthly_summary::{AccountTitleTotals, Month};
 use crate::standard_account_titles::owner_drawings_id;
-use crate::transaction::{Line, LineSides, Side, TransactionContent};
+use crate::transaction::{Line, LineSides, MAX_LINES, Side, TransactionContent};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HouseholdApportionment {
@@ -63,6 +63,47 @@ impl HouseholdApportionment {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HouseholdApportionments(BTreeMap<ExpenseAccountTitleId, HouseholdApportionment>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TooManyHouseholdApportionmentsError;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HouseholdApportionmentNotFoundError {
+    pub expense_id: ExpenseAccountTitleId,
+}
+
+impl HouseholdApportionments {
+    pub fn set(
+        &mut self,
+        apportionment: HouseholdApportionment,
+    ) -> Result<(), TooManyHouseholdApportionmentsError> {
+        let expense_id = apportionment.expense_id.clone();
+        if self.0.len() == MAX_LINES && !self.0.contains_key(&expense_id) {
+            return Err(TooManyHouseholdApportionmentsError);
+        }
+        self.0.insert(expense_id, apportionment);
+        Ok(())
+    }
+
+    pub fn delete(
+        &mut self,
+        expense_id: &ExpenseAccountTitleId,
+    ) -> Result<(), HouseholdApportionmentNotFoundError> {
+        match self.0.remove(expense_id) {
+            Some(_) => Ok(()),
+            None => Err(HouseholdApportionmentNotFoundError {
+                expense_id: expense_id.clone(),
+            }),
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &HouseholdApportionment> {
+        self.0.values()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HouseholdApportionmentEntryError {
     AmountOutOfRange(MonetaryAmountOutOfRangeError),
@@ -84,7 +125,7 @@ pub fn household_apportionment_entry<'a>(
         *balance = balance.after(totals.debit, totals.credit);
     }
     let mut lines = Vec::new();
-    for apportionment in year.household_apportionments() {
+    for apportionment in year.household_apportionments().iter() {
         let id = apportionment.expense_id();
         let expense = expenses
             .iter()
@@ -169,7 +210,8 @@ mod tests {
         let (mut titles, mut totals) = (Vec::new(), AccountTitleTotals::new());
         for (title, percent, booked) in expenses {
             let expense = expense(title.clone());
-            year.set_household_apportionment(apportionment(&expense, *percent).unwrap())
+            year.household_apportionments_mut()
+                .set(apportionment(&expense, *percent).unwrap())
                 .unwrap();
             titles.push(expense);
             totals.insert(title.id(), *booked);
@@ -227,5 +269,36 @@ mod tests {
             apportionment(&rent, 100),
             Err(HouseholdApportionmentError::NoHouseholdPart { id })
         );
+    }
+
+    fn nth(n: usize, percent: u64) -> HouseholdApportionment {
+        let id = AccountTitleIdSuffix::new(format!("own-{n:02}")).unwrap();
+        let share = BusinessShare::new(percent).unwrap();
+        HouseholdApportionment::restored(ExpenseAccountTitleId::new(id), share).unwrap()
+    }
+
+    #[test]
+    fn replaces_the_one_an_expense_already_has() {
+        let mut apportionments = HouseholdApportionments::default();
+        for (n, percent) in [(1, 60), (2, 50), (1, 30)] {
+            apportionments.set(nth(n, percent)).unwrap();
+        }
+
+        let set: Vec<_> = apportionments.iter().cloned().collect();
+        assert_eq!(set, [nth(1, 30), nth(2, 50)]);
+    }
+
+    #[test]
+    fn takes_no_more_expenses_than_a_transaction_has_lines() {
+        let mut apportionments = HouseholdApportionments::default();
+        for n in 0..MAX_LINES {
+            apportionments.set(nth(n, 50)).unwrap();
+        }
+
+        assert_eq!(
+            apportionments.set(nth(MAX_LINES, 50)),
+            Err(TooManyHouseholdApportionmentsError)
+        );
+        assert_eq!(apportionments.set(nth(0, 40)), Ok(()));
     }
 }

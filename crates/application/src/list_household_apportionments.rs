@@ -1,4 +1,4 @@
-use domain::household_apportionment::HouseholdApportionment;
+use domain::household_apportionment::HouseholdApportionments;
 use domain::ids::{FiscalYearId, TenantId};
 
 use crate::change_fiscal_year::FiscalYearNotFoundError;
@@ -17,7 +17,7 @@ pub async fn list_household_apportionments<L: Ledger>(
     principal: &Principal,
     tenant_id: &TenantId,
     year: FiscalYearId,
-) -> Result<Vec<HouseholdApportionment>, ListHouseholdApportionmentsError> {
+) -> Result<HouseholdApportionments, ListHouseholdApportionmentsError> {
     use ListHouseholdApportionmentsError as E;
     let access = principal.require_member(tenant_id).map_err(E::NotAMember)?;
     let books = ledger.open(&access).await.map_err(E::Storage)?;
@@ -26,7 +26,7 @@ pub async fn list_household_apportionments<L: Ledger>(
         .await
         .map_err(E::Storage)?
         .ok_or(E::FiscalYearNotFound(FiscalYearNotFoundError { id: year }))?;
-    Ok(stored.household_apportionments().to_vec())
+    Ok(stored.household_apportionments().clone())
 }
 
 #[cfg(test)]
@@ -40,9 +40,8 @@ mod tests {
     async fn list(
         ledger: &InMemoryLedger,
         tenant_id: &str,
-        year: i32,
-    ) -> Result<Vec<HouseholdApportionment>, ListHouseholdApportionmentsError> {
-        let year = FiscalYearId::new(year);
+    ) -> Result<HouseholdApportionments, ListHouseholdApportionmentsError> {
+        let year = FiscalYearId::new(2026);
         list_household_apportionments(ledger, &alice(), &tenant(tenant_id), year).await
     }
 
@@ -54,14 +53,16 @@ mod tests {
             .unwrap();
         close_2026(&ledger).await;
 
-        assert_eq!(list(&ledger, TENANT_A, 2026).await, Ok(vec![set]));
+        let listed = list(&ledger, TENANT_A).await.unwrap();
+
+        assert_eq!(listed.iter().collect::<Vec<_>>(), [&set]);
     }
 
     #[tokio::test]
     async fn refuses_a_non_member_without_opening_the_ledger() {
         let ledger = ledger();
 
-        let refused = list(&ledger, TENANT_B, 2026).await;
+        let refused = list(&ledger, TENANT_B).await;
 
         let tenant_id = tenant(TENANT_B);
         assert_eq!(

@@ -85,7 +85,8 @@ pub(crate) fn parse(item: &Item) -> Result<FiscalYear, StorageError> {
         OpenFiscalYear::new(id, method).map_err(|_| malformed(item, "the year is out of range"))?;
     if item.contains_key("household_apportionments") {
         for apportionment in list(item, "household_apportionments")? {
-            year.set_household_apportionment(household_apportionment(item, apportionment)?)
+            year.household_apportionments_mut()
+                .set(household_apportionment(item, apportionment)?)
                 .map_err(|_| malformed(item, "too many household apportionments"))?;
         }
     }
@@ -180,7 +181,9 @@ mod tests {
     #[test]
     fn lays_out_a_year_with_its_closing_records_in_its_tenants_partition() {
         let mut year = open(ConsumptionTaxMethod::General);
-        year.set_household_apportionment(books_at(60)).unwrap();
+        year.household_apportionments_mut()
+            .set(books_at(60))
+            .unwrap();
         let year = year
             .close(user("u-1"), at(1_798_761_600, 0))
             .reopen(user("u-2"), at(1_798_761_601, 250_000_000))
@@ -218,7 +221,9 @@ mod tests {
     fn reads_back_every_year_it_writes() {
         let tenant_id = TenantId::new(TENANT_A).unwrap();
         let mut open = open(ConsumptionTaxMethod::TwoTenthsSpecial);
-        open.set_household_apportionment(books_at(0)).unwrap();
+        open.household_apportionments_mut()
+            .set(books_at(0))
+            .unwrap();
         let closed = open.clone().close(user("u-1"), at(1, 123_456_789));
         let reopened = closed.clone().reopen(user("u-1"), at(2, 0));
 

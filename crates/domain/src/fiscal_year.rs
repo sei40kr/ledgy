@@ -1,10 +1,9 @@
 use chrono::{DateTime, Utc};
 
 use crate::concurrency::{ConcurrencyVersion, Versioned};
-use crate::household_apportionment::HouseholdApportionment;
-use crate::ids::{ExpenseAccountTitleId, FiscalYearId, UserId};
+use crate::household_apportionment::HouseholdApportionments;
+use crate::ids::{FiscalYearId, UserId};
 use crate::spelling::spellings;
-use crate::transaction::MAX_LINES;
 
 /// How the business stands toward consumption tax (消費税の課税方式) for a
 /// year. Ledgy records it but does not compute the tax due.
@@ -53,7 +52,7 @@ pub struct OpenFiscalYear {
     id: FiscalYearId,
     version: ConcurrencyVersion,
     consumption_tax_method: ConsumptionTaxMethod,
-    household_apportionments: Vec<HouseholdApportionment>,
+    household_apportionments: HouseholdApportionments,
     closing_records: Vec<ClosingRecord>,
 }
 
@@ -64,7 +63,7 @@ pub struct ClosedFiscalYear {
     id: FiscalYearId,
     version: ConcurrencyVersion,
     consumption_tax_method: ConsumptionTaxMethod,
-    household_apportionments: Vec<HouseholdApportionment>,
+    household_apportionments: HouseholdApportionments,
     closing_records: Vec<ClosingRecord>,
 }
 
@@ -89,16 +88,6 @@ pub struct FiscalYearClosedError {
     pub id: FiscalYearId,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TooManyHouseholdApportionmentsError {
-    pub count: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HouseholdApportionmentNotFoundError {
-    pub expense_id: ExpenseAccountTitleId,
-}
-
 /// The fiscal year is open, so it cannot be reopened.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FiscalYearOpenError {
@@ -120,7 +109,7 @@ impl FiscalYear {
         }
     }
 
-    pub fn household_apportionments(&self) -> &[HouseholdApportionment] {
+    pub fn household_apportionments(&self) -> &HouseholdApportionments {
         match self {
             Self::Open(year) => year.household_apportionments(),
             Self::Closed(year) => year.household_apportionments(),
@@ -214,7 +203,7 @@ impl OpenFiscalYear {
             id,
             version: ConcurrencyVersion::UNVERSIONED,
             consumption_tax_method,
-            household_apportionments: Vec::new(),
+            household_apportionments: HouseholdApportionments::default(),
             closing_records: Vec::new(),
         })
     }
@@ -227,7 +216,7 @@ impl OpenFiscalYear {
         self.consumption_tax_method
     }
 
-    pub fn household_apportionments(&self) -> &[HouseholdApportionment] {
+    pub fn household_apportionments(&self) -> &HouseholdApportionments {
         &self.household_apportionments
     }
 
@@ -255,34 +244,8 @@ impl OpenFiscalYear {
         self.consumption_tax_method = method;
     }
 
-    pub fn set_household_apportionment(
-        &mut self,
-        apportionment: HouseholdApportionment,
-    ) -> Result<(), TooManyHouseholdApportionmentsError> {
-        let mut apportionments = self.household_apportionments.clone();
-        apportionments.retain(|other| other.expense_id() != apportionment.expense_id());
-        apportionments.push(apportionment);
-        apportionments.sort_by(|a, b| a.expense_id().cmp(b.expense_id()));
-        let count = apportionments.len();
-        if count > MAX_LINES {
-            return Err(TooManyHouseholdApportionmentsError { count });
-        }
-        self.household_apportionments = apportionments;
-        Ok(())
-    }
-
-    pub fn delete_household_apportionment(
-        &mut self,
-        expense_id: &ExpenseAccountTitleId,
-    ) -> Result<(), HouseholdApportionmentNotFoundError> {
-        let mut apportionments = self.household_apportionments.iter();
-        let index = apportionments
-            .position(|apportionment| apportionment.expense_id() == expense_id)
-            .ok_or_else(|| HouseholdApportionmentNotFoundError {
-                expense_id: expense_id.clone(),
-            })?;
-        self.household_apportionments.remove(index);
-        Ok(())
+    pub fn household_apportionments_mut(&mut self) -> &mut HouseholdApportionments {
+        &mut self.household_apportionments
     }
 }
 
@@ -295,7 +258,7 @@ impl ClosedFiscalYear {
         self.consumption_tax_method
     }
 
-    pub fn household_apportionments(&self) -> &[HouseholdApportionment] {
+    pub fn household_apportionments(&self) -> &HouseholdApportionments {
         &self.household_apportionments
     }
 
@@ -323,9 +286,7 @@ impl ClosedFiscalYear {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::business_share::BusinessShare;
     use crate::fixtures::{at, user};
-    use crate::ids::{AccountTitleIdSuffix, ExpenseAccountTitleId};
 
     fn year() -> OpenFiscalYear {
         OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt).unwrap()
@@ -430,51 +391,6 @@ mod tests {
         assert_eq!(
             reopened.consumption_tax_method(),
             ConsumptionTaxMethod::TwoTenthsSpecial
-        );
-    }
-
-    fn apportionment(n: usize, percent: u64) -> HouseholdApportionment {
-        let id = AccountTitleIdSuffix::new(format!("own-{n:02}")).unwrap();
-        HouseholdApportionment::restored(
-            ExpenseAccountTitleId::new(id),
-            BusinessShare::new(percent).unwrap(),
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn has_one_household_apportionment_of_each_expense() {
-        let mut year = year();
-        for (n, percent) in [(2, 50), (1, 60), (2, 30)] {
-            year.set_household_apportionment(apportionment(n, percent))
-                .unwrap();
-        }
-
-        assert_eq!(
-            year.household_apportionments(),
-            [apportionment(1, 60), apportionment(2, 30)]
-        );
-    }
-
-    #[test]
-    fn apportions_no_more_expenses_than_a_transaction_has_lines() {
-        let mut year = year();
-        for n in 0..MAX_LINES {
-            year.set_household_apportionment(apportionment(n, 50))
-                .unwrap();
-        }
-        let full = year.clone();
-
-        assert_eq!(
-            year.set_household_apportionment(apportionment(MAX_LINES, 99)),
-            Err(TooManyHouseholdApportionmentsError {
-                count: MAX_LINES + 1
-            })
-        );
-        assert_eq!(year, full);
-        assert_eq!(
-            year.set_household_apportionment(apportionment(0, 40)),
-            Ok(())
         );
     }
 }
