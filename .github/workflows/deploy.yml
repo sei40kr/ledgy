@@ -1,0 +1,59 @@
+name: Deploy
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  # Keep in step with the dev shell, as ci.yml does.
+  RUSTUP_TOOLCHAIN: 1.95.0
+  CARGO_LAMBDA_VERSION: 1.9.1
+  TERRAFORM_VERSION: 1.15.7
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production
+    defaults:
+      run:
+        working-directory: infra/terraform/environments/prd
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build the Lambda zip
+        working-directory: .
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          pipx install "cargo-lambda==$CARGO_LAMBDA_VERSION"
+          cargo lambda build --release --x86-64 --output-format zip -p mcp-app-aws-lambda --locked
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ap-northeast-1
+          mask-aws-account-id: true
+
+      - run: terraform init -input=false
+
+      # With an empty state, apply would create a second stack beside the live one.
+      - name: Check that the state holds the live stack
+        run: terraform state show module.ledgy.aws_dynamodb_table.ledgy > /dev/null
+
+      - run: terraform apply -input=false -auto-approve
+
+      - name: Check that the Lambda function answers
+        run: |
+          url=$(terraform output -raw mcp_url)
+          curl -fsS --retry 3 -o /dev/null "${url%/mcp}/.well-known/oauth-protected-resource"
