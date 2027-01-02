@@ -15,4 +15,4 @@ Monthly summaries do not tell tax categories apart, so the household part of an 
 
 - A tool the member runs to book the household part: it is outdated after every later correction, and nothing says so.
 - Apportioning each transaction as it is recorded: changing a share would revise every transaction of the expense, and each would round its own fraction.
-- One system transaction a month: each month would round its own fraction, and changing a share would rewrite twelve.
+- One system transaction a month: each month would round its own fraction, and changing a share would rewrite them all.

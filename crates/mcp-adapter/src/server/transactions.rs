@@ -32,6 +32,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::account_titles::{account_title_id, tax_category};
+use super::fiscal_years::year_over;
 use super::household_apportionment::household_part_out_of_range;
 use super::partners::partner_id;
 use super::supporting_documents::{self, supporting_document_id};
@@ -623,13 +624,13 @@ pub(super) fn write_refusal(
         }) => format!(
             "借方合計（{debit_total}円）と貸方合計（{credit_total}円）が一致しません。"
         ),
-        E::FiscalYearNotFound(error) => format!(
-            "{}年の会計年度はありません。先に会計年度を作成してください。",
-            error.id.year()
+        E::DateOutsideFiscalYears(error) => format!(
+            "{} を含む会計年度はありません。先に会計年度を作成してください。",
+            error.date
         ),
         E::FiscalYearClosed(error) => format!(
-            "{}年の会計年度は締められているため、その年の取引は記録も変更もできません。",
-            error.id.year()
+            "{}は締められているため、その期間の取引は記録も変更もできません。",
+            year_over(error.period)
         ),
         E::HouseholdPartOutOfRange(error) => household_part_out_of_range(error),
         E::TooManyChanges(_) => {
@@ -749,26 +750,16 @@ mod tests {
     use application::ports::StorageError;
     use domain::account_title::TaxCategory;
     use domain::concurrency::ConcurrencyVersion;
-    use domain::fiscal_year::{ConsumptionTaxMethod, OpenFiscalYear};
-    use domain::ids::FiscalYearId;
 
     use crate::server::supporting_documents::tests::uploaded;
     use crate::testing::{
-        INTERNAL_ERROR, INVALID_PARAMS, TENANT_A, TENANT_B, answer, call, error, refusal,
+        INTERNAL_ERROR, INVALID_PARAMS, TENANT_A, TENANT_B, YEAR_2026, answer, call, error,
+        refusal, with_2026,
     };
 
     use super::*;
 
     const ID: &str = "0192f5c4-8a3e-7b21-9c4d-5e6f7a8b9c0d";
-
-    /// A ledger where tenant `TENANT_A` has fiscal year 2026, open.
-    fn ledger() -> InMemoryLedger {
-        let ledger = InMemoryLedger::default();
-        let year =
-            OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt).unwrap();
-        ledger.put_fiscal_year(&TenantId::new(TENANT_A).unwrap(), year.into());
-        ledger
-    }
 
     /// 消耗品費 against 現金, `amount` yen on 2026-01-15.
     fn supplies(amount: i64) -> Value {
@@ -786,7 +777,7 @@ mod tests {
 
     #[tokio::test]
     async fn records_a_transaction_and_answers_it_with_the_names_it_shows() {
-        let ledger = ledger();
+        let ledger = with_2026();
         let partner = call(
             &ledger,
             "create_partner",
@@ -831,7 +822,7 @@ mod tests {
 
     #[tokio::test]
     async fn refuses_an_unbalanced_transaction_a_taken_id_and_a_missing_year_as_tool_errors() {
-        let ledger = ledger();
+        let ledger = with_2026();
         let mut unbalanced = supplies(1_000);
         unbalanced["lines"][0]["credit"]["amount"] = json!(999);
         let mut last_year = supplies(1_000);
@@ -852,13 +843,13 @@ mod tests {
         );
         assert_eq!(
             refusal(&last_year),
-            "2025年の会計年度はありません。先に会計年度を作成してください。"
+            "2025-12-31 を含む会計年度はありません。先に会計年度を作成してください。"
         );
     }
 
     #[tokio::test]
     async fn corrects_and_then_deletes_a_transaction_on_its_current_revision() {
-        let ledger = ledger();
+        let ledger = with_2026();
         call(&ledger, "record_transaction", supplies(1_000)).await;
         let mut correction = supplies(1_200);
         correction["baseRevision"] = json!(1);
@@ -897,7 +888,7 @@ mod tests {
 
     #[tokio::test]
     async fn answers_a_write_that_succeeded_with_null_names_when_they_cannot_be_read() {
-        let ledger = ledger();
+        let ledger = with_2026();
         let mut correction = supplies(1_200);
         correction["baseRevision"] = json!(1);
         let key = json!({ "tenantId": TENANT_A, "transactionId": ID });
@@ -931,7 +922,7 @@ mod tests {
 
     #[tokio::test]
     async fn keeps_the_names_it_could_read_after_a_write() {
-        let ledger = ledger();
+        let ledger = with_2026();
         let partner = call(
             &ledger,
             "create_partner",
@@ -962,7 +953,7 @@ mod tests {
 
     #[tokio::test]
     async fn opens_the_books_only_for_the_kinds_of_names_it_shows() {
-        let ledger = ledger();
+        let ledger = with_2026();
 
         call(&ledger, "record_transaction", supplies(1_000)).await;
 
@@ -971,7 +962,7 @@ mod tests {
 
     #[tokio::test]
     async fn answers_a_read_whose_names_cannot_be_read_as_a_read_failure() {
-        let ledger = ledger();
+        let ledger = with_2026();
         call(&ledger, "record_transaction", supplies(1_000)).await;
         let reads = [
             (
@@ -981,7 +972,7 @@ mod tests {
             ("list_transactions", json!({ "tenantId": TENANT_A })),
             (
                 "get_general_ledger",
-                json!({ "tenantId": TENANT_A, "year": 2026, "accountTitleId": "asset_cash" }),
+                json!({ "tenantId": TENANT_A, "fiscalYearId": YEAR_2026, "accountTitleId": "asset_cash" }),
             ),
         ];
 
@@ -1001,7 +992,7 @@ mod tests {
 
     #[tokio::test]
     async fn names_the_supporting_documents_a_transaction_references() {
-        let ledger = ledger();
+        let ledger = with_2026();
         let document = uploaded(&ledger).await;
         let key = json!({ "tenantId": TENANT_A, "supportingDocumentId": document });
         call(&ledger, "register_supporting_document", key).await;
@@ -1023,7 +1014,7 @@ mod tests {
 
     #[tokio::test]
     async fn refuses_a_stale_revision_and_a_deleted_transaction_as_tool_errors() {
-        let ledger = ledger();
+        let ledger = with_2026();
         call(&ledger, "record_transaction", supplies(1_000)).await;
         let mut stale = supplies(1_200);
         stale["baseRevision"] = json!(1);
@@ -1049,7 +1040,7 @@ mod tests {
 
     #[tokio::test]
     async fn gets_a_deleted_transaction_with_what_each_revision_did() {
-        let ledger = ledger();
+        let ledger = with_2026();
         call(&ledger, "record_transaction", supplies(1_000)).await;
         let key = json!({ "tenantId": TENANT_A, "transactionId": ID });
         let mut deletion = key.clone();
@@ -1106,7 +1097,7 @@ mod tests {
 
     #[tokio::test]
     async fn shows_a_system_transaction_as_one_and_refuses_to_change_it_as_a_tool_error() {
-        let ledger = ledger();
+        let ledger = with_2026();
         ledger.put_system_transaction(&TenantId::new(TENANT_A).unwrap(), supplies_by_system());
         let key = json!({ "tenantId": TENANT_A, "transactionId": ID });
         let mut correction = supplies(1_200);
@@ -1139,7 +1130,7 @@ mod tests {
 
     #[tokio::test]
     async fn names_an_account_title_the_tenant_deleted_since() {
-        let ledger = ledger();
+        let ledger = with_2026();
         let added = call(
             &ledger,
             "add_account_title",
@@ -1173,7 +1164,7 @@ mod tests {
 
     #[tokio::test]
     async fn refuses_a_transaction_the_tenant_lacks_as_a_tool_error() {
-        let ledger = ledger();
+        let ledger = with_2026();
 
         let missing = call(
             &ledger,
@@ -1187,7 +1178,7 @@ mod tests {
 
     #[tokio::test]
     async fn lists_a_page_and_continues_it_from_its_cursor() {
-        let ledger = ledger();
+        let ledger = with_2026();
         let ids = [
             "0192f5c4-8a3e-7b21-9c4d-5e6f7a8b9c01",
             "0192f5c4-8a3e-7b21-9c4d-5e6f7a8b9c02",
@@ -1221,7 +1212,7 @@ mod tests {
 
     #[tokio::test]
     async fn refuses_a_member_of_another_tenant_listing_as_a_tool_error() {
-        let ledger = ledger();
+        let ledger = with_2026();
 
         let listed = call(
             &ledger,
@@ -1238,7 +1229,7 @@ mod tests {
 
     #[tokio::test]
     async fn refuses_a_limit_or_a_cursor_it_cannot_take_as_invalid_params() {
-        let ledger = ledger();
+        let ledger = with_2026();
         let cases = [
             (
                 json!({ "tenantId": TENANT_A, "limit": 201 }),
@@ -1258,7 +1249,7 @@ mod tests {
 
     #[tokio::test]
     async fn refuses_a_base_revision_below_one_as_invalid_params() {
-        let ledger = ledger();
+        let ledger = with_2026();
 
         let response = call(
             &ledger,
@@ -1278,7 +1269,7 @@ mod tests {
 
     #[tokio::test]
     async fn refuses_arguments_it_cannot_parse_as_invalid_params() {
-        let ledger = ledger();
+        let ledger = with_2026();
         let with = |pointer: &str, value: Value| {
             let mut arguments = supplies(1_000);
             *arguments.pointer_mut(pointer).unwrap() = value;

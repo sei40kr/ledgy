@@ -182,11 +182,14 @@ mod tests {
     use aws_smithy_mocks::{Rule, mock};
     use domain::fiscal_year::ConsumptionTaxMethod;
     use domain::fixed_asset::{Depreciation, depreciation_entry, depreciation_rows};
-    use domain::ids::{AccountTitleIdSuffix, AssetAccountTitleId, FiscalYearId};
+    use domain::ids::{AccountTitleIdSuffix, AssetAccountTitleId};
     use domain::name::Name;
 
     use super::*;
-    use crate::tests::{Transactions, books, canceled, committed, key, keys, transact, year};
+    use crate::tests::{
+        Transactions, books, calendar_year, canceled, committed, key, keys, transact, year,
+        year_id, year_sk,
+    };
 
     const ID: &str = "00000000-0000-4000-8000-00000000fa01";
 
@@ -246,14 +249,14 @@ mod tests {
             ..machine(None).content().clone()
         };
         let asset = FixedAsset::new(FixedAssetId::new(ID).unwrap(), content).unwrap();
-        depreciation_rows(&[asset], FiscalYearId::new(2026))
+        depreciation_rows(&[asset], calendar_year(2026))
     }
 
     fn entry(id: i32, amount: Option<i64>) -> DepreciationEntry {
         DepreciationEntry {
             year: year(id, ConsumptionTaxMethod::General),
             content: amount.and_then(|amount| {
-                depreciation_entry(FiscalYearId::new(id), &software(amount)).unwrap()
+                depreciation_entry(calendar_year(id), &software(amount)).unwrap()
             }),
         }
     }
@@ -335,7 +338,7 @@ mod tests {
             AttributeValue::N("4".to_owned())
         );
         assert_eq!(asset.put().unwrap().item(), &disposed_machine_item(true));
-        assert_eq!(check.condition_check().unwrap().key(), &key("FY#2027"));
+        assert_eq!(check.condition_check().unwrap().key(), &key(&year_sk(2027)));
     }
 
     #[tokio::test]
@@ -366,8 +369,8 @@ mod tests {
         assert_eq!(
             keys[4..],
             [
-                "FY#2026",
-                "FY#2027",
+                &year_sk(2026),
+                &year_sk(2027),
                 &format!("AT#{SOFTWARE}"),
                 "MS#2026-12",
                 "MS#2027-12"
@@ -393,12 +396,19 @@ mod tests {
 
         let sent = sent.lock().unwrap();
         let mut keys = keys(&sent[0]);
+        let claims: Vec<_> = (1..=12).map(|m| format!("FYM#2027-{m:02}")).collect();
+        assert_eq!(keys.drain(1..13).collect::<Vec<_>>(), claims);
         assert!(keys.remove(2).starts_with("TX#"));
         assert_eq!(
             keys,
-            ["FY#2027", "FAREG", &format!("AT#{SOFTWARE}"), "MS#2027-12"]
+            [
+                &year_sk(2027),
+                "FAREG",
+                &format!("AT#{SOFTWARE}"),
+                "MS#2027-12"
+            ]
         );
-        let register = sent[0][1].put().unwrap();
+        let register = sent[0][13].put().unwrap();
         assert_eq!(register.condition_expression(), Some("version = :version"));
         assert_eq!(
             register.item()["version"],
@@ -414,7 +424,7 @@ mod tests {
             depreciation_entries: vec![entry(2026, Some(1_000))],
         };
         let id = SOFTWARE.parse().unwrap();
-        let year_changed = WriteError::FiscalYearChanged(FiscalYearId::new(2026));
+        let year_changed = WriteError::FiscalYearChanged(year_id(2026));
         let cases: [(&'static [&'static str], _); 5] = [
             (&["ConditionalCheckFailed"], WriteError::Conflict),
             (&["TransactionConflict"], WriteError::Conflict),

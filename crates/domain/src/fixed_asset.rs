@@ -7,7 +7,8 @@ use crate::account_title::PurchaseTaxCategory;
 use crate::business_share::BusinessShare;
 use crate::concurrency::{ConcurrencyVersion, Versioned};
 use crate::depreciation_rates::{DecliningBalanceRates, DepreciationRate, rates};
-use crate::ids::{AssetAccountTitleId, FiscalYearId, FixedAssetId};
+use crate::fiscal_year::Period;
+use crate::ids::{AssetAccountTitleId, FixedAssetId};
 use crate::money::{MonetaryAmount, MonetaryAmountOutOfRangeError, PositiveMonetaryAmount};
 use crate::name::Name;
 use crate::spelling::spellings;
@@ -274,12 +275,11 @@ impl FixedAssetContent {
         }
     }
 
-    fn months_in_service(&self, year: i32) -> i64 {
-        let first = month_index(self.in_service_on).max(year * 12);
-        let december = year * 12 + 11;
-        let last = self.disposed_on.map_or(december, |disposed_on| {
-            month_index(disposed_on).min(december)
-        });
+    fn months_in_service(&self, from: i32, through: i32) -> i64 {
+        let first = month_index(self.in_service_on).max(from);
+        let last = self
+            .disposed_on
+            .map_or(through, |disposed_on| month_index(disposed_on).min(through));
         i64::from((last - first + 1).max(0))
     }
 
@@ -380,6 +380,14 @@ fn month_index(date: NaiveDate) -> i32 {
     date.year() * 12 + date.month0() as i32
 }
 
+fn january(year: i32) -> i32 {
+    year * 12
+}
+
+fn december(year: i32) -> i32 {
+    january(year) + 11
+}
+
 /// Every yen fraction is rounded up, as the 確定申告書等作成コーナー does.
 fn ceil_div(numerator: i128, denominator: i128) -> i64 {
     i64::try_from((numerator + denominator - 1) / denominator)
@@ -410,6 +418,7 @@ pub enum RateColumn {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Depreciation {
+    pub calendar_year: i32,
     pub asset_at_year_end: FixedAsset,
     pub guarantee_amount: Option<i64>,
     pub depreciation_base: i64,
@@ -435,6 +444,7 @@ struct Year {
     guarantee: Option<i64>,
 }
 
+#[derive(Clone)]
 struct BookValue {
     opening: i64,
     revised_cost: Option<i64>,
@@ -448,14 +458,17 @@ impl BookValue {
         }
     }
 
-    fn depreciate(&mut self, asset: &FixedAssetContent, year: i32) -> Year {
+    /// Depreciates `asset` from January of calendar year `year` through month
+    /// `through` of it.
+    fn depreciate(&mut self, asset: &FixedAssetContent, year: i32, through: i32) -> Year {
         let cost = asset.cost.value();
         let opening = self.opening;
         let years_in_service = year - asset.in_service_on.year();
+        let first_month = month_index(asset.in_service_on).max(january(year));
         let final_book_value = asset.final_book_value();
         let prorated = |annual: i64, floor: i64| {
             ceil_div(
-                i128::from(annual) * i128::from(asset.months_in_service(year)),
+                i128::from(annual) * i128::from(asset.months_in_service(january(year), through)),
                 12,
             )
             .min(opening - floor)
@@ -513,7 +526,7 @@ impl BookValue {
             }
             // Not prorated, and still after a disposal (所得税基本通達49-40の2).
             Rule::LumpSum => Year {
-                amount: if years_in_service < 3 {
+                amount: if years_in_service < 3 && first_month <= through {
                     ceil_div(i128::from(cost), 3).min(opening)
                 } else {
                     0
@@ -524,7 +537,7 @@ impl BookValue {
                 guarantee: None,
             },
             Rule::SmallAmount => Year {
-                amount: opening,
+                amount: if first_month <= through { opening } else { 0 },
                 base: cost,
                 method: MethodColumn::Blank,
                 rate: RateColumn::Blank,
@@ -570,51 +583,68 @@ fn old_year(
     }
 }
 
-pub fn depreciation(asset: &FixedAsset, year: FiscalYearId) -> Option<Depreciation> {
+/// A row for each calendar year `period` has months of: the tax law depreciates
+/// by the calendar year, and the period takes the part of its own months.
+pub fn depreciation(asset: &FixedAsset, period: Period) -> Vec<Depreciation> {
+    let (first_day, last_day) = (period.first_day(), period.last_day());
+    (first_day.year()..=last_day.year())
+        .filter_map(|year| {
+            let from = month_index(first_day).max(january(year));
+            let through = month_index(last_day).min(december(year));
+            depreciation_in(asset, year, from, through)
+        })
+        .collect()
+}
+
+/// `from` and `through` are months of `year`.
+fn depreciation_in(asset: &FixedAsset, year: i32, from: i32, through: i32) -> Option<Depreciation> {
     let content = &asset.content;
     let left_before = content.method != DepreciationMethod::LumpSum
         && content
             .disposed_on
-            .is_some_and(|disposed_on| FiscalYearId::of(disposed_on) < year);
-    if FiscalYearId::of(content.in_service_on) > year || left_before {
+            .is_some_and(|disposed_on| month_index(disposed_on) < from);
+    if month_index(content.in_service_on) > through || left_before {
         return None;
     }
     let mut book_value = BookValue::in_service(content);
-    for past in content.in_service_on.year()..year.year() {
-        book_value.depreciate(content, past);
+    for past in content.in_service_on.year()..year {
+        book_value.depreciate(content, past, december(past));
     }
-    let shown = book_value.depreciate(content, year.year());
+    let before = book_value.clone().depreciate(content, year, from - 1);
+    let shown = book_value.depreciate(content, year, through);
+    let amount = shown.amount - before.amount;
     let closing_book_value = book_value.opening;
-    if shown.amount == 0 && closing_book_value == 0 {
+    if amount == 0 && closing_book_value == 0 {
         return None;
     }
-    let business_amount = content.business_share.business_part_of(shown.amount);
+    let business_amount = content.business_share.business_part_of(amount);
     let mut asset_at_year_end = asset.clone();
     asset_at_year_end.content.disposed_on = content
         .disposed_on
-        .filter(|disposed_on| FiscalYearId::of(*disposed_on) <= year);
+        .filter(|disposed_on| month_index(*disposed_on) <= through);
     Some(Depreciation {
+        calendar_year: year,
         months_in_service: content
             .method
             .useful_life()
-            .map(|_| content.months_in_service(year.year())),
+            .map(|_| content.months_in_service(from, through)),
         asset_at_year_end,
         guarantee_amount: shown.guarantee,
         depreciation_base: shown.base,
         method: shown.method,
         rate: shown.rate,
-        amount: shown.amount,
+        amount,
         business_amount,
         closing_book_value,
     })
 }
 
-pub fn depreciation_rows(assets: &[FixedAsset], year: FiscalYearId) -> Vec<Depreciation> {
+pub fn depreciation_rows(assets: &[FixedAsset], period: Period) -> Vec<Depreciation> {
     let mut assets: Vec<&FixedAsset> = assets.iter().collect();
     assets.sort_by(|a, b| register_order(a, b));
     assets
         .into_iter()
-        .filter_map(|asset| depreciation(asset, year))
+        .flat_map(|asset| depreciation(asset, period))
         .collect()
 }
 
@@ -623,25 +653,25 @@ const FULL_YEAR_SMALL_AMOUNT_CAP: i64 = 3_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SmallAmountCapExceededError {
-    pub year: FiscalYearId,
+    pub calendar_year: i32,
     pub total: i64,
     pub cap: i64,
 }
 
 pub fn check_full_year_small_amount_cap(
     assets: &[FixedAsset],
-    year: FiscalYearId,
+    calendar_year: i32,
 ) -> Result<(), SmallAmountCapExceededError> {
     let total: i64 = assets
         .iter()
         .map(FixedAsset::content)
         .filter(|asset| asset.method == DepreciationMethod::SmallAmount)
-        .filter(|asset| FiscalYearId::of(asset.in_service_on) == year)
+        .filter(|asset| asset.in_service_on.year() == calendar_year)
         .map(|asset| asset.cost.value())
         .sum();
     if total > FULL_YEAR_SMALL_AMOUNT_CAP {
         return Err(SmallAmountCapExceededError {
-            year,
+            calendar_year,
             total,
             cap: FULL_YEAR_SMALL_AMOUNT_CAP,
         });
@@ -656,7 +686,7 @@ pub enum DepreciationEntryError {
 }
 
 pub fn depreciation_entry(
-    year: FiscalYearId,
+    period: Period,
     rows: &[Depreciation],
 ) -> Result<Option<TransactionContent>, DepreciationEntryError> {
     let mut by_account_title: BTreeMap<&AssetAccountTitleId, i64> = BTreeMap::new();
@@ -710,7 +740,7 @@ pub fn depreciation_entry(
         })
         .collect();
     TransactionContent::new(
-        day(year.year(), 12, 31),
+        period.last_day(),
         lines,
         BTreeSet::new(),
         BTreeSet::new(),
@@ -724,7 +754,7 @@ pub fn depreciation_entry(
 mod tests {
     use super::*;
     use crate::account_title::TaxCategory;
-    use crate::fixtures::{account_title_id, date};
+    use crate::fixtures::{account_title_id, calendar_year, date};
     use crate::ids::{AccountTitleId, AccountTitleIdSuffix};
     use crate::transaction::MAX_LINES;
 
@@ -759,7 +789,28 @@ mod tests {
     }
 
     fn depreciation(asset: &FixedAssetContent, year: i32) -> Option<Depreciation> {
-        super::depreciation(&registered(asset), FiscalYearId::new(year))
+        depreciation_in(&registered(asset), year, january(year), december(year))
+    }
+
+    fn months(first: (i32, u32), last: (i32, u32)) -> Period {
+        let last = date(last.0, last.1, 1) + Months::new(1) - chrono::Days::new(1);
+        Period::new(date(first.0, first.1, 1), last).unwrap()
+    }
+
+    /// Each row's calendar year, months in service, amount, and closing book
+    /// value.
+    fn rows_over(asset: &FixedAssetContent, period: Period) -> Vec<(i32, Option<i64>, i64, i64)> {
+        super::depreciation(&registered(asset), period)
+            .into_iter()
+            .map(|row| {
+                (
+                    row.calendar_year,
+                    row.months_in_service,
+                    row.amount,
+                    row.closing_book_value,
+                )
+            })
+            .collect()
     }
 
     fn amounts_and_closing_book_values(
@@ -1313,6 +1364,125 @@ mod tests {
     }
 
     #[test]
+    fn depreciates_only_the_months_of_a_period_shorter_than_a_year() {
+        let pc = asset(1_000_000, straight_line(4), date(2026, 6, 15));
+
+        for (period, expected) in [
+            (months((2026, 1), (2026, 5)), None),
+            (months((2026, 4), (2026, 12)), Some((7, 145_834, 854_166))),
+            (months((2027, 1), (2027, 8)), Some((8, 166_667, 687_499))),
+            (months((2027, 9), (2027, 12)), Some((4, 83_333, 604_166))),
+        ] {
+            let expected: Vec<_> = expected
+                .map(|(months, amount, closing)| {
+                    (period.first_day().year(), Some(months), amount, closing)
+                })
+                .into_iter()
+                .collect();
+            assert_eq!(rows_over(&pc, period), expected);
+        }
+    }
+
+    #[test]
+    fn gives_a_period_across_december_a_row_for_each_calendar_year() {
+        let machine = asset(600_000, declining_balance(5), date(2026, 10, 1));
+
+        let rows = super::depreciation(&registered(&machine), months((2026, 7), (2027, 6)));
+
+        let shown: Vec<_> = rows
+            .iter()
+            .map(|row| (row.calendar_year, row.depreciation_base, row.amount))
+            .collect();
+        assert_eq!(shown, [(2026, 600_000, 60_000), (2027, 540_000, 108_000)]);
+        assert_eq!(rows[1].closing_book_value, 432_000);
+    }
+
+    #[test]
+    fn splits_a_calendar_year_between_periods_without_a_gap_under_every_method() {
+        let equipment = |method, on| asset(150_000, method, on);
+        let machines = [
+            equipment(straight_line(3), date(2026, 2, 10)),
+            equipment(declining_balance(3), date(2026, 2, 10)),
+            equipment(DepreciationMethod::LumpSum, date(2026, 2, 10)),
+            equipment(DepreciationMethod::SmallAmount, date(2026, 2, 10)),
+            equipment(straight_line(3), date(2003, 2, 10)),
+            equipment(declining_balance(3), date(2003, 2, 10)),
+            disposed(
+                date(2027, 5, 20),
+                equipment(straight_line(3), date(2026, 2, 10)),
+            ),
+        ];
+        for machine in &machines {
+            let start = machine.in_service_on.year();
+            for year in start..start + 12 {
+                let whole = depreciation(machine, year);
+                for split in 1..12 {
+                    let first = rows_over(machine, months((year, 1), (year, split)));
+                    let second = rows_over(machine, months((year, split + 1), (year, 12)));
+                    let parts: i64 = [&first, &second].into_iter().flatten().map(|r| r.2).sum();
+
+                    let whole = whole.as_ref().map_or(0, |row| row.amount);
+                    assert_eq!(parts, whole, "{year}-{split}: {machine:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn expenses_a_lump_sum_third_in_the_first_period_of_each_calendar_year() {
+        let desk = asset(150_000, DepreciationMethod::LumpSum, date(2026, 11, 1));
+
+        for (period, expected) in [
+            (
+                months((2026, 6), (2026, 12)),
+                vec![(2026, None, 50_000, 100_000)],
+            ),
+            (
+                months((2027, 1), (2027, 6)),
+                vec![(2027, None, 50_000, 50_000)],
+            ),
+            (months((2027, 7), (2027, 12)), vec![(2027, None, 0, 50_000)]),
+            (
+                months((2026, 7), (2027, 6)),
+                vec![(2026, None, 50_000, 100_000), (2027, None, 50_000, 50_000)],
+            ),
+        ] {
+            assert_eq!(rows_over(&desk, period), expected);
+        }
+    }
+
+    #[test]
+    fn expenses_a_small_amount_asset_in_the_period_it_enters_service() {
+        let fridge = asset(250_000, DepreciationMethod::SmallAmount, date(2026, 7, 1));
+
+        assert_eq!(rows_over(&fridge, months((2026, 1), (2026, 6))), []);
+        assert_eq!(
+            rows_over(&fridge, months((2026, 7), (2026, 12))),
+            [(2026, None, 250_000, 0)]
+        );
+        assert_eq!(rows_over(&fridge, months((2026, 8), (2026, 12))), []);
+    }
+
+    #[test]
+    fn shows_a_disposal_only_in_the_period_of_its_month() {
+        let pc = asset(1_200_000, straight_line(4), date(2026, 1, 10));
+        let pc = registered(&disposed(date(2026, 6, 30), pc));
+        let shown = |period| -> Vec<_> {
+            super::depreciation(&pc, period)
+                .into_iter()
+                .map(|row| row.asset_at_year_end.content.disposed_on)
+                .collect()
+        };
+
+        assert_eq!(shown(months((2026, 1), (2026, 5))), [None]);
+        assert_eq!(
+            shown(months((2026, 6), (2026, 12))),
+            [Some(date(2026, 6, 30))]
+        );
+        assert_eq!(shown(months((2026, 7), (2026, 12))), []);
+    }
+
+    #[test]
     fn deducts_the_idle_years_from_the_book_value_but_not_from_the_base() {
         // タックスアンサー No.2109: a home of 10,000,000 yen over 22 years,
         // turned to business use.
@@ -1504,10 +1674,7 @@ mod tests {
         let next_year = named(5, "A", date(2027, 1, 1));
         let register = [1, 3, 0, 2].map(|n: usize| expected[n].clone());
 
-        let rows = depreciation_rows(
-            &[&register[..], &[next_year]].concat(),
-            FiscalYearId::new(2026),
-        );
+        let rows = depreciation_rows(&[&register[..], &[next_year]].concat(), calendar_year(2026));
 
         let listed: Vec<_> = rows.into_iter().map(|row| row.asset_at_year_end).collect();
         assert_eq!(listed, expected);
@@ -1531,7 +1698,7 @@ mod tests {
         ));
         let check = |register: &[FixedAssetContent], year| {
             let register: Vec<_> = register.iter().map(registered).collect();
-            check_full_year_small_amount_cap(&register, FiscalYearId::new(year))
+            check_full_year_small_amount_cap(&register, year)
         };
 
         assert_eq!(check(&register, 2026), Ok(()));
@@ -1539,7 +1706,7 @@ mod tests {
         assert_eq!(
             check(&register, 2026),
             Err(SmallAmountCapExceededError {
-                year: FiscalYearId::new(2026),
+                calendar_year: 2026,
                 total: 3_000_001,
                 cap: 3_000_000,
             })
@@ -1564,8 +1731,8 @@ mod tests {
         year: i32,
     ) -> Result<Option<TransactionContent>, DepreciationEntryError> {
         let register: Vec<_> = register.iter().map(registered).collect();
-        let year = FiscalYearId::new(year);
-        depreciation_entry(year, &depreciation_rows(&register, year))
+        let period = calendar_year(year);
+        depreciation_entry(period, &depreciation_rows(&register, period))
     }
 
     #[test]
@@ -1595,6 +1762,24 @@ mod tests {
                 .flatten()
                 .all(|side| side.tax_category() == TaxCategory::OutOfScope)
         }));
+    }
+
+    #[test]
+    fn books_both_calendar_years_of_a_period_on_its_last_day() {
+        let pc = asset(1_200_000, straight_line(4), date(2026, 7, 1));
+        let period = months((2026, 7), (2027, 6));
+
+        let rows = depreciation_rows(&[registered(&pc)], period);
+        let entry = depreciation_entry(period, &rows).unwrap().unwrap();
+
+        assert_eq!(entry.date(), date(2027, 6, 30));
+        assert_eq!(
+            debits_and_credits(&entry),
+            (
+                vec![(account_title_id("減価償却費"), 300_000)],
+                vec![(account_title_id("工具器具備品"), 300_000)]
+            )
+        );
     }
 
     #[test]

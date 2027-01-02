@@ -1,10 +1,11 @@
+use chrono::Datelike;
 use domain::account_title::{AccountTitle, AssetLine};
 use domain::fiscal_year::{FiscalYearClosedError, OpenFiscalYear};
 use domain::fixed_asset::{
     DepreciationMethod, FixedAsset, FixedAssetContent, FixedAssetError, FixedAssetRegister,
     SmallAmountCapExceededError, check_full_year_small_amount_cap, depreciation,
 };
-use domain::ids::{AccountTitleId, FiscalYearId, FixedAssetId, TenantId};
+use domain::ids::{AccountTitleId, FixedAssetId, TenantId};
 use domain::standard_account_titles::standard_account_titles;
 
 use crate::book_depreciation::{DepreciationNotBookableError, entries_for};
@@ -109,7 +110,7 @@ pub(crate) fn check_small_amount_cap_with(
         return Ok(());
     }
     let assets = assets_after(register, asset, false);
-    check_full_year_small_amount_cap(&assets, FiscalYearId::of(content.in_service_on))
+    check_full_year_small_amount_cap(&assets, content.in_service_on.year())
         .map_err(E::SmallAmountCapExceeded)
 }
 
@@ -134,8 +135,10 @@ async fn open_changed_years<B: Books>(
     years
         .into_iter()
         .filter(|year| {
-            let row = |asset: Option<&FixedAsset>| asset.and_then(|a| depreciation(a, year.id()));
-            row(before) != row(after)
+            let rows = |asset: Option<&FixedAsset>| {
+                asset.map_or_else(Vec::new, |asset| depreciation(asset, year.period()))
+            };
+            rows(before) != rows(after)
         })
         .map(|year| year.into_open().map_err(E::FiscalYearClosed))
         .collect()
@@ -350,7 +353,7 @@ pub(crate) mod tests {
         assert_eq!(
             over,
             Err(E::SmallAmountCapExceeded(SmallAmountCapExceededError {
-                year: FiscalYearId::new(2026),
+                calendar_year: 2026,
                 total: 3_100_000,
                 cap: 3_000_000,
             }))

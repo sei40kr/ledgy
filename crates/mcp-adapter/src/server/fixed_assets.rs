@@ -16,7 +16,7 @@ use domain::fixed_asset::{
     FixedAssetError, FixedAssetKind, MethodColumn, MethodKind, RateColumn, UsefulLife,
     UsefulLifeMismatchError,
 };
-use domain::ids::{AccountTitleId, FiscalYearId, FixedAssetId, TenantId};
+use domain::ids::{AccountTitleId, FixedAssetId, TenantId};
 use domain::money::{MAX_SAFE_YEN, MonetaryAmount, PositiveMonetaryAmount};
 use domain::name::Name;
 use domain::transaction::{MAX_LINES, TransactionContentError};
@@ -32,7 +32,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::account_titles::account_title_id;
-use super::fiscal_years::FiscalYearParams;
+use super::fiscal_years::{FiscalYearParams, fiscal_year_id, not_found, year_over};
 use super::transactions::{content_value, date, write_refusal};
 use super::{
     LedgyServer, TenantParams, answer, conflict, name, names_refusal, new_id, not_a_member,
@@ -113,7 +113,7 @@ struct FixedAssetParams {
 #[tool_router(router = fixed_asset_router, vis = "pub(super)")]
 impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServer<L, D> {
     #[tool(
-        description = "Register a fixed asset (固定資産) in the tenant's register, from which its depreciation is computed. The depreciation entry (減価償却の仕訳) of every open fiscal year it depreciates in is booked or updated with it. The server issues its ID. Book its acquisition with record_transaction as usual, debiting its account title. Refused if it would change the depreciation of a closed fiscal year, or if the smallAmount assets entering service in one year would cost more than 3,000,000 yen. In the year the business starts or ends the law prorates that cap by month, which is not checked."
+        description = "Register a fixed asset (固定資産) in the tenant's register, from which its depreciation is computed. The depreciation entry (減価償却の仕訳) of every open fiscal year it depreciates in is booked or updated with it. The server issues its ID. Book its acquisition with record_transaction as usual, debiting its account title. Refused if it would change the depreciation of a closed fiscal year, or if the smallAmount assets entering service in one calendar year would cost more than 3,000,000 yen. In the year the business starts or ends the law prorates that cap by month, which is not checked."
     )]
     async fn register_fixed_asset(
         &self,
@@ -219,7 +219,7 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
     }
 
     #[tool(
-        description = "Book an open fiscal year's depreciation (減価償却), computed from the fixed asset register, as one system transaction dated December 31, which no user updates or deletes. It debits 減価償却費 by the business parts (each asset's depreciation × 事業専用割合, rounded up) and 事業主貸 by the rest, and credits each account title by the whole depreciation of its assets. A year's depreciation is the full-year amount × the months in service / 12, a partial month counting whole, every yen fraction rounded up, leaving 1 yen of a tangible asset under straightLine and decliningBalance. Creating a fiscal year and registering, correcting, or deleting a fixed asset already keep the transaction up to date, so run it to see the figures. Returns the year's 減価償却費の計算, a row per asset, and the content of the transaction, null when there is none."
+        description = "Book an open fiscal year's depreciation (減価償却), computed from the fixed asset register, as one system transaction dated the last day of its period, which no user updates or deletes. It debits 減価償却費 by the business parts (each asset's depreciation × 事業専用割合, rounded up) and 事業主貸 by the rest, and credits each account title by the whole depreciation of its assets. A calendar year's depreciation is the full-year amount × the months in service / 12, a partial month counting whole, every yen fraction rounded up, leaving 1 yen of a tangible asset under straightLine and decliningBalance, and a fiscal year takes the part of its own months. Creating a fiscal year and registering, correcting, or deleting a fixed asset already keep the transaction up to date, so run it to see the figures. Returns the year's 減価償却費の計算, a row per asset and calendar year, and the content of the transaction, null when there is none."
     )]
     async fn book_depreciation(
         &self,
@@ -228,7 +228,7 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
     ) -> Result<CallToolResult, ErrorData> {
         let principal = principal(&parts)?;
         let tenant_id = tenant_id(params.tenant_id)?;
-        let year = FiscalYearId::new(params.year);
+        let year = fiscal_year_id(params.fiscal_year_id)?;
         let result =
             book_depreciation::book_depreciation(&*self.ledger, &principal, &tenant_id, year).await;
         match result {
@@ -248,6 +248,7 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
                     "entry": entry,
                 }))
             }
+            Err(BookDepreciationError::FiscalYearNotFound(error)) => refused(not_found(&error.id)),
             Err(BookDepreciationError::NotBookable(error)) => refused(not_bookable(error)),
             Err(BookDepreciationError::Write(error)) => write_refusal("book_depreciation", error),
         }
@@ -435,6 +436,7 @@ fn depreciation_value(row: &Depreciation) -> Value {
     };
     json!({
         "fixedAssetId": row.asset_at_year_end.id().as_str(),
+        "calendarYear": row.calendar_year,
         "name": asset.name.as_str(),
         "acquiredIn": asset.acquired_on.format("%Y-%m").to_string(),
         "cost": asset.cost.value(),
@@ -469,13 +471,11 @@ fn refusal(tool: &str, error: WriteFixedAssetError) -> Result<CallToolResult, Er
         ),
         E::SmallAmountCapExceeded(error) => format!(
             "{}年に事業供用した少額減価償却資産の取得価額の合計（{}円）が、その年の上限（{}円）を超えます。",
-            error.year.year(),
-            error.total,
-            error.cap
+            error.calendar_year, error.total, error.cap
         ),
         E::FiscalYearClosed(error) => format!(
-            "{}年の会計年度は締められているため、その年の減価償却が変わる登録・訂正・削除はできません。先にその年度を再開してください。",
-            error.id.year()
+            "{}は締められているため、その年度の減価償却が変わる登録・訂正・削除はできません。先にその年度を再開してください。",
+            year_over(error.period)
         ),
         E::DepreciationNotBookable(error) => not_bookable(error),
         E::TooManyChanges(_) => {
@@ -485,20 +485,20 @@ fn refusal(tool: &str, error: WriteFixedAssetError) -> Result<CallToolResult, Er
 }
 
 pub(super) fn not_bookable(error: DepreciationNotBookableError) -> String {
-    let year = error.year.year();
+    let year = year_over(error.period);
     match error.error {
         DepreciationEntryError::AmountOutOfRange(error) => format!(
-            "{year}年の減価償却費（{}円）が大きすぎるため、記帳できません。",
+            "{year}の減価償却費（{}円）が大きすぎるため、記帳できません。",
             error.value
         ),
         DepreciationEntryError::Invalid(TransactionContentError::TooManyLines { count }) => {
             format!(
-                "{year}年の減価償却の仕訳が{count}行になり、上限の{MAX_LINES}行を超えるため、記帳できません。固定資産の勘定科目をまとめてください。"
+                "{year}の減価償却の仕訳が{count}行になり、上限の{MAX_LINES}行を超えるため、記帳できません。固定資産の勘定科目をまとめてください。"
             )
         }
         DepreciationEntryError::Invalid(
             TransactionContentError::NoLines | TransactionContentError::Unbalanced { .. },
-        ) => format!("{year}年の減価償却の仕訳を作成できません。"),
+        ) => format!("{year}の減価償却の仕訳を作成できません。"),
     }
 }
 
@@ -542,20 +542,11 @@ fn invalid(error: FixedAssetError) -> String {
 
 #[cfg(test)]
 mod tests {
-    use application::fakes::InMemoryLedger;
-    use domain::fiscal_year::{ConsumptionTaxMethod, OpenFiscalYear};
-
-    use crate::testing::{INVALID_PARAMS, TENANT_A, answer, call, error, refusal};
+    use crate::testing::{
+        INVALID_PARAMS, TENANT_A, YEAR_2026, answer, call, error, refusal, with_2026,
+    };
 
     use super::*;
-
-    fn with_2026() -> InMemoryLedger {
-        let ledger = InMemoryLedger::default();
-        let year =
-            OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt).unwrap();
-        ledger.put_fiscal_year(&TenantId::new(TENANT_A).unwrap(), year.into());
-        ledger
-    }
 
     fn machine() -> Value {
         json!({
@@ -621,7 +612,7 @@ mod tests {
     async fn books_the_depreciation_as_it_registers_and_refuses_to_change_it_by_hand() {
         let ledger = with_2026();
         call(&ledger, "register_fixed_asset", machine()).await;
-        let year = json!({ "tenantId": TENANT_A, "year": 2026 });
+        let year = json!({ "tenantId": TENANT_A, "fiscalYearId": YEAR_2026 });
 
         let listed = call(
             &ledger,
@@ -638,6 +629,7 @@ mod tests {
 
         let row = json!({
             "fixedAssetId": booked["depreciation"][0]["fixedAssetId"],
+            "calendarYear": 2026,
             "name": "車",
             "acquiredIn": "2026-09",
             "cost": 600_000,
@@ -714,7 +706,8 @@ mod tests {
 
         let year = json!({
             "tenantId": TENANT_A,
-            "year": 2027,
+            "firstDay": "2027-01-01",
+            "lastDay": "2027-12-31",
             "consumptionTaxMethod": "exempt",
         });
         let refused = call(&ledger, "create_fiscal_year", year).await;
@@ -722,7 +715,7 @@ mod tests {
         assert_eq!(
             refusal(&refused),
             format!(
-                "固定資産の勘定科目「{}」が削除されているため、2027年の減価償却を記帳できず、会計年度を作成できません。先に固定資産の勘定科目を変更してください。",
+                "固定資産の勘定科目「{}」が削除されているため、2027-01-01〜2027-12-31の減価償却を記帳できず、会計年度を作成できません。先に固定資産の勘定科目を変更してください。",
                 title.as_str().unwrap()
             )
         );
@@ -740,7 +733,7 @@ mod tests {
         fridge["disposedOn"] = json!("2026-12-01");
         fridge.as_object_mut().unwrap().remove("usefulLife");
         call(&ledger, "register_fixed_asset", fridge).await;
-        let year = json!({ "tenantId": TENANT_A, "year": 2026 });
+        let year = json!({ "tenantId": TENANT_A, "fiscalYearId": YEAR_2026 });
 
         let booked = answer(&call(&ledger, "book_depreciation", year).await);
 
@@ -774,7 +767,7 @@ mod tests {
             let ledger = with_2026();
             let registered = call(&ledger, "register_fixed_asset", asset).await;
             answer(&registered);
-            let year = json!({ "tenantId": TENANT_A, "year": 2026 });
+            let year = json!({ "tenantId": TENANT_A, "fiscalYearId": YEAR_2026 });
             answer(&call(&ledger, "book_depreciation", year).await)["depreciation"][0].clone()
         };
 
@@ -921,7 +914,7 @@ mod tests {
         call(
             &ledger,
             "close_fiscal_year",
-            json!({ "tenantId": TENANT_A, "year": 2026 }),
+            json!({ "tenantId": TENANT_A, "fiscalYearId": YEAR_2026 }),
         )
         .await;
 
@@ -929,7 +922,7 @@ mod tests {
 
         assert_eq!(
             refusal(&registered),
-            "2026年の会計年度は締められているため、その年の減価償却が変わる登録・訂正・削除はできません。先にその年度を再開してください。"
+            "2026-01-01〜2026-12-31の会計年度は締められているため、その年度の減価償却が変わる登録・訂正・削除はできません。先にその年度を再開してください。"
         );
     }
 }

@@ -1,17 +1,14 @@
 //! Correcting and deleting a transaction. Each is based on the revision the
 //! client last read, and appends the next one.
 
-use std::collections::BTreeSet;
-
-use chrono::{DateTime, NaiveDate, Utc};
-use domain::fiscal_year::OpenFiscalYear;
-use domain::ids::{FiscalYearId, RevisionNumber, TenantId, TransactionId};
+use chrono::{DateTime, Utc};
+use domain::ids::{RevisionNumber, TenantId, TransactionId};
 use domain::transaction::UserTransaction;
 
 use crate::ports::{Books, Ledger};
 use crate::principal::Principal;
 use crate::record_transaction::{
-    ContentInput, WriteTransactionError, commit, content, current, is_conflict, open, open_year,
+    ContentInput, WriteTransactionError, commit, content, current, is_conflict, open, open_years,
 };
 use crate::retry::retry_conflicts;
 
@@ -35,7 +32,7 @@ pub async fn update_transaction<L: Ledger>(
             .await
             .map_err(WriteTransactionError::Storage)?;
         let content = content(input.clone(), &own)?;
-        let years = years(&books, [read.current.content.date(), content.date()]).await?;
+        let years = open_years(&books, [read.current.content.date(), content.date()]).await?;
         let updated = read.update(content, principal.user_id().clone(), at);
         commit(&books, Some(&read), updated.into(), years).await
     })
@@ -55,24 +52,11 @@ pub async fn delete_transaction<L: Ledger>(
     let books = open(ledger, principal, tenant_id).await?;
     retry_conflicts(is_conflict, || async {
         let read = current(&books, &id, base).await?;
-        let years = years(&books, [read.current.content.date()]).await?;
+        let years = open_years(&books, [read.current.content.date()]).await?;
         let deleted = read.delete(principal.user_id().clone(), at);
         commit(&books, Some(&read), deleted.into(), years).await
     })
     .await
-}
-
-/// The open fiscal years `dates` fall in, each once.
-async fn years<B: Books>(
-    books: &B,
-    dates: impl IntoIterator<Item = NaiveDate>,
-) -> Result<Vec<OpenFiscalYear>, WriteTransactionError> {
-    let ids: BTreeSet<FiscalYearId> = dates.into_iter().map(FiscalYearId::of).collect();
-    let mut years = Vec::new();
-    for id in ids {
-        years.push(open_year(books, id).await?);
-    }
-    Ok(years)
 }
 
 #[cfg(test)]
@@ -81,16 +65,15 @@ mod tests {
     use std::num::NonZeroU64;
 
     use domain::concurrency::ConcurrencyVersion;
-    use domain::fiscal_year::{ConsumptionTaxMethod, FiscalYearClosedError};
+    use domain::fiscal_year::FiscalYearClosedError;
     use domain::ids::{SupportingDocumentId, UserId};
     use domain::monthly_summary::{Month, SideTotals};
     use domain::transaction::{RevisionAction, SystemTransaction, Transaction};
 
     use super::*;
     use crate::change_account_title::delete_account_title;
-    use crate::change_fiscal_year::FiscalYearNotFoundError;
     use crate::fakes::InMemoryLedger;
-    use crate::fixtures::{TENANT_A, TENANT_B, member_of, tenant};
+    use crate::fixtures::{TENANT_A, TENANT_B, calendar_year, member_of, open_year, tenant};
     use crate::ports::OwnItems;
     use crate::principal::NotAMemberError;
     use crate::record_transaction::tests::{
@@ -98,8 +81,8 @@ mod tests {
         transaction_id,
     };
     use crate::record_transaction::{
-        StaleRevisionError, SystemTransactionError, TransactionDeletedError,
-        TransactionNotFoundError,
+        DateOutsideFiscalYearsError, StaleRevisionError, SystemTransactionError,
+        TransactionDeletedError, TransactionNotFoundError,
     };
     use crate::upload_supporting_document::tests::add_document;
 
@@ -207,9 +190,7 @@ mod tests {
     }
 
     fn close(ledger: &InMemoryLedger, year: i32) {
-        let closed = OpenFiscalYear::new(FiscalYearId::new(year), ConsumptionTaxMethod::Exempt)
-            .unwrap()
-            .close(UserId::new("bob").unwrap(), at(0));
+        let closed = open_year(year).close(UserId::new("bob").unwrap(), at(0));
         ledger.put_fiscal_year(&tenant(TENANT_A), closed.into());
     }
 
@@ -330,14 +311,14 @@ mod tests {
 
         let closed = |year| {
             Err(E::FiscalYearClosed(FiscalYearClosedError {
-                id: FiscalYearId::new(year),
+                period: calendar_year(year),
             }))
         };
         assert_eq!(into_closed, closed(2027));
         assert_eq!(
             into_missing,
-            Err(E::FiscalYearNotFound(FiscalYearNotFoundError {
-                id: FiscalYearId::new(2025)
+            Err(E::DateOutsideFiscalYears(DateOutsideFiscalYearsError {
+                date: day(2025, 12, 31)
             }))
         );
         assert_eq!(within_closed, closed(2026));

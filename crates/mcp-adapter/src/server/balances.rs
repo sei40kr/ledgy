@@ -4,7 +4,7 @@ use application::general_ledger::{self, GeneralLedger};
 use application::get_account_title_names::get_account_title_names;
 use application::ports::{Ledger, TenantDirectory};
 use application::trial_balance::{self, GetBalancesError, TrialBalance};
-use domain::ids::{AccountTitleId, FiscalYearId};
+use domain::ids::AccountTitleId;
 use http::request::Parts;
 use rmcp::{
     ErrorData,
@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::account_titles::account_title_id;
-use super::fiscal_years::FiscalYearParams;
+use super::fiscal_years::{FiscalYearParams, fiscal_year_id, not_found};
 use super::{
     LedgyServer, answer, names_refusal, not_a_member, principal, read_failure, refused, tenant_id,
 };
@@ -27,8 +27,8 @@ use super::{
 struct GeneralLedgerParams {
     /// The tenant (set of books) the year belongs to.
     tenant_id: String,
-    /// The calendar year. A sole proprietor's fiscal year runs from January to December.
-    year: i32,
+    /// The fiscal year's ID, as create_fiscal_year or list_fiscal_years returned it.
+    fiscal_year_id: String,
     /// The account title, by the ID list_account_titles returns.
     account_title_id: String,
 }
@@ -45,7 +45,7 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
     ) -> Result<CallToolResult, ErrorData> {
         let principal = principal(&parts)?;
         let tenant_id = tenant_id(params.tenant_id)?;
-        let year = FiscalYearId::new(params.year);
+        let year = fiscal_year_id(params.fiscal_year_id)?;
         match trial_balance::get_trial_balance(&*self.ledger, &principal, &tenant_id, year).await {
             Ok(trial_balance) => answer(trial_balance_value(&trial_balance)),
             Err(error) => refusal("get_trial_balance", error),
@@ -62,7 +62,7 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
     ) -> Result<CallToolResult, ErrorData> {
         let principal = principal(&parts)?;
         let tenant_id = tenant_id(params.tenant_id)?;
-        let year = FiscalYearId::new(params.year);
+        let year = fiscal_year_id(params.fiscal_year_id)?;
         let id = account_title_id(&params.account_title_id)?;
         let ledger = match general_ledger::get_general_ledger(
             &*self.ledger,
@@ -86,9 +86,7 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
 fn refusal(tool: &str, error: GetBalancesError) -> Result<CallToolResult, ErrorData> {
     match error {
         GetBalancesError::NotAMember(error) => not_a_member(error),
-        GetBalancesError::FiscalYearNotFound(error) => {
-            refused(format!("{}年の会計年度はありません。", error.id.year()))
-        }
+        GetBalancesError::FiscalYearNotFound(error) => refused(not_found(&error.id)),
         GetBalancesError::AccountTitleNotFound(error) => {
             refused(format!("勘定科目「{}」はありません。", error.id))
         }
@@ -153,10 +151,8 @@ fn general_ledger_value(
 #[cfg(test)]
 mod tests {
     use application::fakes::InMemoryLedger;
-    use domain::fiscal_year::{ConsumptionTaxMethod, OpenFiscalYear};
-    use domain::ids::TenantId;
 
-    use crate::testing::{TENANT_A, answer, call, refusal};
+    use crate::testing::{TENANT_A, YEAR_2026, answer, call, refusal, with_2026};
 
     use super::*;
 
@@ -165,10 +161,7 @@ mod tests {
     /// A ledger where tenant `TENANT_A` has fiscal year 2026, open, with 1,100 yen
     /// of 消耗品費 paid in cash on 2026-01-15.
     async fn ledger() -> InMemoryLedger {
-        let ledger = InMemoryLedger::default();
-        let year =
-            OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt).unwrap();
-        ledger.put_fiscal_year(&TenantId::new(TENANT_A).unwrap(), year.into());
+        let ledger = with_2026();
         let recorded = call(
             &ledger,
             "record_transaction",
@@ -195,7 +188,7 @@ mod tests {
         let response = call(
             &ledger,
             "get_trial_balance",
-            json!({ "tenantId": TENANT_A, "year": 2026 }),
+            json!({ "tenantId": TENANT_A, "fiscalYearId": YEAR_2026 }),
         )
         .await;
 
@@ -232,15 +225,19 @@ mod tests {
     #[tokio::test]
     async fn refuses_a_year_the_tenant_lacks_as_a_tool_error() {
         let ledger = ledger().await;
+        let missing = "0192f5c4-8a3e-4b21-9c4d-5e6f7a8b9c0d";
 
         let response = call(
             &ledger,
             "get_trial_balance",
-            json!({ "tenantId": TENANT_A, "year": 2025 }),
+            json!({ "tenantId": TENANT_A, "fiscalYearId": missing }),
         )
         .await;
 
-        assert_eq!(refusal(&response), "2025年の会計年度はありません。");
+        assert_eq!(
+            refusal(&response),
+            format!("会計年度「{missing}」はありません。")
+        );
     }
 
     #[tokio::test]
@@ -250,7 +247,7 @@ mod tests {
         let response = call(
             &ledger,
             "get_general_ledger",
-            json!({ "tenantId": TENANT_A, "year": 2026, "accountTitleId": "asset_cash" }),
+            json!({ "tenantId": TENANT_A, "fiscalYearId": YEAR_2026, "accountTitleId": "asset_cash" }),
         )
         .await;
 
@@ -279,7 +276,7 @@ mod tests {
         let response = call(
             &ledger,
             "get_general_ledger",
-            json!({ "tenantId": TENANT_A, "year": 2026, "accountTitleId": "asset_nothing" }),
+            json!({ "tenantId": TENANT_A, "fiscalYearId": YEAR_2026, "accountTitleId": "asset_nothing" }),
         )
         .await;
 

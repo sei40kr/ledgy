@@ -40,14 +40,14 @@ pub async fn delete_fixed_asset<L: Ledger>(
 
 #[cfg(test)]
 mod tests {
-    use domain::fiscal_year::{ConsumptionTaxMethod, FiscalYearClosedError, OpenFiscalYear};
+    use domain::fiscal_year::FiscalYearClosedError;
     use domain::fixed_asset::SmallAmountCapExceededError;
-    use domain::ids::{FiscalYearId, UserId};
+    use domain::ids::UserId;
     use domain::name::Name;
 
     use super::*;
     use crate::fakes::InMemoryLedger;
-    use crate::fixtures::{TENANT_A, TENANT_B, tenant};
+    use crate::fixtures::{TENANT_A, TENANT_B, calendar_year, open_year, tenant};
     use crate::principal::NotAMemberError;
     use crate::record_transaction::tests::{alice, at, day, ledger};
     use crate::register_fixed_asset::FixedAssetNotFoundError;
@@ -67,8 +67,7 @@ mod tests {
     }
 
     fn close(ledger: &InMemoryLedger, year: i32) {
-        let open =
-            OpenFiscalYear::new(FiscalYearId::new(year), ConsumptionTaxMethod::Exempt).unwrap();
+        let open = open_year(year);
         let closed = open.close(UserId::new("bob").unwrap(), at(0));
         ledger.put_fiscal_year(&tenant(TENANT_A), closed.into());
     }
@@ -127,7 +126,7 @@ mod tests {
         assert_eq!(
             over,
             Err(E::SmallAmountCapExceeded(SmallAmountCapExceededError {
-                year: FiscalYearId::new(2026),
+                calendar_year: 2026,
                 total: 3_000_001,
                 cap: 3_000_000,
             }))
@@ -150,7 +149,7 @@ mod tests {
         let deleted = delete(&ledger, 1).await;
 
         let closed = FiscalYearClosedError {
-            id: FiscalYearId::new(2025),
+            period: calendar_year(2025),
         };
         assert_eq!(registered, Err(E::FiscalYearClosed(closed.clone())));
         assert_eq!(corrected, Err(E::FiscalYearClosed(closed.clone())));

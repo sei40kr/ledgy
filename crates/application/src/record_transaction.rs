@@ -11,8 +11,7 @@ use domain::household_apportionment::{
     HouseholdPartOutOfRangeError, books_to_an_apportioned_expense,
 };
 use domain::ids::{
-    AccountTitleId, FiscalYearId, PartnerId, RevisionNumber, SupportingDocumentId, TagId, TenantId,
-    TransactionId,
+    AccountTitleId, PartnerId, RevisionNumber, SupportingDocumentId, TagId, TenantId, TransactionId,
 };
 use domain::money::PositiveMonetaryAmount;
 use domain::monthly_summary::summary_deltas;
@@ -24,7 +23,6 @@ use domain::transaction::{
 };
 
 use crate::change_account_title::AccountTitleNotFoundError;
-use crate::change_fiscal_year::FiscalYearNotFoundError;
 use crate::change_partner::PartnerNotFoundError;
 use crate::change_tag::TagNotFoundError;
 use crate::download_supporting_document::SupportingDocumentNotFoundError;
@@ -89,6 +87,12 @@ pub struct StaleRevisionError {
     pub current: RevisionNumber,
 }
 
+/// No fiscal year of the tenant has a period containing the date.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DateOutsideFiscalYearsError {
+    pub date: NaiveDate,
+}
+
 /// The write would change the references of more account titles, partners,
 /// tags, and supporting documents than the storage can change at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,7 +122,7 @@ pub enum WriteTransactionError {
     TagNotFound(TagNotFoundError),
     SupportingDocumentNotFound(SupportingDocumentNotFoundError),
     Invalid(TransactionContentError),
-    FiscalYearNotFound(FiscalYearNotFoundError),
+    DateOutsideFiscalYears(DateOutsideFiscalYearsError),
     FiscalYearClosed(FiscalYearClosedError),
     HouseholdPartOutOfRange(HouseholdPartOutOfRangeError),
     TooManyChanges(TooManyChangesError),
@@ -154,11 +158,11 @@ pub async fn record_transaction<L: Ledger>(
     retry_conflicts(is_conflict, || async {
         let own = books.own_items().await.map_err(E::Storage)?;
         let content = content(input.clone(), &own)?;
-        let year = open_year(&books, FiscalYearId::of(content.date())).await?;
+        let years = open_years(&books, [content.date()]).await?;
         let by = principal.user_id().clone();
         let recorded: UserTransaction =
             LiveUserTransaction::create(id.clone(), content, by, at).into();
-        match commit(&books, None, recorded.clone(), vec![year]).await {
+        match commit(&books, None, recorded.clone(), years).await {
             Err(E::IdTaken(_)) => retried(&books, &recorded).await,
             result => result,
         }
@@ -269,15 +273,26 @@ pub(crate) fn content(input: ContentInput, own: &OwnItems) -> Result<Transaction
     .map_err(E::Invalid)
 }
 
-/// Fiscal year `id`, if the tenant has it and it is open.
-pub(crate) async fn open_year<B: Books>(books: &B, id: FiscalYearId) -> Result<OpenFiscalYear, E> {
-    books
-        .fiscal_year(id)
-        .await
-        .map_err(E::Storage)?
-        .ok_or(E::FiscalYearNotFound(FiscalYearNotFoundError { id }))?
-        .into_open()
-        .map_err(E::FiscalYearClosed)
+/// The fiscal years whose periods contain `dates`, each once, if every one
+/// is open.
+pub(crate) async fn open_years<B: Books>(
+    books: &B,
+    dates: impl IntoIterator<Item = NaiveDate>,
+) -> Result<Vec<OpenFiscalYear>, E> {
+    let stored = books.fiscal_years().await.map_err(E::Storage)?;
+    let mut years: Vec<OpenFiscalYear> = Vec::new();
+    for date in dates {
+        let year = stored
+            .iter()
+            .find(|year| year.period().contains(date))
+            .ok_or(E::DateOutsideFiscalYears(DateOutsideFiscalYearsError {
+                date,
+            }))?;
+        if years.iter().all(|open| open.id() != year.id()) {
+            years.push(year.clone().into_open().map_err(E::FiscalYearClosed)?);
+        }
+    }
+    Ok(years)
 }
 
 /// The live transaction `id`, if a user made it and `base` is its current
@@ -367,7 +382,12 @@ async fn refusal<B: Books>(books: &B, write: &TransactionWrite, error: WriteErro
 /// changed; if that check passes, another write won.
 pub(crate) async fn shared_refusal<B: Books>(books: &B, error: WriteError) -> E {
     match error {
-        WriteError::FiscalYearChanged(id) => or_conflict(open_year(books, id).await),
+        WriteError::FiscalYearChanged(id) => match books.fiscal_year(&id).await {
+            Ok(year) => year
+                .and_then(|year| year.into_open().err())
+                .map_or(E::Conflict(ConflictError), E::FiscalYearClosed),
+            Err(error) => E::Storage(error),
+        },
         WriteError::AccountTitleDeleted(id) => {
             E::AccountTitleNotFound(AccountTitleNotFoundError { id })
         }
@@ -462,7 +482,7 @@ pub(crate) mod tests {
     use std::collections::BTreeMap;
 
     use domain::account_title::Category;
-    use domain::fiscal_year::{ConsumptionTaxMethod, FiscalYear};
+    use domain::fiscal_year::{ConsumptionTaxMethod, FiscalYear, Period};
     use domain::ids::{AccountTitleIdSuffix, UserId};
     use domain::money::MonetaryAmount;
     use domain::monthly_summary::{Month, SideTotals};
@@ -480,7 +500,10 @@ pub(crate) mod tests {
     use crate::create_partner::create_partner;
     use crate::create_tag::create_tag;
     use crate::fakes::InMemoryLedger;
-    use crate::fixtures::{TENANT_A, TENANT_B, account_title, chart, member_of, tenant};
+    use crate::fixtures::{
+        TENANT_A, TENANT_B, account_title, calendar_year, chart, member_of, open_year, tenant,
+        year_id,
+    };
     use crate::upload_supporting_document::tests::{add_document, document_id};
     use crate::upload_supporting_document::{FileInput, request_supporting_document_upload};
 
@@ -553,9 +576,7 @@ pub(crate) mod tests {
     /// A ledger where tenant `TENANT_A` has fiscal year 2026, open.
     pub(crate) fn ledger() -> InMemoryLedger {
         let ledger = InMemoryLedger::default();
-        let year =
-            OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt).unwrap();
-        ledger.put_fiscal_year(&tenant(TENANT_A), year.into());
+        ledger.put_fiscal_year(&tenant(TENANT_A), open_year(2026).into());
         ledger
     }
 
@@ -862,26 +883,29 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn refuses_a_date_in_a_fiscal_year_that_is_missing_or_closed() {
+    async fn books_a_date_to_the_year_whose_period_holds_it_and_refuses_one_outside_or_closed() {
         let ledger = ledger();
-        let closed = OpenFiscalYear::new(FiscalYearId::new(2027), ConsumptionTaxMethod::Exempt)
-            .unwrap()
-            .close(UserId::new("alice").unwrap(), at(0));
+        let closed = open_year(2027).close(UserId::new("alice").unwrap(), at(0));
         ledger.put_fiscal_year(&tenant(TENANT_A), closed.into());
+        let half = Period::new(day(2025, 4, 1), day(2025, 9, 30)).unwrap();
+        let half = OpenFiscalYear::new(year_id(2025), half, ConsumptionTaxMethod::Exempt);
+        ledger.put_fiscal_year(&tenant(TENANT_A), half.into());
 
-        let missing = record(&ledger, supplies(day(2025, 12, 31), 1_000)).await;
+        let inside = record_as(&ledger, transaction_id(2), supplies(day(2025, 9, 30), 1)).await;
+        let outside = record(&ledger, supplies(day(2025, 10, 1), 1_000)).await;
         let closed = record(&ledger, supplies(day(2027, 1, 1), 1_000)).await;
 
+        assert!(inside.is_ok(), "{inside:?}");
         assert_eq!(
-            missing,
-            Err(E::FiscalYearNotFound(FiscalYearNotFoundError {
-                id: FiscalYearId::new(2025)
+            outside,
+            Err(E::DateOutsideFiscalYears(DateOutsideFiscalYearsError {
+                date: day(2025, 10, 1)
             }))
         );
         assert_eq!(
             closed,
             Err(E::FiscalYearClosed(FiscalYearClosedError {
-                id: FiscalYearId::new(2027)
+                period: calendar_year(2027)
             }))
         );
     }
@@ -938,10 +962,18 @@ pub(crate) mod tests {
             .unwrap();
         let access = alice().require_member(&tenant(TENANT_A)).unwrap();
         let books = ledger.open(&access).await.unwrap();
-        let year = open_year(&books, FiscalYearId::new(2026)).await.unwrap();
+        let year = ledger
+            .fiscal_year(&tenant(TENANT_A), &year_id(2026))
+            .unwrap();
         let recorded = record(&ledger, supplies(day(2026, 1, 15), 1)).await;
 
-        let write = change(&books, None, recorded.unwrap(), vec![year]).await;
+        let write = change(
+            &books,
+            None,
+            recorded.unwrap(),
+            vec![year.into_open().unwrap()],
+        )
+        .await;
 
         assert_eq!(write.unwrap().system_transactions, []);
     }
@@ -958,8 +990,9 @@ pub(crate) mod tests {
         let access = alice().require_member(&tenant(TENANT_A)).unwrap();
         let books = ledger.open(&access).await.unwrap();
         let source = SystemTransactionSource::HouseholdApportionment;
-        let system = books.system_transaction(FiscalYearId::new(2026), &source);
-        system.await.unwrap().unwrap().id
+        let year = year_id(2026);
+        let system = books.system_transaction(&year, &source).await.unwrap();
+        system.unwrap().id
     }
 
     #[tokio::test]
@@ -991,9 +1024,7 @@ pub(crate) mod tests {
         let partner = add_partner(&ledger, "p-1").await;
         let document = add_document(&ledger, "d-1").await;
         let bob = member_of(&[TENANT_B]);
-        let year =
-            OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt).unwrap();
-        ledger.put_fiscal_year(&tenant(TENANT_B), year.into());
+        ledger.put_fiscal_year(&tenant(TENANT_B), open_year(2026).into());
         record(&ledger, supplies(day(2026, 1, 15), 1_000))
             .await
             .unwrap();
@@ -1133,8 +1164,6 @@ pub(crate) mod tests {
         let UserTransaction::Live(read) = recorded else {
             unreachable!()
         };
-        let year =
-            OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt).unwrap();
         let access = alice().require_member(&tenant(TENANT_A)).unwrap();
         let books = ledger.open(&access).await.unwrap();
         let write = change(
@@ -1146,7 +1175,7 @@ pub(crate) mod tests {
                 at(2),
             )
             .into(),
-            vec![year],
+            vec![open_year(2026)],
         )
         .await
         .unwrap();
@@ -1171,8 +1200,7 @@ pub(crate) mod tests {
         let ledger = ledger();
         let access = alice().require_member(&tenant(TENANT_A)).unwrap();
         let books = ledger.open(&access).await.unwrap();
-        let open =
-            OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt).unwrap();
+        let open = open_year(2026);
         let write = change(
             &books,
             None,
@@ -1183,7 +1211,7 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
-        let changed = WriteError::FiscalYearChanged(FiscalYearId::new(2026));
+        let changed = WriteError::FiscalYearChanged(year_id(2026));
 
         let still_open = refusal(&books, &write, changed.clone()).await;
         ledger.put_fiscal_year(
@@ -1196,7 +1224,7 @@ pub(crate) mod tests {
         assert_eq!(
             now_closed,
             E::FiscalYearClosed(FiscalYearClosedError {
-                id: FiscalYearId::new(2026)
+                period: calendar_year(2026)
             })
         );
     }

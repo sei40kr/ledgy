@@ -1,11 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::NaiveDate;
-
 use crate::account_title::{Expense, ExpenseLine, PurchaseTaxCategory};
 use crate::business_share::BusinessShare;
-use crate::fiscal_year::OpenFiscalYear;
-use crate::ids::{AccountTitleId, ExpenseAccountTitleId, FiscalYearId};
+use crate::fiscal_year::{OpenFiscalYear, Period};
+use crate::ids::{AccountTitleId, ExpenseAccountTitleId};
 use crate::money::{
     Balance, MonetaryAmount, MonetaryAmountOutOfRangeError, PositiveMonetaryAmount,
 };
@@ -125,7 +123,7 @@ pub fn books_to_an_apportioned_expense(
     let apportionments = year.household_apportionments();
     deltas
         .iter()
-        .filter(|(month, _)| month.fiscal_year() == year.id())
+        .filter(|(month, _)| year.period().contains_month(**month))
         .flat_map(|(_, totals)| totals.keys())
         .any(|id| apportionments.apportions(id))
 }
@@ -157,7 +155,7 @@ pub fn household_apportionment_transaction(
     let stored = summaries
         .iter()
         .map(|summary| (&summary.month, &summary.totals));
-    let balances = balances(year.id(), stored.chain(deltas).chain(&without_previous));
+    let balances = balances(year.period(), stored.chain(deltas).chain(&without_previous));
     let mut lines = Vec::new();
     for apportionment in year.household_apportionments().iter() {
         let id = AccountTitleId::Expense(apportionment.account_title_id.clone());
@@ -167,8 +165,7 @@ pub fn household_apportionment_transaction(
     if lines.is_empty() {
         return Ok(None);
     }
-    let last_day = NaiveDate::from_ymd_opt(year.id().year(), 12, 31)
-        .expect("a fiscal year is in chrono's range");
+    let last_day = year.period().last_day();
     let (partners, tags, documents) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let content = TransactionContent::new(last_day, lines, partners, tags, documents)
         .expect("each line balances, and a year has no more apportionments than lines allowed");
@@ -176,12 +173,12 @@ pub fn household_apportionment_transaction(
 }
 
 fn balances<'a>(
-    year: FiscalYearId,
+    period: Period,
     totals: impl Iterator<Item = (&'a Month, &'a AccountTitleTotals)>,
 ) -> BTreeMap<&'a AccountTitleId, Balance> {
     let mut balances: BTreeMap<_, Balance> = BTreeMap::new();
-    let in_year = totals.filter(|(month, _)| month.fiscal_year() == year);
-    for (id, totals) in in_year.flat_map(|(_, totals)| totals) {
+    let in_period = totals.filter(|(month, _)| period.contains_month(**month));
+    for (id, totals) in in_period.flat_map(|(_, totals)| totals) {
         let balance = balances.entry(id).or_default();
         *balance = balance.after(totals.debit, totals.credit);
     }
@@ -237,7 +234,9 @@ mod tests {
     use super::*;
     use crate::account_title::AccountTitle;
     use crate::fiscal_year::ConsumptionTaxMethod;
-    use crate::fixtures::{cash, content, date, drawings, journal, rent};
+    use crate::fixtures::{
+        calendar_year, cash, content, date, drawings, fiscal_year_id, journal, rent,
+    };
     use crate::ids::AccountTitleIdSuffix;
     use crate::name::Name;
 
@@ -266,8 +265,11 @@ mod tests {
     }
 
     fn year_2026(apportioned: &[(&Expense, u64)]) -> OpenFiscalYear {
-        let id = FiscalYearId::new(2026);
-        let mut year = OpenFiscalYear::new(id, ConsumptionTaxMethod::Exempt).unwrap();
+        year_over(calendar_year(2026), apportioned)
+    }
+
+    fn year_over(period: Period, apportioned: &[(&Expense, u64)]) -> OpenFiscalYear {
+        let mut year = OpenFiscalYear::new(fiscal_year_id(1), period, ConsumptionTaxMethod::Exempt);
         for (expense, percent) in apportioned {
             let apportionment = apportionment(expense, *percent).unwrap();
             year.household_apportionments_mut()
@@ -393,6 +395,30 @@ mod tests {
 
         let line = journal(&drawings(), &rent(), 110);
         assert_eq!(made, Some(on_december_31(vec![line])));
+    }
+
+    #[test]
+    fn apportions_a_period_across_december_on_its_last_day() {
+        let rent_expense = rent_expense();
+        let period = Period::new(date(2025, 7, 1), date(2026, 6, 30)).unwrap();
+        let year = year_over(period, &[(&rent_expense, 0)]);
+        let booked = summaries(&[
+            paid(2025, 6, 1),
+            paid(2025, 7, 10),
+            paid(2026, 6, 100),
+            paid(2026, 7, 1_000),
+        ]);
+
+        let made = household_apportionment_transaction(
+            &year,
+            &[rent_expense],
+            &booked,
+            &BTreeMap::new(),
+            None,
+        );
+
+        let line = journal(&drawings(), &rent(), 110);
+        assert_eq!(made, Ok(Some(content(date(2026, 6, 30), vec![line]))));
     }
 
     #[test]

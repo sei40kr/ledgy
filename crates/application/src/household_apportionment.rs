@@ -30,7 +30,9 @@ pub(crate) async fn household_apportionment_write<B: Books>(
         .await
         .map_err(E::Storage)?;
     let stored = books.monthly_summaries().await.map_err(E::Storage)?;
-    let summaries: Vec<MonthlySummary> = Month::all_of(year.id())
+    let summaries: Vec<MonthlySummary> = year
+        .period()
+        .months()
         .map(|month| {
             let summary = stored.iter().find(|summary| summary.month == month);
             summary
@@ -65,7 +67,7 @@ pub(crate) async fn household_apportionment_write<B: Books>(
             })?;
     Ok(SystemTransactionWrite {
         source,
-        year: year.id(),
+        year: year.id().clone(),
         read,
         summaries,
         content,

@@ -1,4 +1,4 @@
-use domain::fiscal_year::{ConsumptionTaxMethod, FiscalYearOutOfRangeError, OpenFiscalYear};
+use domain::fiscal_year::{ConsumptionTaxMethod, OpenFiscalYear, Period};
 use domain::fixed_asset::depreciation_rows;
 use domain::ids::{FiscalYearId, TenantId};
 
@@ -7,18 +7,16 @@ use crate::change_account_title::AccountTitleNotFoundError;
 use crate::ports::{Books, ConflictError, FiscalYearCreation, Ledger, StorageError, WriteError};
 use crate::principal::{NotAMemberError, Principal};
 
-/// The tenant already has a fiscal year with this ID, and the two would cover
-/// the same dates.
+/// The period overlaps another fiscal year of the tenant.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FiscalYearExistsError {
-    pub id: FiscalYearId,
+pub struct FiscalYearOverlapsError {
+    pub period: Period,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CreateFiscalYearError {
     NotAMember(NotAMemberError),
-    OutOfRange(FiscalYearOutOfRangeError),
-    Exists(FiscalYearExistsError),
+    Overlaps(FiscalYearOverlapsError),
     DepreciationNotBookable(DepreciationNotBookableError),
     /// A fixed asset that depreciates in the year has a deleted account title.
     AccountTitleNotFound(AccountTitleNotFoundError),
@@ -26,20 +24,19 @@ pub enum CreateFiscalYearError {
     Storage(StorageError),
 }
 
-/// Adds fiscal year `year` to a tenant's books, open, with no closing records,
-/// and with the depreciation of the fixed asset register booked.
+/// Adds a fiscal year over `period` to a tenant's books, open, with no closing
+/// records, and with the depreciation of the fixed asset register booked.
 pub async fn create_fiscal_year<L: Ledger>(
     ledger: &L,
     principal: &Principal,
     tenant_id: &TenantId,
-    year: FiscalYearId,
+    id: FiscalYearId,
+    period: Period,
     consumption_tax_method: ConsumptionTaxMethod,
 ) -> Result<OpenFiscalYear, CreateFiscalYearError> {
     let access = principal
         .require_member(tenant_id)
         .map_err(CreateFiscalYearError::NotAMember)?;
-    let fiscal_year = OpenFiscalYear::new(year, consumption_tax_method)
-        .map_err(CreateFiscalYearError::OutOfRange)?;
     let books = ledger
         .open(&access)
         .await
@@ -48,21 +45,22 @@ pub async fn create_fiscal_year<L: Ledger>(
         .fixed_assets()
         .await
         .map_err(CreateFiscalYearError::Storage)?;
-    let rows = depreciation_rows(&register.assets, year);
+    let rows = depreciation_rows(&register.assets, period);
+    let year = OpenFiscalYear::new(id, period, consumption_tax_method);
     let creation = FiscalYearCreation {
         register,
-        depreciation_entry: entry_for(fiscal_year, &rows)
+        depreciation_entry: entry_for(year, &rows)
             .map_err(CreateFiscalYearError::DepreciationNotBookable)?,
     };
     books
         .create_fiscal_year(&creation)
         .await
-        .map_err(|error| refusal(year, error))
+        .map_err(|error| refusal(period, error))
 }
 
-fn refusal(year: FiscalYearId, error: WriteError) -> CreateFiscalYearError {
+fn refusal(period: Period, error: WriteError) -> CreateFiscalYearError {
     match error {
-        WriteError::Exists => CreateFiscalYearError::Exists(FiscalYearExistsError { id: year }),
+        WriteError::Exists => CreateFiscalYearError::Overlaps(FiscalYearOverlapsError { period }),
         WriteError::AccountTitleDeleted(id) => {
             CreateFiscalYearError::AccountTitleNotFound(AccountTitleNotFoundError { id })
         }
@@ -89,28 +87,31 @@ mod tests {
     use crate::add_account_title::add_account_title;
     use crate::change_account_title::delete_account_title;
     use crate::fakes::InMemoryLedger;
-    use crate::fixtures::{TENANT_A, TENANT_B, member_of, tenant};
+    use crate::fixtures::{TENANT_A, TENANT_B, calendar_year, member_of, tenant, year_id};
     use crate::ports::FixedAssetRegisterWrite;
     use crate::record_transaction::tests::{alice, day, id_of, ledger};
     use crate::register_fixed_asset::tests::{machine, register};
 
     fn stored(ledger: &InMemoryLedger, tenant_id: &str, year: i32) -> Option<OpenFiscalYear> {
-        let year = ledger.fiscal_year(&tenant(tenant_id), FiscalYearId::new(year))?;
+        let year = ledger.fiscal_year(&tenant(tenant_id), &year_id(year))?;
         Some(year.into_open().unwrap())
     }
 
+    /// Creates fiscal year [`year_id`]`(id)` over `period`.
     async fn create(
         ledger: &InMemoryLedger,
         principal: &Principal,
         tenant_id: &str,
-        year: i32,
+        id: i32,
+        period: Period,
         method: ConsumptionTaxMethod,
     ) -> Result<OpenFiscalYear, CreateFiscalYearError> {
         create_fiscal_year(
             ledger,
             principal,
             &tenant(tenant_id),
-            FiscalYearId::new(year),
+            year_id(id),
+            period,
             method,
         )
         .await
@@ -123,7 +124,8 @@ mod tests {
             ledger,
             principal,
             tenant_id,
-            FiscalYearId::new(2026),
+            year_id(2026),
+            calendar_year(2026),
             ConsumptionTaxMethod::Exempt,
         )
     }
@@ -137,12 +139,14 @@ mod tests {
             &member_of(&[TENANT_A]),
             TENANT_A,
             2026,
+            calendar_year(2026),
             ConsumptionTaxMethod::Simplified,
         )
         .await
         .unwrap();
 
-        assert_eq!(year.id(), FiscalYearId::new(2026));
+        assert_eq!(year.id(), &year_id(2026));
+        assert_eq!(year.period(), calendar_year(2026));
         assert_eq!(
             year.consumption_tax_method(),
             ConsumptionTaxMethod::Simplified
@@ -160,6 +164,7 @@ mod tests {
             &member_of(&[TENANT_A]),
             TENANT_B,
             2026,
+            calendar_year(2026),
             ConsumptionTaxMethod::Exempt,
         )
         .await;
@@ -175,31 +180,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refuses_a_year_out_of_range_without_opening_the_ledger() {
-        let ledger = InMemoryLedger::default();
-
-        let result = create(
-            &ledger,
-            &member_of(&[TENANT_A]),
-            TENANT_A,
-            2101,
-            ConsumptionTaxMethod::Exempt,
-        )
-        .await;
-
-        assert_eq!(
-            result,
-            Err(CreateFiscalYearError::OutOfRange(
-                FiscalYearOutOfRangeError {
-                    id: FiscalYearId::new(2101)
-                }
-            ))
-        );
-        assert!(ledger.opened().is_empty());
-    }
-
-    #[tokio::test]
-    async fn refuses_a_year_the_tenant_already_has_and_keeps_the_stored_one() {
+    async fn refuses_a_period_overlapping_another_year_and_accepts_the_next_one() {
         let ledger = InMemoryLedger::default();
         let principal = member_of(&[TENANT_A]);
         let first = create(
@@ -207,38 +188,52 @@ mod tests {
             &principal,
             TENANT_A,
             2026,
+            calendar_year(2026),
             ConsumptionTaxMethod::Exempt,
         )
         .await
         .unwrap();
+        let straddling = Period::new(day(2026, 12, 1), day(2027, 11, 30)).unwrap();
 
-        let second = create(
+        let overlapping = create(
             &ledger,
             &principal,
             TENANT_A,
-            2026,
+            2027,
+            straddling,
+            ConsumptionTaxMethod::General,
+        )
+        .await;
+        let next = create(
+            &ledger,
+            &principal,
+            TENANT_A,
+            2027,
+            calendar_year(2027),
             ConsumptionTaxMethod::General,
         )
         .await;
 
         assert_eq!(
-            second,
-            Err(CreateFiscalYearError::Exists(FiscalYearExistsError {
-                id: FiscalYearId::new(2026)
+            overlapping,
+            Err(CreateFiscalYearError::Overlaps(FiscalYearOverlapsError {
+                period: straddling
             }))
         );
         assert_eq!(stored(&ledger, TENANT_A, 2026), Some(first));
+        assert_eq!(next.map(|year| year.period()), Ok(calendar_year(2027)));
     }
 
     #[tokio::test]
-    async fn another_tenants_year_with_the_same_id_does_not_block_creation() {
+    async fn another_tenants_year_over_the_same_period_does_not_block_creation() {
         let ledger = InMemoryLedger::default();
         let principal = member_of(&[TENANT_A, TENANT_B]);
         create(
             &ledger,
             &principal,
             TENANT_B,
-            2026,
+            2025,
+            calendar_year(2026),
             ConsumptionTaxMethod::General,
         )
         .await
@@ -249,6 +244,7 @@ mod tests {
             &principal,
             TENANT_A,
             2026,
+            calendar_year(2026),
             ConsumptionTaxMethod::Exempt,
         )
         .await
@@ -256,7 +252,7 @@ mod tests {
 
         assert_eq!(stored(&ledger, TENANT_A, 2026), Some(year));
         assert_eq!(
-            stored(&ledger, TENANT_B, 2026).map(|y| y.consumption_tax_method()),
+            stored(&ledger, TENANT_B, 2025).map(|y| y.consumption_tax_method()),
             Some(ConsumptionTaxMethod::General)
         );
     }
@@ -267,7 +263,15 @@ mod tests {
 
     async fn create_2027(ledger: &InMemoryLedger) -> Result<OpenFiscalYear, CreateFiscalYearError> {
         let method = ConsumptionTaxMethod::Exempt;
-        create(ledger, &alice(), TENANT_A, 2027, method).await
+        create(
+            ledger,
+            &alice(),
+            TENANT_A,
+            2027,
+            calendar_year(2027),
+            method,
+        )
+        .await
     }
 
     #[tokio::test]

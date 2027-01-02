@@ -3,13 +3,18 @@ use std::collections::BTreeSet;
 use chrono::{DateTime, NaiveDate, Utc};
 
 use crate::account_title::AccountTitle;
-use crate::ids::{AccountTitleId, EquityAccountTitleId, TransactionId, UserId};
+use crate::fiscal_year::Period;
+use crate::ids::{AccountTitleId, EquityAccountTitleId, FiscalYearId, TransactionId, UserId};
 use crate::money::{MonetaryAmount, PositiveMonetaryAmount};
 use crate::standard_account_titles::standard_account_titles;
 use crate::transaction::{Line, LineSides, Side, TransactionContent};
 
 pub fn date(year: i32, month: u32, day: u32) -> NaiveDate {
     NaiveDate::from_ymd_opt(year, month, day).unwrap()
+}
+
+pub fn calendar_year(year: i32) -> Period {
+    Period::new(date(year, 1, 1), date(year, 12, 31)).unwrap()
 }
 
 pub fn at(seconds: i64) -> DateTime<Utc> {
@@ -22,6 +27,10 @@ pub fn user(name: &str) -> UserId {
 
 pub fn transaction_id(n: u8) -> TransactionId {
     TransactionId::new(format!("00000000-0000-4000-8000-0000000000{n:02x}")).unwrap()
+}
+
+pub fn fiscal_year_id(n: u8) -> FiscalYearId {
+    FiscalYearId::new(format!("00000000-0000-4000-8000-0000000001{n:02x}")).unwrap()
 }
 
 /// The ID of the standard account title named `name`.

@@ -22,7 +22,7 @@ pub async fn list_household_apportionments<L: Ledger>(
     let access = principal.require_member(tenant_id).map_err(E::NotAMember)?;
     let books = ledger.open(&access).await.map_err(E::Storage)?;
     let stored = books
-        .fiscal_year(year)
+        .fiscal_year(&year)
         .await
         .map_err(E::Storage)?
         .ok_or(E::FiscalYearNotFound(FiscalYearNotFoundError { id: year }))?;
@@ -34,14 +34,14 @@ mod tests {
     use super::*;
     use crate::change_household_apportionment::tests::{close_2026, expense_id, set_share};
     use crate::fakes::InMemoryLedger;
-    use crate::fixtures::{TENANT_A, TENANT_B, tenant};
+    use crate::fixtures::{TENANT_A, TENANT_B, tenant, year_id};
     use crate::record_transaction::tests::{alice, ledger};
 
     async fn list(
         ledger: &InMemoryLedger,
         tenant_id: &str,
     ) -> Result<HouseholdApportionments, ListHouseholdApportionmentsError> {
-        let year = FiscalYearId::new(2026);
+        let year = year_id(2026);
         list_household_apportionments(ledger, &alice(), &tenant(tenant_id), year).await
     }
 
@@ -75,7 +75,7 @@ mod tests {
 
     #[tokio::test]
     async fn refuses_a_year_the_tenant_does_not_have() {
-        let id = FiscalYearId::new(2026);
+        let id = year_id(2026);
         assert_eq!(
             list(&InMemoryLedger::default(), TENANT_A).await,
             Err(ListHouseholdApportionmentsError::FiscalYearNotFound(

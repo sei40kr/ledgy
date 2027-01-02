@@ -46,9 +46,9 @@ pub trait TenantDirectory: Sync {
 /// One tenant's books.
 pub trait Books: Send + Sync {
     /// Writes the year with its depreciation entry, or nothing. Refused as
-    /// [`WriteError::Exists`] if the tenant has a fiscal year with its ID. The
-    /// register moves to the next version, so a register write that did not see
-    /// the year is refused.
+    /// [`WriteError::Exists`] if its period overlaps another fiscal year of the
+    /// tenant. The register moves to the next version, so a register write that
+    /// did not see the year is refused.
     fn create_fiscal_year(
         &self,
         creation: &FiscalYearCreation,
@@ -59,7 +59,7 @@ pub trait Books: Send + Sync {
 
     fn fiscal_year(
         &self,
-        id: FiscalYearId,
+        id: &FiscalYearId,
     ) -> impl Future<Output = Result<Option<FiscalYear>, StorageError>> + Send;
 
     /// Stores `updated`, the year as read after one change, and returns it at
@@ -219,7 +219,7 @@ pub trait Books: Send + Sync {
 
     fn system_transaction(
         &self,
-        year: FiscalYearId,
+        year: &FiscalYearId,
         source: &SystemTransactionSource,
     ) -> impl Future<Output = Result<Option<SystemTransaction>, StorageError>> + Send;
 

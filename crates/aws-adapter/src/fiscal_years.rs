@@ -1,29 +1,45 @@
-//! A fiscal year's item: sort key `FY#<year>` in the tenant's partition,
-//! holding
+//! A fiscal year's item: sort key `FY#<ID>` in the tenant's partition, holding
 //!
+//! - `first_day` and `last_day` (YYYY-MM-DD);
 //! - `consumption_tax_method`;
 //! - `household_apportionments`, a list of maps of `account_title_id` and
 //!   `business_share` (number, in percent), absent when there is none;
 //! - `closing_records`, a list of maps of `action`, `by`, and `at` (RFC 3339),
 //!   oldest first;
 //! - `version` (number).
+//!
+//! Each month of a year's period is claimed by an item at sort key
+//! `FYM#<YYYY-MM>` holding `fiscal_year_id`, put with the year only if absent,
+//! so of two overlapping years at most one is created. `FYM#` does not start
+//! with [`PREFIX`], so listing the years reads no claim.
 
 use application::ports::StorageError;
 use aws_sdk_dynamodb::types::AttributeValue;
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use domain::business_share::BusinessShare;
 use domain::fiscal_year::{
-    ClosingAction, ClosingRecord, ConsumptionTaxMethod, FiscalYear, OpenFiscalYear,
+    ClosingAction, ClosingRecord, ConsumptionTaxMethod, FiscalYear, OpenFiscalYear, Period,
 };
 use domain::household_apportionment::HouseholdApportionment;
 use domain::ids::{AccountTitleId, FiscalYearId, TenantId, UserId};
+use domain::monthly_summary::Month;
 
 use crate::item::{Item, list, malformed, number, s, set_next_version, string, version};
 
 pub(crate) const PREFIX: &str = "FY#";
 
-pub(crate) fn sk(id: FiscalYearId) -> String {
-    format!("{PREFIX}{}", id.year())
+const MONTH_CLAIM_PREFIX: &str = "FYM#";
+
+pub(crate) fn sk(id: &FiscalYearId) -> String {
+    format!("{PREFIX}{}", id.as_str())
+}
+
+fn month_claim_sk(month: Month) -> String {
+    format!(
+        "{MONTH_CLAIM_PREFIX}{:04}-{:02}",
+        month.year(),
+        month.month()
+    )
 }
 
 pub(crate) fn item(tenant_id: &TenantId, year: &FiscalYear) -> Item {
@@ -44,6 +60,14 @@ pub(crate) fn item(tenant_id: &TenantId, year: &FiscalYear) -> Item {
     let mut item = Item::from([
         ("tenant_id".to_owned(), s(tenant_id.as_str())),
         ("sk".to_owned(), s(sk(year.id()))),
+        (
+            "first_day".to_owned(),
+            s(year.period().first_day().to_string()),
+        ),
+        (
+            "last_day".to_owned(),
+            s(year.period().last_day().to_string()),
+        ),
         (
             "consumption_tax_method".to_owned(),
             s(year.consumption_tax_method().spelling()),
@@ -75,17 +99,33 @@ pub(crate) fn item(tenant_id: &TenantId, year: &FiscalYear) -> Item {
     item
 }
 
+pub(crate) fn month_claims(tenant_id: &TenantId, year: &OpenFiscalYear) -> Vec<Item> {
+    let claim = |month| {
+        Item::from([
+            ("tenant_id".to_owned(), s(tenant_id.as_str())),
+            ("sk".to_owned(), s(month_claim_sk(month))),
+            ("fiscal_year_id".to_owned(), s(year.id().as_str())),
+        ])
+    };
+    year.period().months().map(claim).collect()
+}
+
 /// Rebuilds a year by replaying its closing records from an open year.
 pub(crate) fn parse(item: &Item) -> Result<FiscalYear, StorageError> {
     let id = string(item, "sk")?
         .strip_prefix(PREFIX)
-        .and_then(|year| year.parse().ok())
-        .map(FiscalYearId::new)
-        .ok_or_else(|| malformed(item, "the sort key holds no year"))?;
+        .and_then(|id| FiscalYearId::new(id).ok())
+        .ok_or_else(|| malformed(item, "the sort key holds no fiscal year ID"))?;
+    let day = |name| -> Result<NaiveDate, StorageError> {
+        string(item, name)?
+            .parse()
+            .map_err(|_| malformed(item, &format!("{name} is not YYYY-MM-DD")))
+    };
+    let period = Period::new(day("first_day")?, day("last_day")?)
+        .map_err(|error| malformed(item, &format!("the period is invalid: {error:?}")))?;
     let method = ConsumptionTaxMethod::from_spelling(string(item, "consumption_tax_method")?)
         .ok_or_else(|| malformed(item, "unknown consumption tax method"))?;
-    let mut year =
-        OpenFiscalYear::new(id, method).map_err(|_| malformed(item, "the year is out of range"))?;
+    let mut year = OpenFiscalYear::new(id, period, method);
     if item.contains_key("household_apportionments") {
         for apportionment in list(item, "household_apportionments")? {
             year.household_apportionments_mut()
@@ -150,7 +190,7 @@ mod tests {
     use domain::concurrency::ConcurrencyVersion;
 
     use super::*;
-    use crate::tests::{TENANT_A, expense_u};
+    use crate::tests::{TENANT_A, expense_u, year, year_id};
 
     fn at(seconds: i64, nanos: u32) -> DateTime<Utc> {
         DateTime::from_timestamp(seconds, nanos).unwrap()
@@ -161,7 +201,7 @@ mod tests {
     }
 
     fn open(method: ConsumptionTaxMethod) -> OpenFiscalYear {
-        OpenFiscalYear::new(FiscalYearId::new(2026), method).unwrap()
+        year(2026, method)
     }
 
     fn books_at(percent: u64) -> HouseholdApportionment {
@@ -195,7 +235,12 @@ mod tests {
             item(&TenantId::new(TENANT_A).unwrap(), &year.into()),
             Item::from([
                 ("tenant_id".to_owned(), s(TENANT_A)),
-                ("sk".to_owned(), s("FY#2026")),
+                (
+                    "sk".to_owned(),
+                    s("FY#00000000-0000-4000-8000-000000002026")
+                ),
+                ("first_day".to_owned(), s("2026-01-01")),
+                ("last_day".to_owned(), s("2026-12-31")),
                 ("consumption_tax_method".to_owned(), s("general")),
                 (
                     "household_apportionments".to_owned(),
@@ -228,8 +273,16 @@ mod tests {
             .unwrap();
         let closed = open.clone().close(user("u-1"), at(1, 123_456_789));
         let reopened = closed.clone().reopen(user("u-1"), at(2, 0));
+        let day = |year, month, day| NaiveDate::from_ymd_opt(year, month, day).unwrap();
+        let period = Period::new(day(2025, 4, 1), day(2026, 3, 31)).unwrap();
+        let mid_year = OpenFiscalYear::new(year_id(2025), period, ConsumptionTaxMethod::General);
 
-        for year in [open.into(), closed.into(), FiscalYear::from(reopened)] {
+        for year in [
+            open.into(),
+            closed.into(),
+            reopened.into(),
+            FiscalYear::from(mid_year),
+        ] {
             let year = year.at_version(ConcurrencyVersion::new(2));
             assert_eq!(
                 parse(&item(&tenant_id, &year)),
@@ -248,17 +301,18 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_year_out_of_range() {
+    fn refuses_a_malformed_period() {
         let mut item = item(
             &TenantId::new(TENANT_A).unwrap(),
             &open(ConsumptionTaxMethod::Exempt).into(),
         );
-        item.insert("sk".to_owned(), s("FY#2101"));
+        item.insert("last_day".to_owned(), s("2026-12-30"));
 
         assert_eq!(
             parse(&item),
             Err(StorageError {
-                message: "item FY#2101 is malformed: the year is out of range".to_owned()
+                message: "item FY#00000000-0000-4000-8000-000000002026 is malformed: the period is invalid: LastDayMidMonth { last_day: 2026-12-30 }"
+                    .to_owned()
             })
         );
     }
@@ -277,7 +331,7 @@ mod tests {
         assert_eq!(
             parse(&item),
             Err(StorageError {
-                message: "item FY#2026 is malformed: closings and reopenings do not alternate"
+                message: "item FY#00000000-0000-4000-8000-000000002026 is malformed: closings and reopenings do not alternate"
                     .to_owned()
             })
         );

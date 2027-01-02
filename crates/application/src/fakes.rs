@@ -325,10 +325,10 @@ impl State {
     fn system_transaction(
         &self,
         tenant_id: &TenantId,
-        year: FiscalYearId,
+        year: &FiscalYearId,
         source: &SystemTransactionSource,
     ) -> Option<SystemTransaction> {
-        let source = (tenant_id.clone(), year, source.clone());
+        let source = (tenant_id.clone(), year.clone(), source.clone());
         let id = self.system_transaction_ids.get(&source)?;
         let stored = self.system_transactions[&(tenant_id.clone(), id.clone())].clone();
         stored.live(id.clone())
@@ -390,7 +390,7 @@ impl State {
         tenant_id: &TenantId,
         write: &SystemTransactionWrite,
     ) -> Option<WriteError> {
-        let stored = self.system_transaction(tenant_id, write.year, &write.source);
+        let stored = self.system_transaction(tenant_id, &write.year, &write.source);
         let summaries_changed = write.summaries.iter().any(|read| {
             let stored = self.summaries.get(&(tenant_id.clone(), read.month));
             stored.map_or(ConcurrencyVersion::UNVERSIONED, |stored| stored.version) != read.version
@@ -433,7 +433,7 @@ impl State {
     fn apply_system_transaction(
         &mut self,
         tenant_id: &TenantId,
-        year: FiscalYearId,
+        year: &FiscalYearId,
         source: &SystemTransactionSource,
         content: Option<&TransactionContent>,
     ) {
@@ -447,7 +447,7 @@ impl State {
         let n = self.system_transaction_ids.len();
         let id = self
             .system_transaction_ids
-            .entry((tenant_id.clone(), year, source.clone()))
+            .entry((tenant_id.clone(), year.clone(), source.clone()))
             .or_insert_with(|| {
                 TransactionId::new(format!("ffffffff-0000-4000-8000-{n:012x}")).unwrap()
             })
@@ -476,9 +476,9 @@ impl State {
         } = &references.added;
         for year in years {
             let id = year.id();
-            let stored = &self.fiscal_years[&(tenant_id.clone(), id)];
+            let stored = &self.fiscal_years[&(tenant_id.clone(), id.clone())];
             if stored.version() != year.version() {
-                return Some(WriteError::FiscalYearChanged(id));
+                return Some(WriteError::FiscalYearChanged(id.clone()));
             }
         }
         first_deleted(&self.account_titles, tenant_id, account_titles)
@@ -548,9 +548,12 @@ impl InMemoryLedger {
         self.opened.lock().unwrap().clone()
     }
 
-    pub fn fiscal_year(&self, tenant_id: &TenantId, id: FiscalYearId) -> Option<FiscalYear> {
+    pub fn fiscal_year(&self, tenant_id: &TenantId, id: &FiscalYearId) -> Option<FiscalYear> {
         let state = self.state.lock().unwrap();
-        state.fiscal_years.get(&(tenant_id.clone(), id)).cloned()
+        state
+            .fiscal_years
+            .get(&(tenant_id.clone(), id.clone()))
+            .cloned()
     }
 
     /// Counts one more live transaction referencing the tenant's own account
@@ -602,7 +605,7 @@ impl InMemoryLedger {
     /// Stores `year` as another request would, replacing any stored one.
     pub fn put_fiscal_year(&self, tenant_id: &TenantId, year: FiscalYear) {
         let mut state = self.state.lock().unwrap();
-        let key = (tenant_id.clone(), year.id());
+        let key = (tenant_id.clone(), year.id().clone());
         let version = match state.fiscal_years.get(&key) {
             Some(stored) => stored.version().next(),
             None => ConcurrencyVersion::UNVERSIONED,
@@ -651,8 +654,10 @@ impl Books for InMemoryBooks {
     ) -> Result<OpenFiscalYear, WriteError> {
         let mut state = self.state.lock().unwrap();
         let DepreciationEntry { year, content } = &creation.depreciation_entry;
-        let key = (self.tenant_id.clone(), year.id());
-        if state.fiscal_years.contains_key(&key) {
+        let overlaps = state.fiscal_years.iter().any(|((tenant_id, _), stored)| {
+            *tenant_id == self.tenant_id && stored.period().overlaps(year.period())
+        });
+        if overlaps {
             return Err(WriteError::Exists);
         }
         let version = creation.register.version;
@@ -664,6 +669,7 @@ impl Books for InMemoryBooks {
             return Err(refusal);
         }
         let created = year.clone().at_version(year.version().next());
+        let key = (self.tenant_id.clone(), year.id().clone());
         state.fiscal_years.insert(key, created.clone().into());
         state
             .register_versions
@@ -683,11 +689,11 @@ impl Books for InMemoryBooks {
             .collect())
     }
 
-    async fn fiscal_year(&self, id: FiscalYearId) -> Result<Option<FiscalYear>, StorageError> {
+    async fn fiscal_year(&self, id: &FiscalYearId) -> Result<Option<FiscalYear>, StorageError> {
         let state = self.state.lock().unwrap();
         Ok(state
             .fiscal_years
-            .get(&(self.tenant_id.clone(), id))
+            .get(&(self.tenant_id.clone(), id.clone()))
             .cloned())
     }
 
@@ -695,7 +701,7 @@ impl Books for InMemoryBooks {
         let mut state = self.state.lock().unwrap();
         match state
             .fiscal_years
-            .get_mut(&(self.tenant_id.clone(), updated.id()))
+            .get_mut(&(self.tenant_id.clone(), updated.id().clone()))
         {
             Some(stored) if stored.version() == updated.version() => {
                 *stored = updated.clone().at_version(updated.version().next());
@@ -722,7 +728,7 @@ impl Books for InMemoryBooks {
         self.update_fiscal_year(&updated.clone().into()).await?;
         let mut state = self.state.lock().unwrap();
         let content = write.content.as_ref();
-        state.apply_system_transaction(&self.tenant_id, write.year, &write.source, content);
+        state.apply_system_transaction(&self.tenant_id, &write.year, &write.source, content);
         Ok(())
     }
 
@@ -962,14 +968,14 @@ impl Books for InMemoryBooks {
             .push(write.transaction.current().clone());
         for write in &write.system_transactions {
             let content = write.content.as_ref();
-            state.apply_system_transaction(tenant_id, write.year, &write.source, content);
+            state.apply_system_transaction(tenant_id, &write.year, &write.source, content);
         }
         Ok(())
     }
 
     async fn system_transaction(
         &self,
-        year: FiscalYearId,
+        year: &FiscalYearId,
         source: &SystemTransactionSource,
     ) -> Result<Option<SystemTransaction>, StorageError> {
         let state = self.state.lock().unwrap();

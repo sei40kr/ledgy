@@ -117,14 +117,14 @@ const SYSTEM_TRANSACTIONS: Uuid = Uuid::from_u128(0x5d1b_3c0e_7f42_4a6b_9e58_c2a
 /// `year`. A stored one is found by it, so what these derive never changes.
 pub(crate) fn system_transaction_id(
     tenant_id: &TenantId,
-    year: FiscalYearId,
+    year: &FiscalYearId,
     source: &SystemTransactionSource,
 ) -> TransactionId {
     let source = match source {
         SystemTransactionSource::HouseholdApportionment => "householdApportionment",
         SystemTransactionSource::Depreciation => "depreciation",
     };
-    let name = format!("{}/{}/{source}", tenant_id.as_str(), year.year());
+    let name = format!("{}/{}/{source}", tenant_id.as_str(), year.as_str());
     TransactionId::new(Uuid::new_v5(&SYSTEM_TRANSACTIONS, name.as_bytes()).to_string())
         .expect("the uuid crate spells a UUID lowercase and hyphenated")
 }
@@ -400,7 +400,7 @@ impl DynamoDbBooks {
     /// `source` in `year` changes, `None` when it has that content already.
     pub(crate) async fn system_change<'a>(
         &self,
-        year: FiscalYearId,
+        year: &FiscalYearId,
         source: &SystemTransactionSource,
         content: Option<&'a TransactionContent>,
     ) -> Result<Option<SystemChange<'a>>, StorageError> {
@@ -414,7 +414,7 @@ impl DynamoDbBooks {
     /// `year`, a fiscal year still to be created.
     pub(crate) fn first_system_change<'a>(
         &self,
-        year: FiscalYearId,
+        year: &FiscalYearId,
         source: &SystemTransactionSource,
         content: &'a TransactionContent,
     ) -> SystemChange<'a> {
@@ -483,7 +483,7 @@ impl DynamoDbBooks {
         &self,
         write: &'a SystemTransactionWrite,
     ) -> Result<SystemChange<'a>, WriteError> {
-        let id = system_transaction_id(&self.tenant_id, write.year, &write.source);
+        let id = system_transaction_id(&self.tenant_id, &write.year, &write.source);
         let read = self
             .stored_system_transaction(&id)
             .await
@@ -596,7 +596,7 @@ impl DynamoDbBooks {
         for year in years {
             actions.push((
                 self.year_unchanged(year)?,
-                Some(WriteError::FiscalYearChanged(year.id())),
+                Some(WriteError::FiscalYearChanged(year.id().clone())),
             ));
         }
         for ReferenceCount { sk, delta, refusal } in reference_counts(references) {
@@ -995,8 +995,8 @@ mod tests {
 
     use super::*;
     use crate::tests::{
-        TENANT_A, TENANT_B, Transactions, books, canceled, committed, expense_u, key, keys,
-        transact,
+        TENANT_A, TENANT_B, Transactions, books, calendar_year, canceled, committed, expense_u,
+        key, keys, transact, year_id, year_sk,
     };
 
     fn transaction_id(n: u8) -> TransactionId {
@@ -1176,7 +1176,7 @@ mod tests {
         assert_eq!(put.item(), &expected);
         assert_eq!(put.condition_expression(), Some("attribute_not_exists(sk)"));
         let check = year.condition_check().unwrap();
-        assert_eq!(check.key(), &key("FY#2026"));
+        assert_eq!(check.key(), &key(&year_sk(2026)));
         assert_eq!(check.condition_expression(), "version = :version");
         assert_eq!(
             check.expression_attribute_values(),
@@ -1330,7 +1330,7 @@ mod tests {
             refusals[..7],
             [
                 Err(WriteError::Exists),
-                Err(WriteError::FiscalYearChanged(FiscalYearId::new(2026))),
+                Err(WriteError::FiscalYearChanged(year_id(2026))),
                 Err(WriteError::AccountTitleDeleted(own())),
                 Err(WriteError::PartnerDeleted(PartnerId::new("p-1").unwrap())),
                 Err(WriteError::TagDeleted(TagId::new("g-1").unwrap())),
@@ -1495,7 +1495,7 @@ mod tests {
     }
 
     fn system_id() -> TransactionId {
-        system_transaction_id(&tenant(TENANT_A), FiscalYearId::new(2026), &SOURCE)
+        system_transaction_id(&tenant(TENANT_A), &year_id(2026), &SOURCE)
     }
 
     async fn system_item(date: NaiveDate, live: bool) -> Item {
@@ -1517,7 +1517,7 @@ mod tests {
     async fn read_back(stored: Option<Item>) -> Option<SystemTransaction> {
         let read = books(&[&finding(stored)])
             .await
-            .system_transaction(FiscalYearId::new(2026), &SOURCE)
+            .system_transaction(&year_id(2026), &SOURCE)
             .await;
         read.unwrap()
     }
@@ -1551,7 +1551,7 @@ mod tests {
         let read = stored.map(|item| transaction(item).unwrap());
         SystemTransactionWrite {
             source: SOURCE,
-            year: FiscalYearId::new(2026),
+            year: year_id(2026),
             read: read.flatten().map(|read| match read {
                 Transaction::System(system) => system,
                 Transaction::User(user) => panic!("{user:?}"),
@@ -1574,7 +1574,7 @@ mod tests {
         let written = books.update_household_apportionments(&year(), &write).await;
         assert_eq!(written, Ok(()));
         let actions = sent.lock().unwrap().remove(0);
-        assert_eq!(keys(&actions[..2]), ["FY#2026", &sk(&system_id())]);
+        assert_eq!(keys(&actions[..2]), [year_sk(2026), sk(&system_id())]);
         actions[1..].to_vec()
     }
 
@@ -1636,9 +1636,8 @@ mod tests {
 
     #[test]
     fn gives_a_source_another_id_in_another_fiscal_year_or_tenant() {
-        let id = |tenant_id, year| {
-            system_transaction_id(&tenant(tenant_id), FiscalYearId::new(year), &SOURCE)
-        };
+        let id =
+            |tenant_id, year| system_transaction_id(&tenant(tenant_id), &year_id(year), &SOURCE);
         assert_ne!(id(TENANT_A, 2025), id(TENANT_A, 2026));
         assert_ne!(id(TENANT_A, 2026), id(TENANT_B, 2026));
     }
@@ -1646,18 +1645,18 @@ mod tests {
     #[test]
     fn derives_the_ids_stored_system_transactions_already_have() {
         let id = |source| {
-            system_transaction_id(&tenant(TENANT_A), FiscalYearId::new(2026), &source)
+            system_transaction_id(&tenant(TENANT_A), &year_id(2026), &source)
                 .as_str()
                 .to_owned()
         };
 
         assert_eq!(
             id(SystemTransactionSource::HouseholdApportionment),
-            "cbecd17d-ce00-58ca-850e-0aa39148e7bd"
+            "917f8497-005b-5a18-a0cf-0ae06a2599a5"
         );
         assert_eq!(
             id(SystemTransactionSource::Depreciation),
-            "64b977dd-72cf-5d96-abc2-21e0e69ca185"
+            "7f0abb13-78fc-5791-a9c9-3995afcb94df"
         );
     }
 
@@ -1737,7 +1736,8 @@ mod tests {
 
     /// The summaries of `year` as read when only January's had a version, 5.
     fn summaries(year: i32) -> Vec<MonthlySummary> {
-        Month::all_of(FiscalYearId::new(year))
+        calendar_year(year)
+            .months()
             .map(|month| {
                 let january = NaiveDate::from_ymd_opt(year, 1, 1).unwrap();
                 let version = if month == Month::of(january) { 5 } else { 0 };
@@ -1800,7 +1800,7 @@ mod tests {
             keys(&actions)[2..7],
             [
                 &sk(&system_id()),
-                "FY#2026",
+                &year_sk(2026),
                 "AT#expense_u",
                 "PT#p-1",
                 "TG#g-1"
@@ -1955,7 +1955,7 @@ mod tests {
             system_transactions: vec![
                 apportioning(None, 100),
                 SystemTransactionWrite {
-                    year: FiscalYearId::new(2025),
+                    year: year_id(2025),
                     summaries: summaries(2025),
                     content: Some(household_part(2025, 400)),
                     ..apportioning(None, 400)
@@ -1976,10 +1976,10 @@ mod tests {
 
         let actions = sent.lock().unwrap().remove(0);
         let sks = keys(&actions);
-        let in_2025 = system_transaction_id(&tenant(TENANT_A), FiscalYearId::new(2025), &SOURCE);
+        let in_2025 = system_transaction_id(&tenant(TENANT_A), &year_id(2025), &SOURCE);
         assert_eq!(
             sks[2..6],
-            [&sk(&system_id()), &sk(&in_2025), "FY#2026", "FY#2025"]
+            [sk(&system_id()), sk(&in_2025), year_sk(2026), year_sk(2025)]
         );
         let months: BTreeSet<_> = sks.iter().filter(|sk| sk.starts_with("MS#")).collect();
         assert_eq!(months.len(), 24);
@@ -2063,7 +2063,7 @@ mod tests {
         let actions = sent.lock().unwrap().remove(0);
         assert_eq!(
             keys(&actions[..3]),
-            ["FY#2026", &sk(&system_id()), "AT#expense_u"]
+            [&year_sk(2026), &sk(&system_id()), "AT#expense_u"]
         );
         let put = actions[0].put().unwrap();
         assert_eq!(put.condition_expression(), Some("version = :version"));

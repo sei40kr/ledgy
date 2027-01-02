@@ -4,6 +4,9 @@
 use application::fakes::InMemoryLedger;
 use axum::body::Body;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use chrono::NaiveDate;
+use domain::fiscal_year::{ConsumptionTaxMethod, OpenFiscalYear, Period};
+use domain::ids::{FiscalYearId, TenantId};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -13,8 +16,25 @@ use crate::{Config, router};
 pub(crate) const TENANT_A: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 pub(crate) const TENANT_B: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 
+/// The ID of the fiscal year [`with_2026`] holds.
+pub(crate) const YEAR_2026: &str = "00000000-0000-4000-8000-000000002026";
+
 pub(crate) const INVALID_PARAMS: i64 = -32602;
 pub(crate) const INTERNAL_ERROR: i64 = -32603;
+
+/// A ledger where tenant [`TENANT_A`] has fiscal year [`YEAR_2026`], open over
+/// January to December 2026.
+pub(crate) fn with_2026() -> InMemoryLedger {
+    let ledger = InMemoryLedger::default();
+    let day = |month, day| NaiveDate::from_ymd_opt(2026, month, day).unwrap();
+    let year = OpenFiscalYear::new(
+        FiscalYearId::new(YEAR_2026).unwrap(),
+        Period::new(day(1, 1), day(12, 31)).unwrap(),
+        ConsumptionTaxMethod::Exempt,
+    );
+    ledger.put_fiscal_year(&TenantId::new(TENANT_A).unwrap(), year.into());
+    ledger
+}
 
 /// Calls tool `name` with `arguments` and returns the JSON-RPC response.
 pub(crate) async fn call(ledger: &InMemoryLedger, name: &str, arguments: Value) -> Value {

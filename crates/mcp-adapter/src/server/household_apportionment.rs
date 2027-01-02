@@ -11,7 +11,7 @@ use domain::household_apportionment::{
     HouseholdApportionment, HouseholdApportionmentError, HouseholdApportionments,
     HouseholdPartOutOfRangeError,
 };
-use domain::ids::{AccountTitleId, ExpenseAccountTitleId, FiscalYearId};
+use domain::ids::{AccountTitleId, ExpenseAccountTitleId};
 use http::request::Parts;
 use rmcp::{
     ErrorData,
@@ -24,7 +24,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::account_titles::account_title_id;
-use super::fiscal_years::FiscalYearParams;
+use super::fiscal_years::{FiscalYearParams, fiscal_year_id, not_found, year_over};
 use super::{
     LedgyServer, answer, conflict, names_refusal, not_a_member, principal, read_failure, refused,
     tenant_id, write_failure,
@@ -35,8 +35,8 @@ use super::{
 struct SetHouseholdApportionmentParams {
     /// The tenant (set of books) the year belongs to.
     tenant_id: String,
-    /// The calendar year. A sole proprietor's fiscal year runs from January to December.
-    year: i32,
+    /// The fiscal year's ID, as create_fiscal_year or list_fiscal_years returned it.
+    fiscal_year_id: String,
     /// The expense account title, by the ID list_account_titles returns.
     account_title_id: String,
     /// The business share (事業専用割合) in percent.
@@ -49,8 +49,8 @@ struct SetHouseholdApportionmentParams {
 struct HouseholdApportionmentParams {
     /// The tenant (set of books) the year belongs to.
     tenant_id: String,
-    /// The calendar year. A sole proprietor's fiscal year runs from January to December.
-    year: i32,
+    /// The fiscal year's ID, as create_fiscal_year or list_fiscal_years returned it.
+    fiscal_year_id: String,
     /// The expense account title, by the ID list_household_apportionments returns.
     account_title_id: String,
 }
@@ -67,7 +67,7 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
     ) -> Result<CallToolResult, ErrorData> {
         let principal = principal(&parts)?;
         let tenant_id = tenant_id(params.tenant_id)?;
-        let year = FiscalYearId::new(params.year);
+        let year = fiscal_year_id(params.fiscal_year_id)?;
         let id = expense_account_title_id(&params.account_title_id)?;
         let business_share = business_share(params.business_share)?;
         let result = change_household_apportionment::set_household_apportionment(
@@ -106,7 +106,7 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
     ) -> Result<CallToolResult, ErrorData> {
         let principal = principal(&parts)?;
         let tenant_id = tenant_id(params.tenant_id)?;
-        let year = FiscalYearId::new(params.year);
+        let year = fiscal_year_id(params.fiscal_year_id)?;
         let id = expense_account_title_id(&params.account_title_id)?;
         let result = change_household_apportionment::delete_household_apportionment(
             &*self.ledger,
@@ -117,10 +117,8 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
         )
         .await;
         let id = AccountTitleId::Expense(id);
-        let not_set = |_| {
-            let year = year.year();
-            format!("勘定科目「{id}」には、{year}年の家事按分が設定されていません。")
-        };
+        let not_set =
+            |_| format!("勘定科目「{id}」には、この会計年度の家事按分が設定されていません。");
         match result {
             Ok(()) => answer(json!({ "accountTitleId": id.to_string(), "deleted": true })),
             Err(error) => refusal("delete_household_apportionment", error, not_set),
@@ -135,7 +133,7 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
     ) -> Result<CallToolResult, ErrorData> {
         let principal = principal(&parts)?;
         let tenant_id = tenant_id(params.tenant_id)?;
-        let year = FiscalYearId::new(params.year);
+        let year = fiscal_year_id(params.fiscal_year_id)?;
         let result = list_household_apportionments::list_household_apportionments(
             &*self.ledger,
             &principal,
@@ -147,7 +145,7 @@ impl<L: Ledger + Send + 'static, D: TenantDirectory + Send + 'static> LedgyServe
         let apportionments = match result {
             Ok(apportionments) => apportionments,
             Err(E::NotAMember(error)) => return not_a_member(error),
-            Err(E::FiscalYearNotFound(error)) => return refused(no_fiscal_year(error.id)),
+            Err(E::FiscalYearNotFound(error)) => return refused(not_found(&error.id)),
             Err(E::Storage(error)) => return read_failure("list_household_apportionments", error),
         };
         match get_account_title_names(&*self.ledger, &principal, &tenant_id).await {
@@ -198,10 +196,6 @@ fn household_apportionment(
     })
 }
 
-fn no_fiscal_year(id: FiscalYearId) -> String {
-    format!("{}年の会計年度はありません。", id.year())
-}
-
 fn refusal<R>(
     tool: &str,
     error: ChangeHouseholdApportionmentError<R>,
@@ -212,10 +206,10 @@ fn refusal<R>(
         E::NotAMember(error) => return not_a_member(error),
         E::Conflict(_) => return conflict(),
         E::Storage(error) => return write_failure(tool, error),
-        E::FiscalYearNotFound(error) => no_fiscal_year(error.id),
+        E::FiscalYearNotFound(error) => not_found(&error.id),
         E::FiscalYearClosed(error) => format!(
-            "{}年の会計年度は締められているため、家事按分を変更できません。",
-            error.id.year()
+            "{}は締められているため、家事按分を変更できません。",
+            year_over(error.period)
         ),
         E::Refused(error) => refusal(error),
         E::HouseholdPartOutOfRange(error) => household_part_out_of_range(error),
@@ -250,30 +244,22 @@ pub(super) fn household_part_out_of_range(error: HouseholdPartOutOfRangeError) -
 #[cfg(test)]
 mod tests {
     use application::fakes::InMemoryLedger;
-    use domain::fiscal_year::{ConsumptionTaxMethod, OpenFiscalYear};
     use domain::household_apportionment::TooManyHouseholdApportionmentsError;
-    use domain::ids::TenantId;
     use domain::money::MonetaryAmountOutOfRangeError;
 
     use super::*;
-    use crate::testing::{INVALID_PARAMS, TENANT_A, answer, call, error, refusal};
-
-    fn with_2026() -> InMemoryLedger {
-        let ledger = InMemoryLedger::default();
-        let year =
-            OpenFiscalYear::new(FiscalYearId::new(2026), ConsumptionTaxMethod::Exempt).unwrap();
-        ledger.put_fiscal_year(&TenantId::new(TENANT_A).unwrap(), year.into());
-        ledger
-    }
+    use crate::testing::{
+        INVALID_PARAMS, TENANT_A, YEAR_2026, answer, call, error, refusal, with_2026,
+    };
 
     fn year() -> Value {
-        json!({ "tenantId": TENANT_A, "year": 2026 })
+        json!({ "tenantId": TENANT_A, "fiscalYearId": YEAR_2026 })
     }
 
     fn share(account_title_id: &str, percent: u64) -> Value {
         json!({
             "tenantId": TENANT_A,
-            "year": 2026,
+            "fiscalYearId": YEAR_2026,
             "accountTitleId": account_title_id,
             "businessShare": percent,
         })
@@ -285,8 +271,7 @@ mod tests {
     }
 
     async fn delete(ledger: &InMemoryLedger, account_title_id: &str) -> Value {
-        let arguments =
-            json!({ "tenantId": TENANT_A, "year": 2026, "accountTitleId": account_title_id });
+        let arguments = json!({ "tenantId": TENANT_A, "fiscalYearId": YEAR_2026, "accountTitleId": account_title_id });
         call(ledger, "delete_household_apportionment", arguments).await
     }
 
@@ -380,7 +365,7 @@ mod tests {
     async fn words_the_refusal_to_delete_a_household_apportionment_that_is_not_set() {
         assert_eq!(
             refusal(&delete(&with_2026(), "expense_rent").await),
-            "勘定科目「expense_rent」には、2026年の家事按分が設定されていません。"
+            "勘定科目「expense_rent」には、この会計年度の家事按分が設定されていません。"
         );
     }
 
@@ -391,7 +376,7 @@ mod tests {
 
         assert_eq!(
             refusal(&set(&ledger, "expense_rent", 50).await),
-            "2026年の会計年度は締められているため、家事按分を変更できません。"
+            "2026-01-01〜2026-12-31の会計年度は締められているため、家事按分を変更できません。"
         );
     }
 
@@ -403,7 +388,10 @@ mod tests {
             set(&empty, "expense_rent", 50).await,
             call(&empty, "list_household_apportionments", year()).await,
         ] {
-            assert_eq!(refusal(&refused), "2026年の会計年度はありません。");
+            assert_eq!(
+                refusal(&refused),
+                format!("会計年度「{YEAR_2026}」はありません。")
+            );
         }
     }
 
